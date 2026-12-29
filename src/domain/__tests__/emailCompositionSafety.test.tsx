@@ -87,7 +87,7 @@ import { CloudRbacPanel } from '../../components/admin/CloudRbacPanel';
 import { createInitialSeedState } from '../seedData';
 import { beginInviteDeliveryAttempt, inviteDeliveryStorageKey, saveInviteDeliveryAttempt } from '../../lib/inviteDelivery';
 import { createQuotePdfAttachment, quoteAttachmentRevision } from '../quoteAttachment';
-import type { CompanySettings, Quotation } from '../types';
+import type { CompanySettings, Quotation, QuotationChargeLine } from '../types';
 
 function render(factory: () => unknown): ReactElement {
   let element: unknown;
@@ -427,4 +427,41 @@ describe('PDF generation to email handoff', () => {
       expect(h.fetch).not.toHaveBeenCalled();
     },
   );
+});
+
+describe('Classic PDF rendered discount totals', () => {
+  it.each([
+    { split: true, discountType: 'PERCENT' as const, value: 2, discount: '13.00', net: '637.00' },
+    { split: false, discountType: 'PERCENT' as const, value: 2, discount: '13.00', net: '637.00' },
+    { split: true, discountType: 'FIXED_USD' as const, value: 25, discount: '25.00', net: '625.00' },
+    { split: false, discountType: 'FIXED_USD' as const, value: 25, discount: '25.00', net: '625.00' },
+  ])('renders canonical USD gross/discount/net for $discountType with mixed currencies (split=$split)', async ({ split, discountType, value, discount, net }) => {
+    const props = pdfProps();
+    props.company = { ...props.company, usdToCurrency: { ...props.company.usdToCurrency, VND: 25000, EUR: 0.8 } };
+    const line = (id: string, currency: QuotationChargeLine['currency'], unitSell: number, category: 'FREIGHT' | 'LOCAL', quantity = 1): QuotationChargeLine => ({
+      id, code: id, description: id, basis: 'FLAT', currency, unitSell, category, quantity, unitBuy: 987654321,
+    });
+    const option = { ...props.quote.options[0], lines: [
+      line('freight-usd', 'USD', 300, 'FREIGHT'), line('freight-eur', 'EUR', 80, 'FREIGHT', 2),
+      line('local-vnd', 'VND', 2500000, 'LOCAL'), line('local-usd', 'USD', 50, 'LOCAL'),
+    ] };
+    props.quote = { ...props.quote, discountType, discountValue: value, options: [option], selectedOptionId: option.id };
+    let tree = await renderPdf(props);
+    if (!split) {
+      const control = elements(tree).find((node) => node.type === 'label' && textOf(node).includes('Tách riêng bảng Local Charges'));
+      elements(control).find((node) => node.type === 'input').props.onChange({ target: { checked: false } });
+      tree = render(() => QuotePdfTemplateModal(props));
+    }
+    for (const [attribute, amount] of [['data-pdf-subtotal-usd', '650.00'], ['data-pdf-discount-usd', discount], ['data-pdf-net-total-usd', net]]) {
+      const nodes = elements(tree).filter((node) => node.props[attribute] !== undefined);
+      expect(nodes).toHaveLength(1);
+      expect(nodes[0].props[attribute]).toBe(amount);
+      expect(textOf(nodes[0])).toContain(`USD ${Number(amount).toLocaleString('en-US')}`);
+    }
+    const route = elements(tree).find((node) => node.props['data-pdf-route-price-usd'] !== undefined);
+    expect(route.props['data-pdf-route-price-usd']).toBe(split ? '500.00' : net);
+    expect(route.props['data-pdf-route-price-kind']).toBe(split ? 'FREIGHT_BEFORE_DISCOUNT' : 'NET_TOTAL');
+    expect(textOf(tree)).toContain('ORIGINAL CURRENCY SUBTOTALS (BEFORE DISCOUNT)');
+    expect(textOf(tree)).not.toContain('987654321');
+  });
 });

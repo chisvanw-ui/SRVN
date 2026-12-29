@@ -37,6 +37,17 @@ try {
   const exportText = await content.innerText();
   assert.ok(exportText.includes('END_OF_QUOTATION'));
   assert.ok(!exportText.includes('987,654,321') && !exportText.includes('987654321'), 'Internal purchase price must not be rendered in the export sheet');
+  // Fixed public-price oracle: 70 charges (123.45..192.45), explicitly discounted 2%.
+  for (const [attribute, amount] of [
+    ['data-pdf-subtotal-usd', 11056.50],
+    ['data-pdf-discount-usd', 221.13],
+    ['data-pdf-net-total-usd', 10835.37],
+  ]) {
+    const cell = content.locator(`[${attribute}]`).first();
+    assert.equal(Number(await cell.getAttribute(attribute)), amount, `Customer-facing ${attribute}`);
+  }
+  assert.match(await content.locator('[data-pdf-net-total-usd]').first().innerText(), /10,835\.37/);
+  console.log('PASS: customer subtotal 11,056.50 - discount 221.13 = final USD 10,835.37.');
   console.log('PASS: export sheet contains all 70 charges and final note; purchase prices are excluded.');
   const downloaded = page.waitForEvent('download', { timeout: 90000 });
   await page.getByRole('button', { name: /Tải PDF|Tải file PDF|Download PDF/i }).click();

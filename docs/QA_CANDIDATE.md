@@ -2,21 +2,21 @@
 
 Repository: `chisvanw-ui/SRVN`. Baseline: `514678ccc0d6168ce115f73094d658e9d749a8fd`, Git tree `6eef137c398a0e0674be05d3699e6226e4f71890`. Phiên bản package giữ nguyên `0.0.0`.
 
-**Kết luận cập nhật lúc 19:21, UTC+07:00: các gate local đã thực thi dưới đây đạt, gồm vòng phát triển tiếp theo từ candidate `94c58d84803b4fd0a0c955306e153f9908fa78eb`. Đây không phải phê duyệt vận hành production.** Code/rules/indexes/marker chưa được triển khai; không migration dữ liệu thật, gửi email thật hoặc gọi AI trả phí trong bộ kiểm tra.
+**Kết luận cập nhật lúc 19:29, UTC+07:00: các gate local đã thực thi dưới đây đạt, gồm vòng phát triển tiếp theo từ candidate `94c58d84803b4fd0a0c955306e153f9908fa78eb` và bản sửa đối chiếu tổng PDF sau `77f55c4`. Đây không phải phê duyệt vận hành production.** Code/rules/indexes/marker chưa được triển khai; không migration dữ liệu thật, gửi email thật hoặc gọi AI trả phí trong bộ kiểm tra.
 
 ## Kết quả thực thi
 
 | Lệnh / kiểm tra | Kết quả |
 | --- | --- |
 | `npm run lint` | PASS, TypeScript không lỗi; gồm bulk invitations, PDF/email và sửa responsive cuối. |
-| `npm test` | **220 PASS, 21 SKIP**, 28 file đạt; 2 file emulator được skip có chủ đích. |
+| `npm test` | **231 PASS, 21 SKIP**, 29 file đạt; 2 file emulator được skip có chủ đích. Gồm 11 regression mới về chiết khấu và quy đổi tiền trong PDF. |
 | `npx eslint firestore.rules` | PASS. |
 | `npm run test:rules` với JDK 25 | **21/21 PASS**: 19 rules + 2 SMTP ledger. Đây chính là 21 ca skip trong lệnh unit thông thường. |
 | `npm run build` | PASS; tạo bundle, manifest, service worker và assets. Giữ plugin copy-unbundled-src-assets. |
 | `npm run test:production` | **20/20 PASS**: HTTP health, 11 API cần auth, 2 API QA bị chặn ở production, API không tồn tại trả JSON 404, HTML/PWA/icon/src asset. |
 | `npm run test:runtime` | **26 HTTP/PWA + 2 preflight + 5 guard checks PASS**. Cài mới 846 packages theo lockfile bằng `npm ci --omit=dev --ignore-scripts`, 0 package được đánh dấu dev-only; Node 24 nạp 933 module files trong runtime đã staged, 0 module escape, 0 lần gọi provider. Không phải Docker image test. |
 | `npm run test:browser` | PASS trên Chromium 158 headless: PDF 70 dòng → tải/đính kèm email, tự bỏ attachment khi nội dung/quotation thay đổi, không tự gửi SMTP; bulk 15 người + lỗi một phần/retry + clipboard fallback + VI/EN + đổi actor. Desktop 1440×1100, mobile 390×844; tên PDF dài không tràn ngang. 0 request Firestore trong fixture. |
-| Kiểm tra PDF đã tải và đính kèm | **Mỗi tệp 3 trang, 2.476.268 byte**. Render bằng PyMuPDF, OCR bằng Tesseract `--psm 3` tìm thấy CHARGE-1…CHARGE-70 mỗi mã đúng một lần trong cả hai tệp; dòng 70 và END_OF_QUOTATION có ở trang cuối; không có giá mua sentinel. Đã xem hình PDF và giao diện mobile sau sửa overflow. |
+| Kiểm tra PDF đã tải và đính kèm | **Mỗi tệp 3 trang, 2.498.334 byte**. Render bằng PyMuPDF scale 3, OCR bằng Tesseract `--psm 3` tìm thấy CHARGE-1…CHARGE-70 mỗi mã đúng một lần trong cả hai tệp; dòng 70 và END_OF_QUOTATION có ở trang cuối; không có giá mua sentinel. OCR trang cuối xác nhận 11.056,50 − 221,13 = 10.835,37 USD. Đã xem hình PDF và giao diện mobile sau sửa overflow. |
 | Migration planner offline | PASS với fixture: lập kế hoạch, cách ly dữ liệu không rõ owner/không hợp lệ, không ghi đè output. Không kết nối Firebase. |
 | Packaging fixture | PASS: source/lock/handoff mới, code-only/full-source, loại credentials/test artifacts, bỏ symlink và không ghi đích ngoài fixture. ZIP bàn giao được tạo riêng bằng script sau khi chốt tài liệu. |
 | `git diff --check` | PASS. |
@@ -37,6 +37,7 @@ Emulator chạy project `demo-srvn-rbac` và `demo-srvn-ledger` trên localhost.
 - Bulk: tối đa 30 dòng, nhận tên/email và cột Excel, chặn ID va chạm/đã có trong transaction, không ghi đè lời mời cũ; runner tuần tự, double click, lỗi từng dòng, retry và dừng phiên cũ.
 - PDF/email: revision công khai không chứa giá mua/profit, file không hợp lệ/quá 8 MiB, đổi nội dung cùng phiên bản, company/layout/language/auth-session, StrictMode, A→B→A, FileReader/capture/SMTP response cũ và unmount.
 - Browser bulk: lần đầu 14 thành công/1 lỗi; lần sau chỉ gọi lại dòng lỗi để đạt 15. Mỗi dòng khác được gọi đúng một lần; dòng sai/trùng không được tạo. Đây không phải kiểm thử 15 người dùng đồng thời.
+- Đối chiếu Classic PDF: cùng tổng USD sau chiết khấu trong bảng gộp/tách; cước riêng có nhãn trước chiết khấu và quy đổi đúng tiền tệ; chiết khấu phần trăm/số USD cố định chỉ áp dụng một lần. Fixture 70 dòng quy định rõ 2%: tạm tính 11.056,50 USD, giảm 221,13 USD, còn 10.835,37 USD.
 
 ## Môi trường và khả năng lặp lại
 
@@ -46,7 +47,7 @@ CDN tải Chromium mặc định của Playwright trả HTTP 403 trong môi trư
 
 CI định nghĩa cài Chromium theo Playwright, chạy lại các gate, thêm runtime isolation và build Docker trong job riêng. Action dùng official commit SHA; concurrency theo nhánh tránh hai workflow push/PR chạy trùng. **Docker image build/run chưa thực thi local vì máy không có Docker CLI.** Runtime isolation là bằng chứng riêng, không kiểm tra image OS/user/container layer; xem [RUNTIME_VERIFICATION.md](RUNTIME_VERIFICATION.md).
 
-Snapshot CI trước vòng tiếp theo: HEAD `94c58d8`, run `52503904042` có verify failure, container skipped; runner_id=0, steps rỗng, logs không có. Chưa đọc được annotation chi tiết nên chưa xác định nguyên nhân. Không coi sửa pin/concurrency là bằng chứng đã xử lý lỗi runner. Kết quả của commit mới được cập nhật trực tiếp ở [Draft PR #1](https://github.com/chisvanw-ui/SRVN/pull/1); phải kiểm tra đúng HEAD trước merge.
+Snapshot CI trước bản sửa tổng PDF: HEAD `77f55c4`, run `52519802167` có verify failure, container skipped; runner_id=0, steps rỗng, logs trả BlobNotFound. Run push `52519795245` bị cancelled. Chưa đọc được annotation chi tiết nên chưa xác định nguyên nhân. Không coi sửa pin/concurrency là bằng chứng đã xử lý lỗi runner. Kết quả của commit mới được cập nhật trực tiếp ở [Draft PR #1](https://github.com/chisvanw-ui/SRVN/pull/1); phải kiểm tra đúng HEAD trước merge.
 
 ## Các phần chưa được kiểm chứng
 

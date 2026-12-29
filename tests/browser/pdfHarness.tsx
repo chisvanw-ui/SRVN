@@ -14,6 +14,8 @@ quote.options = [quote.options[0]];
 quote.selectedOptionId = quote.options[0].id;
 quote.customerName = 'Công ty Kiểm thử PDF — Việt Nam';
 quote.quoteNo = 'PDF-REGRESSION';
+quote.discountType = 'PERCENT';
+quote.discountValue = 2;
 quote.notes = 'END_OF_QUOTATION — Điều khoản cuối cùng phải xuất hiện đầy đủ trên trang cuối.';
 quote.options[0].lines = Array.from({ length: 70 }, (_, index) => ({
   ...quote.options[0].lines[0], id: `pdf-row-${index}`, category: 'LOCAL' as const,

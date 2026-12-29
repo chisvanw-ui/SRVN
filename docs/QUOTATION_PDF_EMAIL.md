@@ -14,6 +14,12 @@ Vẫn có thể chọn PDF đã có sẵn trên máy. Chọn file thủ công s�
 
 Nếu dùng **Mở ứng dụng Mail**, trình duyệt không tự truyền attachment qua liên kết `mailto:`. Tải PDF rồi đính kèm trong ứng dụng email và chủ động xác nhận đã gửi theo quy trình hiện hữu.
 
+## Tổng tiền và chiết khấu trong mẫu Classic
+
+Phần cuối hiển thị **tạm tính trước chiết khấu → chiết khấu → TOTAL ALL IN sau chiết khấu**, theo USD quy đổi từ financial engine hiện có. Với nhiều loại tiền, các tổng nguyên tệ được giữ riêng và ghi rõ là trước chiết khấu. Thuế VAT tiếp tục theo điều kiện của mẫu, không được tự cộng vào tổng.
+
+Khi tách cước chính và phụ phí, cột giá cước ghi rõ **Freight before discount (USD)**; đó chỉ là phần cước trước chiết khấu. Tổng cuối áp dụng chiết khấu một lần cho toàn phương án. Khi gộp khoản phí hoặc chỉ có một nhóm phí, cột giá thể hiện **Net total (USD)** tương ứng tổng cuối. Cách này áp dụng cho chiết khấu phần trăm và số tiền USD cố định, không tự phân bổ chiết khấu vào từng dòng.
+
 ## Khi nội dung thay đổi
 
 Attachment chỉ nằm trong bộ nhớ của phiên soạn thư, không ghi PDF/base64 vào Firestore hoặc localStorage. Tệp gắn với tài khoản, mã báo giá và revision của nội dung công khai, gồm cả thông tin công ty và tỷ giá dùng khi xuất.

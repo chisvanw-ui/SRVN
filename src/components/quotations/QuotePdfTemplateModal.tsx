@@ -35,6 +35,7 @@ import {
 } from '../../domain/pdfTemplateEngine';
 import type { CompanySettings, Language, Quotation, QuotationChargeLine } from '../../domain/types';
 import { calculateQuotationOptionFinancials } from '../../domain/logisticsEngine';
+import { getClassicQuoteSellingSummary } from '../../domain/pdfQuoteFinancials';
 import { ModalDialog, PrimaryButton, SecondaryButton } from '../ui/GlassPrimitives';
 import { useOs } from '../../store/OsContext';
 import {
@@ -149,6 +150,10 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
   const activeFin = useMemo(
     () => calculateQuotationOptionFinancials(activeOpt, quote, company),
     [activeOpt, quote, company]
+  );
+  const classicSellingSummary = useMemo(
+    () => getClassicQuoteSellingSummary(activeOpt, quote, company, splitLocal),
+    [activeOpt, quote, company, splitLocal]
   );
 
   const { freightLines, localLines } = useMemo(
@@ -1091,23 +1096,18 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
 
                   // Group freight options if they share Origin, Destination, and Cont Type (vertical rowSpan like Ha Tinh PDF)
                   const freightRowsMeta = freightDisplayOptions.map((opt) => {
-                    const fLines = opt.lines.filter((l) => l.category !== 'LOCAL');
-                    const freightTotalUsd = fLines.reduce(
-                      (sum, l) => sum + (Number(l.unitSell) || 0) * (Number(l.quantity) || 0),
-                      0
-                    );
+                    const selling = getClassicQuoteSellingSummary(opt, quote, company, splitLocal);
                     const contType = extractContTypeLabel(quote.mode, opt.lines);
                     return {
                       opt,
                       contType,
-                      priceDisplay: formatPdfAmount(
-                        freightTotalUsd > 0
-                          ? freightTotalUsd
-                          : calculateQuotationOptionFinancials(opt, quote, company).netSellUsd,
-                        'USD'
-                      ),
+                      priceUsd: selling.routePriceUsd,
+                      priceKind: selling.routePriceKind,
+                      priceDisplay: formatPdfAmount(selling.routePriceUsd, 'USD'),
                     };
                   });
+                  const onlyFreightPrices = freightRowsMeta.every((row) => row.priceKind === 'FREIGHT_BEFORE_DISCOUNT');
+                  const onlyNetPrices = freightRowsMeta.every((row) => row.priceKind === 'NET_TOTAL');
 
                   const canMergeRoute =
                     freightRowsMeta.length > 1 &&
@@ -1175,6 +1175,48 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                     padding: `${cellPadY}px 7px`,
                     lineHeight: 1.32,
                   };
+                  const summaryLabelStyle: React.CSSProperties = {
+                    ...classicTdStyle, fontWeight: 700, textAlign: 'left', paddingLeft: 8, borderRight: 'none',
+                  };
+                  const summaryAmountStyle: React.CSSProperties = {
+                    ...classicTdStyle, ...numStyle, fontWeight: 700, textAlign: 'right', borderLeft: 'none',
+                  };
+                  // Shared by the split and combined tables. Original-currency sums
+                  // are gross subtotals; the engine's quotation-wide discount is applied once.
+                  const renderSellingSummary = () => <>
+                    {allCurrencyTotals.some((total) => total.currency !== 'USD') && (
+                      <tr>
+                        <td colSpan={3} style={summaryLabelStyle}>
+                          {label('Tạm tính theo nguyên tệ (trước chiết khấu)', 'ORIGINAL CURRENCY SUBTOTALS (BEFORE DISCOUNT)')}
+                        </td>
+                        <td colSpan={2} style={summaryAmountStyle}>
+                          {allCurrencyTotals.map((total) => `${total.currency} ${formatPdfAmount(total.total, total.currency)}`).join(' + ')}
+                        </td>
+                      </tr>
+                    )}
+                    <tr style={{ backgroundColor: '#f8fafc' }}>
+                      <td colSpan={3} style={summaryLabelStyle}>
+                        {label('Tạm tính trước chiết khấu (quy đổi USD)', 'SUBTOTAL BEFORE DISCOUNT (USD EQUIVALENT)')}
+                      </td>
+                      <td colSpan={2} style={summaryAmountStyle} data-pdf-subtotal-usd={classicSellingSummary.grossSellUsd.toFixed(2)}>
+                        USD {formatPdfAmount(classicSellingSummary.grossSellUsd, 'USD')}
+                      </td>
+                    </tr>
+                    {classicSellingSummary.discountUsd > 0 && (
+                      <tr>
+                        <td colSpan={3} style={summaryLabelStyle}>{label('Chiết khấu', 'DISCOUNT')}</td>
+                        <td colSpan={2} style={summaryAmountStyle} data-pdf-discount-usd={classicSellingSummary.discountUsd.toFixed(2)}>
+                          − USD {formatPdfAmount(classicSellingSummary.discountUsd, 'USD')}
+                        </td>
+                      </tr>
+                    )}
+                    <tr>
+                      <td colSpan={3} style={summaryLabelStyle}>TOTAL ALL IN (SUBJECT TO VAT)</td>
+                      <td colSpan={2} style={{ ...summaryAmountStyle, color: '#dc2626', fontSize: bodyPx + 1.2 }} data-pdf-net-total-usd={classicSellingSummary.netSellUsd.toFixed(2)}>
+                        USD {formatPdfAmount(classicSellingSummary.netSellUsd, 'USD')}
+                      </td>
+                    </tr>
+                  </>;
 
                   return (
                     <div
@@ -1329,7 +1371,11 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                               <th style={classicThStyle}>Origin</th>
                               <th style={classicThStyle}>Destination</th>
                               <th style={classicThStyle}>Cont type</th>
-                              <th style={classicThStyle}>Price (USD)</th>
+                              <th style={{ ...classicThStyle, whiteSpace: 'normal', width: 110 }}>
+                                {onlyFreightPrices
+                                  ? label('Cước trước chiết khấu (USD)', 'Freight before discount (USD)')
+                                  : onlyNetPrices ? label('Giá sau chiết khấu (USD)', 'Net total (USD)') : 'Price (USD)'}
+                              </th>
                               <th style={classicThStyle}>Line</th>
                               <th style={classicThStyle}>TT</th>
                               <th style={classicThStyle}>Valid</th>
@@ -1364,8 +1410,15 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                                       {row.contType}
                                     </td>
                                   )}
-                                  <td style={{ ...classicTdStyle, ...numStyle, textAlign: 'center', fontWeight: 700 }}>
+                                  <td style={{ ...classicTdStyle, ...numStyle, textAlign: 'center', fontWeight: 700 }} data-pdf-route-price-usd={row.priceUsd.toFixed(2)} data-pdf-route-price-kind={row.priceKind}>
                                     {row.priceDisplay}
+                                    {!onlyFreightPrices && !onlyNetPrices && (
+                                      <div style={{ fontSize: smallPx, fontWeight: 400, marginTop: 2 }}>
+                                        {row.priceKind === 'FREIGHT_BEFORE_DISCOUNT'
+                                          ? label('Cước trước chiết khấu', 'Freight before discount')
+                                          : label('Giá sau chiết khấu', 'Net total')}
+                                      </div>
+                                    )}
                                   </td>
                                   <td style={{ ...classicTdStyle, textAlign: 'center' }}>
                                     {row.opt.carrierName}
@@ -1451,7 +1504,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                                   colSpan={4}
                                   style={{ ...classicTdStyle, fontWeight: 700, textAlign: 'left', paddingLeft: 8 }}
                                 >
-                                  ESTIMATED TOTAL LOCAL CHARGES* (subjected to VAT)
+                                  ESTIMATED LOCAL CHARGES* (BEFORE DISCOUNT, SUBJECT TO VAT)
                                 </td>
                                 <td style={{ ...classicTdStyle, ...numStyle, textAlign: 'right', fontWeight: 700 }}>
                                   {localCurrencyTotals
@@ -1460,37 +1513,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                                 </td>
                               </tr>
 
-                              {/* TOTAL ALL IN row with red bold total (matches VNPromise official PDF) */}
-                              <tr>
-                                <td
-                                  colSpan={3}
-                                  style={{
-                                    ...classicTdStyle,
-                                    fontWeight: 700,
-                                    textAlign: 'left',
-                                    paddingLeft: 8,
-                                    borderRight: 'none',
-                                  }}
-                                >
-                                  TOTAL ALL IN (SUBJECT TO VAT)
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  style={{
-                                    ...classicTdStyle,
-                                    ...numStyle,
-                                    fontWeight: 700,
-                                    textAlign: 'right',
-                                    color: '#dc2626',
-                                    fontSize: bodyPx + 1.2,
-                                    borderLeft: 'none',
-                                  }}
-                                >
-                                  {allCurrencyTotals
-                                    .map((ct) => `${ct.currency} ${formatPdfAmount(ct.total, ct.currency)}`)
-                                    .join('  +  ')}
-                                </td>
-                              </tr>
+                              {renderSellingSummary()}
                             </tbody>
                           </table>
                         </div>
@@ -1529,30 +1552,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                                   </tr>
                                 );
                               })}
-                              <tr>
-                                <td
-                                  colSpan={3}
-                                  style={{ ...classicTdStyle, fontWeight: 700, paddingLeft: 8, borderRight: 'none' }}
-                                >
-                                  TOTAL ALL IN (SUBJECT TO VAT)
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  style={{
-                                    ...classicTdStyle,
-                                    ...numStyle,
-                                    fontWeight: 700,
-                                    textAlign: 'right',
-                                    color: '#dc2626',
-                                    fontSize: bodyPx + 1.2,
-                                    borderLeft: 'none',
-                                  }}
-                                >
-                                  {allCurrencyTotals
-                                    .map((ct) => `${ct.currency} ${formatPdfAmount(ct.total, ct.currency)}`)
-                                    .join('  +  ')}
-                                </td>
-                              </tr>
+                              {renderSellingSummary()}
                             </tbody>
                           </table>
                         </div>

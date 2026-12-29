@@ -42,6 +42,8 @@ File chính: `quotePdfExport.ts`, `pdfPagination.ts`, `QuotePdfTemplateModal.tsx
 
 Vòng tiếp theo thêm nút **Đính kèm vào email** ngay trong PDF studio: giữ template/bố cục/ngôn ngữ/tùy chọn đang chọn, tạo PDF rồi mở màn hình soạn thư cho đúng báo giá. Attachment chỉ ở bộ nhớ, gắn tài khoản và nội dung công khai của báo giá/công ty; đổi nội dung, báo giá hoặc phiên sẽ bỏ kết quả cũ. Không gửi metadata nội bộ vào SMTP. Sửa tràn ngang do tên PDF dài trên mobile. Xem [quy trình PDF/email](QUOTATION_PDF_EMAIL.md).
 
+Đối chiếu PDF thật phát hiện mẫu Classic ghi TOTAL ALL IN theo tổng trước chiết khấu. Đã sửa cả bảng tách phụ phí và bảng gộp: hiển thị tạm tính, chiết khấu và tổng USD sau chiết khấu bằng financial engine hiện hữu. Breakdown nguyên tệ được ghi rõ trước chiết khấu. Khi tách cước/phụ phí, giá cước là phần cước trước chiết khấu, được quy đổi USD đúng tỷ giá và ghi nhãn rõ; không phân bổ chiết khấu cố định ngầm vào từng phần. Không thay công thức tài chính nghiệp vụ.
+
 ## 5. Đóng gói và vận hành
 
 Có npm lockfile, Node 24, Dockerfile nhiều stage, preflight môi trường, CI lint/unit/rules/emulator/browser/build/HTTP và job build container. ZIP bàn giao được tạo từ source hiện tại trước build trong Docker/CI; loại secret, credential, output kiểm thử và symlink. Runbook bao gồm Cloud Run, VPS, custom domain, PWA và rollback tương thích schema.
