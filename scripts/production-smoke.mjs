@@ -31,9 +31,16 @@ try {
     ['POST', '/api/crm/customers/nonexistent/reassign'], ['GET', '/api/crm/requests'],
     ['POST', '/api/crm/requests'], ['POST', '/api/crm/requests/nonexistent/respond'],
     ['POST', '/api/crm/requests/nonexistent/approve'],
+    ['GET', '/downloads/sunrise-business-os-full-source.zip'],
+    ['HEAD', '/downloads/sunrise-business-os-code-only.zip'],
+    ['GET', '/%64ownloads/CHATGPT_HANDOFF.md'],
   ]) {
     const response = await fetch(`${origin}${path}`, { method, ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: '{}' } : {}) });
     assert.equal(response.status, 401, `${method} ${path} must authenticate before acting`);
+    if (path.includes('downloads') || path.includes('%64ownloads')) {
+      assert.match(response.headers.get('cache-control') || '', /private.*no-store/);
+      assert.match(response.headers.get('vary') || '', /Authorization/i);
+    }
     assert.match(response.headers.get('content-type') || '', /json/); checked += 1;
   }
   for (const path of ['/api/auth/login', '/api/auth/preview-token']) {

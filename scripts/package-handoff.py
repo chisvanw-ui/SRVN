@@ -65,6 +65,7 @@ EXCLUDE_FILE_NAMES = {
     ".ds_store", ".envrc", ".npmrc", ".netrc", ".pypirc",
     ".yarnrc", ".yarnrc.yml", ".git-credentials", ".htpasswd",
     "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
+    "cloudflared.token",
 }
 
 PRIVATE_KEY_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".p8", ".der", ".jks", ".keystore", ".pkcs8", ".ppk", ".gpg", ".pgp"}

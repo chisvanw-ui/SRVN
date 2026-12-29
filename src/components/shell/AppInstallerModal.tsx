@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
   CheckCircle2,
@@ -23,11 +23,14 @@ import {
   buildStaffRolloutGuide,
   buildWindowsInstallerBat,
   buildWindowsUrlShortcut,
+  getDefaultInstallerPreset,
   getDefaultInstallerUrl,
   sanitizeAppUrl,
   triggerTextDownload,
 } from '../../domain/installerGenerator';
 import { useOs } from '../../store/OsContext';
+import { useFirebaseAuth } from '../../store/FirebaseAuthContext';
+import { fetchSourceDownload, SourceDownloadError, triggerSourceDownload, type SourceDownloadFile } from '../../lib/sourceDownloads';
 import { useOnlineStatus, usePWAInstall } from '../../hooks/usePWA';
 import { ModalDialog, PrimaryButton, SecondaryButton } from '../ui/GlassPrimitives';
 
@@ -37,14 +40,63 @@ interface AppInstallerModalProps {
 }
 
 export const AppInstallerModal: React.FC<AppInstallerModalProps> = ({ open, onClose }) => {
-  const { lang, pushToast } = useOs();
+  const { lang, pushToast, currentUser, state, cloudAuthActive } = useOs();
+  const { firebaseUser, profile, authStatus, isCloudAdmin } = useFirebaseAuth();
   const isOnline = useOnlineStatus();
   const { isInstallable, isInstalled, isIOS, install } = usePWAInstall();
 
-  const [urlPreset, setUrlPreset] = useState<'shared' | 'current' | 'custom'>('shared');
+  const [urlPreset, setUrlPreset] = useState<'shared' | 'current' | 'custom'>(() => getDefaultInstallerPreset());
   const [customUrl, setCustomUrl] = useState<string>(() => getDefaultInstallerUrl());
   const [copiedKey, setCopiedKey] = useState<'url' | 'guide' | 'prompt' | null>(null);
   const [downloadedId, setDownloadedId] = useState<string | null>(null);
+  const [sourceDownloading, setSourceDownloading] = useState<SourceDownloadFile | null>(null);
+  const sourceController = useRef<AbortController | null>(null);
+  const canDownloadCloudSource = Boolean(firebaseUser && profile?.uid === firebaseUser.uid && authStatus === 'ACTIVE'
+    && profile.status === 'ACTIVE' && profile.role === 'super_admin' && isCloudAdmin);
+  const canDownloadQaSource = Boolean(import.meta.env.DEV && !firebaseUser && !cloudAuthActive
+    && currentUser?.status === 'ACTIVE' && currentUser.role === 'super_admin' && state.sessionToken);
+  const canDownloadSource = canDownloadCloudSource || canDownloadQaSource;
+
+  useEffect(() => {
+    if (!open || !canDownloadSource) setSourceDownloading(null);
+    return () => { sourceController.current?.abort(); sourceController.current = null; };
+  }, [open, firebaseUser, canDownloadSource, state.sessionToken]);
+
+  const handleSourceDownload = async (filename: SourceDownloadFile) => {
+    if (!canDownloadSource) return;
+    sourceController.current?.abort();
+    const controller = new AbortController();
+    sourceController.current = controller;
+    setSourceDownloading(filename);
+    try {
+      const blob = await fetchSourceDownload(filename, {
+        expectedUser: firebaseUser || undefined,
+        qaToken: canDownloadQaSource ? state.sessionToken || undefined : undefined,
+        signal: controller.signal,
+      });
+      controller.signal.throwIfAborted();
+      triggerSourceDownload(filename, blob);
+      pushToast({ title: lang === 'vi' ? 'Đã bắt đầu tải tệp mã nguồn' : 'Source file download started', tone: 'success' });
+    } catch (error) {
+      if (controller.signal.aborted) return;
+      const code = error instanceof SourceDownloadError ? error.code : '';
+      pushToast({
+        title: lang === 'vi' ? 'Không thể tải tệp mã nguồn' : 'Source download failed',
+        description: code === 'ADMIN_REQUIRED'
+          ? lang === 'vi' ? 'Chỉ tài khoản Admin đang hoạt động và đã xác minh được tải mã nguồn.' : 'An active, verified Admin account is required.'
+          : code === 'AUTH_REQUIRED' || code === 'AUTH_SESSION_CHANGED'
+            ? lang === 'vi' ? 'Phiên đăng nhập đã thay đổi. Vui lòng đăng nhập lại rồi thử lại.' : 'Your session changed. Sign in again and retry.'
+            : code === 'SOURCE_NOT_FOUND'
+              ? lang === 'vi' ? 'Bản triển khai này chưa có gói bàn giao được yêu cầu.' : 'This deployment does not contain the requested handoff file.'
+              : code === 'SOURCE_DOWNLOAD_TIMEOUT'
+                ? lang === 'vi' ? 'Quá thời gian tải tệp. Vui lòng kiểm tra kết nối rồi thử lại.' : 'The download timed out. Check your connection and retry.'
+                : lang === 'vi' ? 'Không nhận được tệp hợp lệ. Vui lòng kiểm tra kết nối rồi thử lại.' : 'A valid file was not received. Check your connection and retry.',
+        tone: 'warning',
+      });
+    } finally {
+      if (sourceController.current === controller) { sourceController.current = null; setSourceDownloading(null); }
+    }
+  };
 
   const chatgptStarterPrompt = useMemo(
     () =>
@@ -232,8 +284,8 @@ export const AppInstallerModal: React.FC<AppInstallerModalProps> = ({ open, onCl
           </div>
           <p className="text-[11px] text-slate-500 dark:text-slate-400">
             {lang === 'vi'
-              ? 'Mẹo: Khi phát cho 15 nhân sự, nên dùng "Link chung (15 NV)" hoặc tên miền riêng của công ty để mọi người luôn vào đúng bản ổn định.'
-              : 'Tip: Use the Shared URL or your custom company domain when distributing to all 15 staff.'}
+              ? 'Bộ cài mặc định dùng địa chỉ HTTPS đang mở. Kiểm tra đường dẫn trước khi gửi cho 15 nhân sự; vẫn có thể chọn link chung hoặc tên miền khác.'
+              : 'Installers default to the HTTPS address currently open. Check the URL before sharing with all 15 staff; Shared and Custom URLs remain available.'}
           </p>
         </div>
 
@@ -451,7 +503,7 @@ export const AppInstallerModal: React.FC<AppInstallerModalProps> = ({ open, onCl
         </div>
 
         {/* Source Code Bundle for ChatGPT / Developer Handoff */}
-        <div className="rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 p-4 space-y-3">
+        {canDownloadSource && <div className="rounded-2xl border border-blue-200/80 dark:border-blue-900/60 bg-blue-50/50 dark:bg-blue-950/20 p-4 space-y-3">
           <div className="space-y-0.5">
             <h4 className="text-xs font-bold text-slate-900 dark:text-white flex items-center gap-1.5">
               <Package className="w-3.5 h-3.5 text-blue-600 dark:text-blue-400" />
@@ -466,30 +518,35 @@ export const AppInstallerModal: React.FC<AppInstallerModalProps> = ({ open, onCl
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            <a
-              href="/downloads/sunrise-business-os-code-only.zip"
-              download="sunrise-business-os-code-only.zip"
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11.5px] font-semibold transition"
+            <button
+              type="button"
+              disabled={Boolean(sourceDownloading)}
+              onClick={() => void handleSourceDownload('sunrise-business-os-code-only.zip')}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl bg-blue-600 hover:bg-blue-700 text-white text-[11.5px] font-semibold transition disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              {lang === 'vi' ? 'Bản gọn cho ChatGPT (~0.95 MB)' : 'Code-only for ChatGPT (~0.95 MB)'}
-            </a>
-            <a
-              href="/downloads/sunrise-business-os-full-source.zip"
-              download="sunrise-business-os-full-source.zip"
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-[11.5px] font-semibold transition"
+              {sourceDownloading === 'sunrise-business-os-code-only.zip' ? lang === 'vi' ? 'Đang tải…' : 'Downloading…'
+                : lang === 'vi' ? 'Bản gọn cho ChatGPT' : 'Code-only for ChatGPT'}
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(sourceDownloading)}
+              onClick={() => void handleSourceDownload('sunrise-business-os-full-source.zip')}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-800 dark:text-slate-100 text-[11.5px] font-semibold transition disabled:opacity-50"
             >
               <Download className="w-3.5 h-3.5" />
-              {lang === 'vi' ? 'Bản đầy đủ chạy local (~17.5 MB)' : 'Full runnable source (~17.5 MB)'}
-            </a>
-            <a
-              href="/downloads/CHATGPT_HANDOFF.md"
-              download="CHATGPT_HANDOFF.md"
-              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11.5px] font-semibold transition"
+              {sourceDownloading === 'sunrise-business-os-full-source.zip' ? lang === 'vi' ? 'Đang tải…' : 'Downloading…'
+                : lang === 'vi' ? 'Bản đầy đủ chạy local' : 'Full runnable source'}
+            </button>
+            <button
+              type="button"
+              disabled={Boolean(sourceDownloading)}
+              onClick={() => void handleSourceDownload('CHATGPT_HANDOFF.md')}
+              className="inline-flex items-center gap-1.5 h-8 px-3 rounded-xl border border-slate-200 dark:border-slate-700 bg-white dark:bg-slate-900 hover:bg-slate-50 dark:hover:bg-slate-800 text-slate-700 dark:text-slate-200 text-[11.5px] font-semibold transition disabled:opacity-50"
             >
               <FileText className="w-3.5 h-3.5" />
-              CHATGPT_HANDOFF.md
-            </a>
+              {sourceDownloading === 'CHATGPT_HANDOFF.md' ? lang === 'vi' ? 'Đang tải…' : 'Downloading…' : 'CHATGPT_HANDOFF.md'}
+            </button>
             <SecondaryButton
               size="sm"
               onClick={() =>
@@ -505,7 +562,7 @@ export const AppInstallerModal: React.FC<AppInstallerModalProps> = ({ open, onCl
               {lang === 'vi' ? 'Chép prompt ChatGPT' : 'Copy ChatGPT prompt'}
             </SecondaryButton>
           </div>
-        </div>
+        </div>}
 
         {/* Optional PWABuilder tip */}
         <div className="flex flex-wrap items-center justify-between gap-2 text-[11px] text-slate-500 dark:text-slate-400 px-1">

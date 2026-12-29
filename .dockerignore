@@ -12,7 +12,12 @@ playwright-report
 **/*service-account*.json
 **/*serviceAccount*.json
 **/*credentials*.json
+firebase-admin-credentials.json
 **/*.pem
 **/*.key
 .firebase
 .cache
+**/secrets
+**/.secrets
+**/cloudflared.token
+**/runtime.env

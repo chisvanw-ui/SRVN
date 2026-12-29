@@ -23,6 +23,8 @@ describe('Express route authentication gates (no external services)', () => {
     ['POST', '/api/crm/tax-check'], ['POST', '/api/crm/customers'], ['GET', '/api/crm/customers/test/summary'],
     ['PATCH', '/api/crm/customers/test/identity'], ['POST', '/api/crm/customers/test/reassign'],
     ['GET', '/api/crm/requests'], ['POST', '/api/crm/requests'], ['POST', '/api/crm/requests/test/respond'], ['POST', '/api/crm/requests/test/approve'],
+    ['GET', '/downloads/sunrise-business-os-full-source.zip'], ['HEAD', '/downloads/sunrise-business-os-code-only.zip'],
+    ['GET', '/%64ownloads/CHATGPT_HANDOFF.md'],
   ])('%s %s rejects anonymous requests before provider work', async (method, path) => {
     const response = await fetch(`${origin}${path}`, { method, ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: '{}' } : {}) });
     expect(response.status).toBe(401);

@@ -1,6 +1,6 @@
 # Chuẩn bị triển khai Sunrise Business OS
 
-**Đích phát hành đã được chủ dự án chọn: Cloud Run + Firebase hiện tại.** Project `named-howl-6km2h`, database `ai-studio-sunrisebusinesso-5a9401b5-4acd-4f3d-8f92-be132c253b1f`; phiên bản ứng dụng giữ nguyên `0.0.0`. Chủ dự án đã yêu cầu phát hành online. **Chưa triển khai Production, chưa chạy migration thật:** phiên làm việc chưa có deployment credential/ADC, Google Cloud Console trả HTTP 403, chưa xác minh inventory/backup/IAM hoặc provider thật. CI phải đạt trên commit phát hành; kết quả local không thay thế gate đó. Không merge hoặc áp dụng rules mới độc lập với kế hoạch chuyển đổi dữ liệu.
+**Hướng phát hành hiện tại: PC Windows 10/11 chạy liên tục + named Cloudflare Tunnel + Firebase hiện tại.** Chủ dự án đã có tên miền `sunrisevnlog.com`; hostname đề xuất là `https://os.sunrisevnlog.com`. Xem [PC_SELF_HOST.md](PC_SELF_HOST.md) và [PC_HOST_VERIFICATION.md](PC_HOST_VERIFICATION.md). Project `named-howl-6km2h`, database `ai-studio-sunrisebusinesso-5a9401b5-4acd-4f3d-8f92-be132c253b1f`; phiên bản giữ nguyên `0.0.0`. Chủ dự án đã yêu cầu phát hành online. **Chưa triển khai Production, chưa chạy migration thật:** chưa có kết nối PC hoặc credential/provider thật, chưa xác minh inventory/backup/IAM. CI phải đạt trên commit phát hành; kết quả local không thay thế gate đó. Không merge hoặc áp dụng rules mới độc lập với kế hoạch chuyển đổi dữ liệu. Phần Cloud Run dưới đây giữ làm phương án thay thế; lựa chọn trước đó gặp Console HTTP 403 và không còn là hướng hosting chính.
 
 ## 1. Các thành phần đã chuẩn bị
 
@@ -103,6 +103,8 @@ Rollback ứng dụng và rules phải tương thích schema v2. Không khôi ph
 Trung tâm PWA hiện hữu vẫn được giữ. Tauri `.exe` là hạng mục đóng gói riêng, chưa được build/ký trong candidate này: cần xử lý Google Sign-In qua browser hệ thống, cập nhật ứng dụng, code signing và kiểm tra Windows. Không coi file `.bat`/`.url` PWA là một bản Tauri `.exe`.
 
 ### Gói source tải từ trung tâm bộ cài
+
+`/downloads/*` được bảo vệ bằng Firebase Bearer token và quyền ACTIVE Admin ở production, gồm HEAD/Range/conditional requests. UI tải source qua fetch có token; PWA chỉ precache tài nguyên công khai. Bộ cài ưu tiên current HTTPS origin hợp lệ để không đưa nhân viên sang bản host cũ. Dev/preview server không phải production server; không công bố Vite development hoặc `npm run preview` lên Internet vì chúng không chạy qua Express auth.
 
 Docker build chạy `npm ci` theo lockfile, kiểm tra TypeScript, tạo lại ZIP bằng Python rồi mới chạy Vite. Hai ZIP trong `dist/downloads` vì vậy lấy từ source đã COPY vào lần build đó, không dùng ZIP baseline còn trong `public/downloads`. Python 3 chỉ được cài trong build stage; runtime vẫn là Node.js 24.
 

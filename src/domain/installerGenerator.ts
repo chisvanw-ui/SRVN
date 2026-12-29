@@ -22,14 +22,16 @@ export function sanitizeAppUrl(raw: string): string {
   }
 }
 
+export function getDefaultInstallerPreset(origin = typeof window === 'undefined' ? '' : window.location.origin): 'shared' | 'current' {
+  try {
+    const url = new URL(origin);
+    const developmentHost = /^(?:localhost|127(?:\.\d{1,3}){3}|\[::1\])$/i.test(url.hostname) || url.hostname.includes('ais-dev-');
+    return url.protocol === 'https:' && !developmentHost ? 'current' : 'shared';
+  } catch { return 'shared'; }
+}
+
 export function getDefaultInstallerUrl(): string {
-  if (typeof window === 'undefined') return SHARED_APP_URL;
-  const origin = window.location.origin;
-  if (origin.includes('ais-dev-')) return SHARED_APP_URL;
-  if (origin.startsWith('http://localhost') || origin.startsWith('http://127.0.0.1')) {
-    return SHARED_APP_URL;
-  }
-  return sanitizeAppUrl(origin);
+  return getDefaultInstallerPreset() === 'current' ? sanitizeAppUrl(window.location.origin) : SHARED_APP_URL;
 }
 
 /**

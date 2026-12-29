@@ -240,6 +240,7 @@ export async function main() {
       const blocked = (await events(path.join(controlRoot, 'application.ndjson'))).filter((event) => ['network-blocked', 'module-blocked'].includes(event.event));
       throw new Error(`${error.message}${blocked.length ? `\nGuard events: ${JSON.stringify(blocked)}` : ''}`);
     }
+    assert.equal(listening.address, '0.0.0.0', 'The default container listener must remain compatible.');
     const origin = `http://127.0.0.1:${listening.port}`;
     const checks = [];
     async function request(method, route, status, type) {
@@ -279,14 +280,25 @@ export async function main() {
     assert.ok(entryScript, 'Built HTML must reference a bundled script.');
     await (await request('GET', entryScript, 200, /javascript/)).arrayBuffer();
     for (const filename of ['sunrise-business-os-code-only.zip', 'sunrise-business-os-full-source.zip']) {
-      const response = await request('HEAD', `/downloads/${filename}`, 200, /zip/);
-      assert.equal(Number(response.headers.get('content-length')), (await lstat(path.join(runtimeRoot, 'dist/downloads', filename))).size);
+      const response = await request('HEAD', `/downloads/${filename}`, 401, /json/);
+      assert.match(response.headers.get('cache-control') || '', /private.*no-store/);
+      assert.match(response.headers.get('vary') || '', /Authorization/i);
     }
     const stopped = await stop(server);
     assert.ok(stopped.code === 0 || stopped.signal === 'SIGTERM', `Production server exited unexpectedly: ${stopped.output}`);
     server = null;
-    const observed = (await Promise.all(['preflight', 'invalid-preflight', 'invalid-direct-start', 'application'].map((label) => events(path.join(controlRoot, `${label}.ndjson`))))).flat();
-    assert.equal(observed.filter((event) => event.event === 'guard-ready').length, 4, 'Every application/preflight process must load the guard.');
+    // Exercise the actual PC entry point binding, not only the supervisor fixture.
+    server = launch([...nodeFlags, 'server.ts'], { cwd: runtimeRoot, env: envFor('loopback-application', { SRVN_LISTEN_HOST: '127.0.0.1' }), timeoutMs: 0 });
+    const loopbackListener = await waitForListener(server);
+    assert.equal(loopbackListener.address, '127.0.0.1', 'PC hosting must bind only to loopback.');
+    const loopbackHealth = await fetch(`http://127.0.0.1:${loopbackListener.port}/api/health`, { redirect: 'error', signal: AbortSignal.timeout(5000) });
+    assert.equal(loopbackHealth.status, 200);
+    assert.equal((await loopbackHealth.json()).status, 'ok');
+    checks.push({ method: 'GET', path: '/api/health', status: 200, listener: '127.0.0.1' });
+    await stop(server);
+    server = null;
+    const observed = (await Promise.all(['preflight', 'invalid-preflight', 'invalid-direct-start', 'application', 'loopback-application'].map((label) => events(path.join(controlRoot, `${label}.ndjson`))))).flat();
+    assert.equal(observed.filter((event) => event.event === 'guard-ready').length, 5, 'Every application/preflight process must load the guard.');
     assert.deepEqual(observed.filter((event) => ['network-blocked', 'module-blocked'].includes(event.event)), [], 'Application code attempted an outbound request or escaped the staged runtime.');
     const modules = [...new Set(observed.filter((event) => event.event === 'module').map((event) => event.path))];
     assert.ok(modules.some((entry) => entry.startsWith('node_modules/express/')), 'Verify that real installed production dependencies were loaded.');
@@ -299,6 +311,7 @@ export async function main() {
       installedLockedPackages: installed.filter((entry) => entry.exists).length, devOnlyPackagesInstalled: unexpectedDev,
       loadedModuleFiles: modules.length, productionDependencyModuleFiles: modules.filter((entry) => entry.startsWith('node_modules/')).length,
       preflightChecks: 3, guardChecks: 5, applicationOutboundAttempts: 0, moduleEscapes: 0,
+      listenerChecks: ['0.0.0.0 default for containers', '127.0.0.1 explicit for PC'],
       fixtureConfigOverrides: ['projectId=demo-srvn-runtime', 'firestoreDatabaseId=(default)'],
       httpChecks: checks, durationMs: Date.now() - startedAt,
       limitations: ['No Docker image build/run or container USER/OS verification.', 'No live Firebase/ADC/SMTP/Gemini requests, valid-token flows or Enterprise database checks.', 'Consumes the existing dist build; does not execute the frontend or prove ZIP source freshness.'],

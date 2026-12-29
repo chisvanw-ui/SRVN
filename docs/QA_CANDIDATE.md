@@ -1,10 +1,12 @@
 # Hồ sơ kiểm tra candidate — 29/12/2026
 
+> **Cập nhật hướng hosting:** Người dùng đã chuyển sang PC Windows 10/11 + tên miền `sunrisevnlog.com` + Firebase hiện tại. Kiểm tra mới của supervisor, bảo vệ source downloads và gói Windows nằm trong [PC_HOST_VERIFICATION.md](PC_HOST_VERIFICATION.md). Các số liệu bên dưới ghi nhận đợt sửa nghiệp vụ tại `08709771`, không tự trở thành bằng chứng Windows/live deployment. Chưa nối PC, đổi DNS hoặc phát hành production.
+
 Repository: `chisvanw-ui/SRVN`. Baseline: `514678ccc0d6168ce115f73094d658e9d749a8fd`, Git tree `6eef137c398a0e0674be05d3699e6226e4f71890`. Phiên bản package giữ nguyên `0.0.0`.
 
 **Đợt phát hành hiện tại tiếp nối candidate CRM `be51122b9146602aa2b90f3fada19bf155a15326`: unit, emulator, TypeScript, rules lint, hai bộ browser, build, production smoke và runtime isolation đã đạt trên source sửa nghiệp vụ cuối.** Bằng chứng runtime mới nhất ghi nhận lúc **21:21:11 ngày 29/12/2026, UTC+07:00**. Kết quả đóng gói, đối chiếu patch và SHA-256 được bàn giao riêng cùng artifact; các gate này chưa phải chứng nhận production. Các sửa mới gồm báo giá → lô hàng → hóa đơn, payment ledger, dữ liệu vận hành, CRM Maker-Checker/retry, startup preflight và probe dữ liệu chỉ đọc.
 
-Người dùng **đã ủy quyền triển khai production** và xác nhận Cloud Run cùng project Firebase `named-howl-6km2h`; dùng named database trong `firebase-applet-config.json`. Chưa merge hoặc deploy: phiên truy cập Cloud Console hiện trả 403, chưa có deploy authentication, CI và dữ liệu production chưa được xác minh đầy đủ. Không migration dữ liệu thật, gửi email thật hoặc gọi AI trả phí trong bộ kiểm tra.
+Người dùng **đã ủy quyền triển khai production**. Ở đợt sửa nghiệp vụ này, đích ban đầu là Cloud Run cùng project Firebase `named-howl-6km2h`; hướng hosting mới được ghi ở đầu tài liệu, named database giữ nguyên. Chưa merge hoặc deploy: Cloud Console ở đợt trước trả 403, hiện chưa có kết nối PC/credential thật; CI và dữ liệu production chưa được xác minh đầy đủ. Không migration dữ liệu thật, gửi email thật hoặc gọi AI trả phí trong bộ kiểm tra.
 
 ## Kết quả thực thi
 

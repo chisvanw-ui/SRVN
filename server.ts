@@ -16,6 +16,7 @@ import { formatCooldownMessage, formatGeminiUserError, getQuotaCooldownUntil, is
 import { handleDeliveryStatus, handleInviteEmail, handleWorkspaceEmail, smtpConfigured } from './server/mailService.ts';
 import { loadCloudThreadContext } from './server/cloudChatContext.ts';
 import { createCrmRouter } from './server/crmRoutes.ts';
+import { createFrontendFiles } from './server/frontendFiles.ts';
 import { assertProductionEnvironment } from './scripts/check-production-env.mjs';
 
 let sharedGeminiClient: GoogleGenAI | null = null;
@@ -36,6 +37,7 @@ function getGeminiClient(): GoogleGenAI {
 const scheduleSearchRequests = new SharedRequestCache<Record<string, unknown>>({ ttlMs: 20 * 60_000, maxEntries: 200 });
 
 const PORT = Number(process.env.PORT || 3000);
+const LISTEN_HOST = process.env.SRVN_LISTEN_HOST || '0.0.0.0';
 const isProduction = process.env.NODE_ENV === 'production';
 const qaEnabled = !isProduction && process.env.ENABLE_QA_LOGIN === 'true' && Boolean(process.env.QA_DEMO_PASSWORD);
 
@@ -147,6 +149,19 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
     if (_req.path === '/api' || _req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
     next();
   });
+
+  // Source handoffs are private even when their build files live under dist.
+  // Production static responses use an exact file manifest, so Windows aliases
+  // cannot fall through to an unprotected filesystem lookup.
+  const frontendFiles = await createFrontendFiles({
+    root: path.resolve(process.cwd(), isProduction ? 'dist' : 'public'),
+    production: isProduction,
+    authenticateQa: qaEnabled ? (token) => {
+      const email = verifySessionToken(token);
+      return email ? connectStore.findUserByEmail(email) || null : null;
+    } : undefined,
+  });
+  app.use(frontendFiles.downloads);
 
   // Firebase identity and current membership are verified for every sensitive
   // API request. Firestore client-side rules do not protect Express routes.
@@ -1653,18 +1668,7 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
     app.use(vite.middlewares);
   } else if (options.serveFrontend !== false) {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(
-      express.static(distDir, {
-        setHeaders: (res, filePath) => {
-          if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-          }
-          if (filePath.endsWith('sw.js')) {
-            res.setHeader('Service-Worker-Allowed', '/');
-          }
-        },
-      })
-    );
+    app.use(frontendFiles.assets);
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ error: 'API endpoint not found.' });
@@ -1682,8 +1686,8 @@ export async function startServer() {
   // Direct `node server.ts` deployments must enforce the same checks as npm prestart.
   assertProductionEnvironment();
   const app = await createApp();
-  return app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Sunrise Business OS running on http://0.0.0.0:${PORT}`);
+  return app.listen(PORT, LISTEN_HOST, () => {
+    console.log(`Sunrise Business OS running on http://${LISTEN_HOST}:${PORT}`);
   });
 }
 

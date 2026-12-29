@@ -46,6 +46,8 @@ export default defineConfig(() => {
         },
         workbox: {
           globPatterns: ['**/*.{js,css,html,ico,png,svg,woff,woff2}'],
+          globIgnores: ['**/node_modules/**/*', '**/[dD][oO][wW][nN][lL][oO][aA][dD][sS]/**'],
+          navigateFallbackDenylist: [/^\/downloads(?:\/|$)/i],
           maximumFileSizeToCacheInBytes: 8 * 1024 * 1024,
           runtimeCaching: [
             {
