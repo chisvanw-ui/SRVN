@@ -1,16 +1,18 @@
 import { auth } from './firebase';
+import type { User as FirebaseUser } from 'firebase/auth';
 
 /** Send credentials only to this application's API; refresh an expired ID token once. */
-export async function authenticatedFetch(path: string, init: RequestInit = {}): Promise<Response> {
+export async function authenticatedFetch(path: string, init: RequestInit = {}, expectedUser?: FirebaseUser): Promise<Response> {
   if (!path.startsWith('/api/') || /[\\\r\n]/.test(path)) {
     throw new Error('Authenticated requests must use a relative /api/ URL.');
   }
   init.signal?.throwIfAborted();
   await auth.authStateReady();
   const user = auth.currentUser;
+  if (expectedUser && user !== expectedUser) throw new Error('AUTH_SESSION_CHANGED: Please sign in again.');
   const headers = new Headers(init.headers);
   const assertSameSession = () => {
-    if (user && auth.currentUser?.uid !== user.uid) throw new Error('AUTH_SESSION_CHANGED: Please sign in again.');
+    if (user && auth.currentUser !== user) throw new Error('AUTH_SESSION_CHANGED: Please sign in again.');
   };
   if (user) {
     const token = await user.getIdToken();
@@ -29,7 +31,7 @@ export async function authenticatedFetch(path: string, init: RequestInit = {}): 
   assertSameSession();
   // A rejected credential is checked before every protected handler. No network/5xx retry
   // is performed here, particularly for email or other requests with side effects.
-  if (response.status === 401 && user && auth.currentUser?.uid === user.uid) {
+  if (response.status === 401 && user && auth.currentUser === user) {
     init.signal?.throwIfAborted();
     const refreshedToken = await user.getIdToken(true);
     assertSameSession();

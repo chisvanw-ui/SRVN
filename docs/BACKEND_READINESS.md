@@ -50,6 +50,12 @@ Cloud `POST /api/connect/ai` đọc `settings/workspace_sync` và chỉ nhận s
 
 SSE Firebase kiểm tra lại identity mỗi 60 giây và đóng khi token hết hạn. Cloud UI tiếp tục lưu chat trên Firestore. `connectStore` dùng RAM cho đường Connect tương thích; dữ liệu này mất khi restart và không chia sẻ giữa các instance. Production khởi tạo store rỗng, không nạp seed hoặc đồng bộ seed lên Firestore.
 
+### CRM bổ sung sau candidate 108840c
+
+Nhóm `/api/crm/*` được mount sau Firebase Auth, `crm:view` và rate limiter theo actor; service kiểm tra lại quyền ghi, hồ sơ ACTIVE/Admin marker, team và revision trong transaction. Có tạo/sửa MST/chuyển trực tiếp khách hàng, exact-tax lookup, scoped summary, request TRANSFER/SWAP, đồng thuận và duyệt độc lập. Chỉ trả minimal DTO khi hồ sơ nằm ngoài scope, không phát tán contact/tài chính. Giao dịch swap cập nhật cả hai customer/claim/request/audit nguyên tử và không sửa owner báo giá/lô hàng.
+
+API yêu cầu đồng thời workspace-v2 marker và `settings/customer_identity` schema v1. Registry/request/command ledger server-only, không có fallback ghi trực tiếp. Pending list phân trang 30 bằng index, có filter riêng để tránh tải lịch sử theo chu kỳ. Hợp đồng chi tiết và rollout: [CRM_IDENTITY_ROLLOUT.md](CRM_IDENTITY_ROLLOUT.md); kiểm chứng hiện hành: **14 CRM + 23 rules + 2 ledger = 39 ca emulator PASS**, **27 auth gate cases PASS** trong tổng unit.
+
 ## 3. Ngân sách AI và lịch tàu
 
 - Grounded search dùng ngân sách mặc định 24 giây: primary tối đa 14 giây, fallback tối đa phần còn lại và không quá 10 giây. SDK không tự retry (`maxRetries: 0`); mỗi lần gọi nhận `AbortSignal` và timeout thật.
@@ -93,9 +99,9 @@ Nguồn: [mailService.ts](../server/mailService.ts). Ledger chưa có quy trình
 | Kiểm tra đã thực hiện | Kết quả và giới hạn |
 | --- | --- |
 | `npm run lint` ở mốc backend | Đạt. Chạy lại sau khi gộp toàn bộ thay đổi. |
-| `npx vitest run server/__tests__ src/domain/__tests__/sunriseConnect.test.ts` | Được chạy trong bộ unit tổng; xem [QA_CANDIDATE.md](QA_CANDIDATE.md) cho tổng số cuối. Hai ca ledger được skip khi chưa có emulator. Phạm vi gồm auth/membership, API gates, timeout/hủy/gộp/cache, email idempotency/UNKNOWN/PDF, cloud context ACL, QA seed và quản lý trong lời mời. |
+| `npx vitest run server/__tests__ src/domain/__tests__/sunriseConnect.test.ts` | Được chạy trong bộ unit tổng; xem [QA_CANDIDATE.md](QA_CANDIDATE.md) cho tổng số cuối. Các ca ledger/CRM được skip khi chưa có emulator. Phạm vi gồm auth/membership, API gates, timeout/hủy/gộp/cache, email idempotency/UNKNOWN/PDF, cloud context ACL, QA seed và quản lý trong lời mời. |
 | API gates + request control sau khi gắn limiter cho Connect AI | 24/24 ca đạt; không gọi provider thật. Đây là tập con của bộ backend trên. |
-| Firestore Emulator với Java 25 | 2/2 ca ledger đạt, chạy cùng 19/19 ca rules; tổng 21/21, exit 0. Ledger dùng project riêng `demo-srvn-ledger`, kiểm tra 15 reservation đồng thời, receipt sau tạo adapter mới, key conflict, UNKNOWN và cách ly UID. Không gọi SMTP. |
+| Firestore Emulator với Java 25 | **39/39 đạt**: 23 rules, 14 CRM, 2 ledger; exit 0. CRM dùng project riêng `demo-srvn-crm`; ledger dùng `demo-srvn-ledger`, kiểm tra 15 reservation đồng thời, receipt sau tạo adapter mới, key conflict, UNKNOWN và cách ly UID. Không gọi SMTP. |
 | Review Docker tĩnh | Các import runtime được bao phủ bởi `server.ts`, `server/*`, `src/domain/*`, config Firebase và dependencies production. Chưa build/chạy image Docker thật trong phần kiểm tra backend này. |
 
 Các test ledger chỉ chạy với emulator loopback; không có `FIRESTORE_EMULATOR_HOST` sẽ skip. Kết quả emulator không chứng minh ADC/IAM, named database Enterprise, indexes, Firebase sign-in/thu hồi token thật, SMTP/TLS/deliverability, model Gemini hoặc grounding đã hoạt động trên môi trường triển khai. Production HTTP/PWA/browser smoke và kết quả tổng được ghi trong tài liệu bàn giao của đợt phát hành.

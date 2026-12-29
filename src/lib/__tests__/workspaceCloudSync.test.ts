@@ -19,10 +19,11 @@ vi.mock('firebase/firestore', () => ({
     return vi.fn();
   },
 }));
-import { flushWorkspaceDiffs, subscribeWorkspaceRecords } from '../workspaceCloudSync';
+import { flushWorkspaceDiffs, subscribeWorkspaceRecords, requiresCustomerCommand } from '../workspaceCloudSync';
 
 const actor = { uid: 'admin', name: 'Admin', role: 'super_admin' as const, departmentId: 'sales' };
 const customer = (id: string) => ({ kind: 'customer' as const, entityId: id, payload: JSON.stringify({ id, ownerId: 'admin', companyName: id }), deleted: false });
+const rate = (id: string) => ({ kind: 'rate' as const, entityId: id, payload: JSON.stringify({ id, baseBuyRate: 100 }), deleted: false });
 beforeEach(() => {
   vi.clearAllMocks(); sdk.listeners.length = 0;
   sdk.commit.mockResolvedValue(undefined);
@@ -31,25 +32,44 @@ beforeEach(() => {
 describe('workspace writes acknowledge only complete successful batches', () => {
   it('keeps a failed batch unacknowledged and never falls back to partial individual writes', async () => {
     sdk.commit.mockRejectedValue({ code: 'unavailable' });
-    const result = await flushWorkspaceDiffs([customer('a'), customer('b')], actor);
+    const result = await flushWorkspaceDiffs([rate('a'), rate('b')], actor);
     expect(result.written).toBe(0); expect(result.acknowledged).toEqual([]);
     expect(result.failed.map((row) => row.reason)).toEqual(['NETWORK', 'NETWORK']);
     expect(sdk.setDoc).not.toHaveBeenCalled();
   });
   it('emits revisioned map payloads and limits each batch to five operations', async () => {
-    const result = await flushWorkspaceDiffs(Array.from({ length: 12 }, (_, i) => customer(`c${i}`)), actor);
+    const result = await flushWorkspaceDiffs(Array.from({ length: 12 }, (_, i) => rate(`c${i}`)), actor);
     expect(sdk.commit).toHaveBeenCalledTimes(3); expect(result.acknowledged).toHaveLength(12);
     const data = sdk.set.mock.calls[0][1];
-    expect(data.payload).toEqual({ id: 'c0', ownerId: 'admin', companyName: 'c0' });
+    expect(data.payload).toEqual({ id: 'c0', baseBuyRate: 100 });
     expect(data.schemaVersion).toBe(2); expect(data.revision).toBe(1);
   });
   it('returns validation/role failures without acknowledging or submitting them', async () => {
     const result = await flushWorkspaceDiffs([
       { kind: 'rate', entityId: 'r', payload: '{"id":"r"}', deleted: false },
-      { kind: 'customer', entityId: 'c', payload: '{"id":"c"}', deleted: false },
+      { kind: 'quotation', entityId: 'c', payload: '{"id":"c"}', deleted: false },
     ], { ...actor, role: 'sales_executive' });
     expect(result.failed.map((row) => row.reason)).toEqual(['FORBIDDEN', 'INVALID']);
     expect(sdk.commit).not.toHaveBeenCalled();
+  });
+  it('keeps forbidden customer commands out of otherwise valid batches', async () => {
+    const result = await flushWorkspaceDiffs([customer('a'), rate('r')], actor);
+    expect(result.failed).toEqual([{ key: 'customer::a', reason: 'FORBIDDEN' }]);
+    expect(result.acknowledged.map((row) => row.key)).toEqual(['rate::r']);
+    expect(sdk.set).toHaveBeenCalledOnce();
+  });
+  it('permits regular CRM edits but blocks every generic identity/owner/deletion path', async () => {
+    const source = { id: 'a', ownerId: 'admin', ownerName: 'Admin', taxCode: '0123456789', country: 'VN', stage: 'NEW' };
+    const previous = buildWorkspaceStoredRecord('customer', 'a', JSON.stringify(source), actor);
+    const edit = { ...customer('a'), previous, payload: JSON.stringify({ ...source, stage: 'QUALIFIED' }) };
+    expect(requiresCustomerCommand(edit)).toBe(false);
+    const result = await flushWorkspaceDiffs([edit], actor);
+    expect(result.written).toBe(1); expect(result.acknowledged[0].storage.revision).toBe(2);
+    for (const field of ['ownerId', 'ownerName', 'taxCode', 'country']) {
+      expect(requiresCustomerCommand({ ...edit, payload: JSON.stringify({ ...source, [field]: 'changed' }) })).toBe(true);
+    }
+    expect(requiresCustomerCommand({ ...edit, deleted: true })).toBe(true);
+    expect(requiresCustomerCommand({ ...edit, previous: { ...previous, deleted: true } })).toBe(true);
   });
 });
 

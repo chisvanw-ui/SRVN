@@ -15,6 +15,7 @@ import { ApiError, createRateLimiter, requestCancellation, sendApiError, SharedR
 import { formatCooldownMessage, formatGeminiUserError, getQuotaCooldownUntil, isQuotaExceededError, isQuotaInCooldown, runGroundedSearchWithFallback } from './server/groundedSearch.ts';
 import { handleDeliveryStatus, handleInviteEmail, handleWorkspaceEmail, smtpConfigured } from './server/mailService.ts';
 import { loadCloudThreadContext } from './server/cloudChatContext.ts';
+import { createCrmRouter } from './server/crmRoutes.ts';
 
 let sharedGeminiClient: GoogleGenAI | null = null;
 let sharedGeminiKey = '';
@@ -152,11 +153,13 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
   const mailLimiter = createRateLimiter({ maxRequests: 10, windowMs: 60_000 });
   const inviteLimiter = createRateLimiter({ maxRequests: 5, windowMs: 60_000 });
   const qaLimiter = createRateLimiter({ maxRequests: 10, windowMs: 60_000 });
+  const crmLimiter = createRateLimiter({ maxRequests: 90, windowMs: 60_000 });
   app.use('/api/ai', requireFirebaseAuth, requireAnyPermission('ai:use'), aiLimiter);
   app.use('/api/schedules', requireFirebaseAuth, requireAnyPermission('pricing:view', 'shipment:view'), aiLimiter);
   app.use('/api/tracking', requireFirebaseAuth, requireAnyPermission('shipment:view'), aiLimiter);
   app.use('/api/email', requireFirebaseAuth, requireAnyPermission('crm:view', 'pricing:view', 'finance:view'));
   app.use('/api/invites', requireFirebaseAuth, requireAdmin);
+  app.use('/api/crm', requireFirebaseAuth, requireAnyPermission('crm:view'), crmLimiter, createCrmRouter());
 
   app.get('/api/health', (_req, res) => {
     res.json({

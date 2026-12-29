@@ -52,6 +52,18 @@ Thêm `npm run test:runtime`: đọc các COPY của runtime stage, cài mới p
 
 Giữ Trucking trong Quotations và switch dọn dòng tự động; Dashboard không thêm Trucking. Giữ VI/EN, bốn mùa, default, thời tiết, trung tâm PWA và plugin `copy-unbundled-src-assets`.
 
+## 6. CRM theo mã số thuế và chuyển / hoán đổi khách hàng
+
+Đợt này tiếp nối `108840c`, bổ sung schema sau vòng PDF/email được mô tả bên trên. Tạo/đổi MST và chuyển phụ trách chuyển sang `/api/crm/*`, có registry duy nhất theo quốc gia + MST chuẩn hóa, transaction, revision, idempotency và audit. Tra cứu ngoài scope chỉ trả thông tin tối thiểu; giữ số 0 đầu/mã chi nhánh; bỏ MST/email/phone mẫu ở form. Lead không có MST giữ trống và không được coi là đã chống trùng.
+
+Có popup gửi yêu cầu `TRANSFER` hoặc `SWAP`, đủ đồng thuận của hai bên rồi người duyệt độc lập xác nhận. Manager chỉ trong team; khác team cần Giám đốc/Admin. Hoán đổi ghi cả hai customer, registry, request và audit nguyên tử; không chuyển owner báo giá/lô hàng lịch sử. Giữ quyền chuyển trực tiếp trong team của quản lý qua popup lý do/xác nhận. Request thay đổi dữ liệu/team/quyền thành `STALE`.
+
+Inbox và popup chung dùng API riêng với `viewerIds` sealed, kiểm tra lại quyền hiện tại; pending được query riêng, phân trang 30, poll 60 giây khi tab hiển thị và refresh khi focus. Lịch sử tải chủ động. Không đưa yêu cầu riêng vào collection notification chung. Mọi callback bị ràng buộc phiên; cùng UID sau đăng xuất cũng không nhận dữ liệu cũ. Retry giữ digest nội dung đã chuẩn hóa thứ tự field và operation ID, chỉ xóa khi receipt hợp lệ. Contact ID ổn định trong cùng form tránh tạo lead lần hai khi mất phản hồi.
+
+Các file chính: `server/crmService.ts`, `server/crmRoutes.ts`, `customerIdentity.ts`, `customerTransfers.ts`, `crmClient.ts`, `useCustomerWorkflow.ts`, `CrmModule.tsx`, `components/crm/*`, `OsContext.tsx`, `workspaceCloudSync.ts`. Đồng bộ `firestore.rules`, blueprint, indexes; chặn mọi client create/delete/MST/owner bypass, kể cả legacy `customers`. Stage/activity thông thường giữ cách đồng bộ hiện tại; HTTP command không tự chèn bản ghi vào queue Firestore.
+
+Planner `scripts/plan-customer-identity.ts` chỉ đọc export offline và đề xuất claims/quarantine/duplicates. Không tự hợp nhất khách trùng, chọn Sales thắng hoặc ghi marker. Rollout cần workspace v2 và registry đã đối soát. Xem [hướng dẫn sử dụng CRM](CRM_FEATURE_GUIDE.md) và [kế hoạch rollout MST](CRM_IDENTITY_ROLLOUT.md).
+
 ## Giới hạn cần kiểm chứng ở môi trường được duyệt
 
 - Firebase Enterprise thật, IAM/indexes, Google Sign-In/domain và migration dữ liệu thật.

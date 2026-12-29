@@ -1,7 +1,16 @@
-import React, { useMemo, useState } from 'react';
-import { Plus, Search, Building2, Phone, Mail, Calendar, FileText, ArrowRight } from 'lucide-react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
+import { Plus, Search, Building2, Phone, Mail, Calendar, FileText, ArrowRight, ArrowRightLeft } from 'lucide-react';
 import { useOs } from '../store/OsContext';
 import type { Customer, CustomerSegment, LeadStage } from '../domain/types';
+import type { CustomerTaxMatch } from '../domain/customerTransfers';
+import { isCustomerTransferPending } from '../domain/customerTransfers';
+import { normalizeCustomerCountry } from '../domain/customerIdentity';
+import { CustomerTaxCheck, type CustomerTaxCheckState } from '../components/crm/CustomerTaxCheck';
+import { CustomerRequestComposeModal } from '../components/crm/CustomerRequestComposeModal';
+import { CustomerRequestInbox } from '../components/crm/CustomerRequestInbox';
+import { CustomerOwnerConfirmModal } from '../components/crm/CustomerOwnerConfirmModal';
+import { CustomerIdentityModal } from '../components/crm/CustomerIdentityModal';
+import { crmErrorText, crmInputClass, useCrmDialogFocus } from '../components/crm/crmUi';
 import { computeCustomerProfitability, formatDisplayMoney } from '../domain/logisticsEngine';
 import {
   canAccessSalesScopedRecord,
@@ -20,6 +29,15 @@ import {
 } from '../components/ui/GlassPrimitives';
 
 const STAGES: LeadStage[] = ['NEW', 'QUALIFIED', 'PROPOSAL', 'NEGOTIATION', 'WON'];
+const newCustomerForm = () => ({
+  companyName: '', taxCode: '', industry: 'Manufacturing & Export', city: 'TP. Hồ Chí Minh', country: 'VN',
+  segment: 'GROWTH' as CustomerSegment, stage: 'QUALIFIED' as LeadStage,
+  creditLimitUsd: 50000, paymentTermDays: 30, estimatedAnnualRevenueUsd: 120000,
+  // Keep the contact ID for this form intent so a lost-response retry has an identical payload.
+  contactId: `ct-${crypto.randomUUID()}`,
+  contactName: '', contactRole: 'Logistics Manager', contactEmail: '', contactPhone: '',
+});
+const taxSearchKey = (value: string) => value.normalize('NFKC').toUpperCase().replace(/[\s.\-‐‑‒–—―]/g, '');
 
 export const CrmModule: React.FC = () => {
   const {
@@ -27,35 +45,50 @@ export const CrmModule: React.FC = () => {
     lang,
     can,
     currentUser,
+    crm,
     addCustomer,
+    updateCustomerIdentity,
     updateCustomerStage,
     reassignCustomerOwner,
     addCustomerActivity,
     setActiveModule,
   } = useOs();
-  const [view, setView] = useState<'directory' | 'pipeline'>('directory');
+  const [view, setView] = useState<'directory' | 'pipeline' | 'requests'>('directory');
   const [segmentFilter, setSegmentFilter] = useState<'ALL' | CustomerSegment>('ALL');
   const [search, setSearch] = useState('');
   const [selectedCustomerId, setSelectedCustomerId] = useState<string | null>(null);
   const [createOpen, setCreateOpen] = useState(false);
-
-  // New Customer form state
-  const [form, setForm] = useState({
-    companyName: '',
-    taxCode: '',
-    industry: 'Manufacturing & Export',
-    city: 'TP. Hồ Chí Minh',
-    country: 'Vietnam',
-    segment: 'GROWTH' as CustomerSegment,
-    stage: 'QUALIFIED' as LeadStage,
-    creditLimitUsd: 50000,
-    paymentTermDays: 30,
-    estimatedAnnualRevenueUsd: 120000,
-    contactName: '',
-    contactRole: 'Logistics Manager',
-    contactEmail: '',
-    contactPhone: '',
-  });
+  const [form, setForm] = useState(newCustomerForm);
+  const [formSession, setFormSession] = useState(crm.sessionKey);
+  const [createBusy, setCreateBusy] = useState(false);
+  const [createError, setCreateError] = useState<string | null>(null);
+  const [createCheck, setCreateCheck] = useState<CustomerTaxCheckState | null>(null);
+  const [createCheckVersion, setCreateCheckVersion] = useState(0);
+  const [lookupOpen, setLookupOpen] = useState(false);
+  const [lookupTax, setLookupTax] = useState('');
+  const [lookupCountry, setLookupCountry] = useState('VN');
+  const [composeSubject, setComposeSubject] = useState<CustomerTaxMatch | null>(null);
+  const [ownerChangeId, setOwnerChangeId] = useState<string | null>(null);
+  const [identityEditId, setIdentityEditId] = useState<string | null>(null);
+  const [workflowLoading, setWorkflowLoading] = useState(false);
+  const [workflowError, setWorkflowError] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
+  const actionRun = useRef(0);
+  const createLock = useRef(false);
+  const mounted = useRef(true);
+  const sessionRef = useRef(crm.sessionKey); sessionRef.current = crm.sessionKey;
+  useEffect(() => { mounted.current = true; return () => { mounted.current = false; ++actionRun.current; }; }, []);
+  useEffect(() => {
+    ++actionRun.current; createLock.current = false;
+    setFormSession(crm.sessionKey); setForm(newCustomerForm()); setCreateOpen(false); setCreateBusy(false); setCreateError(null); setCreateCheck(null);
+    setComposeSubject(null); setOwnerChangeId(null); setIdentityEditId(null); setLookupOpen(false); setLookupTax(''); setLookupCountry('VN');
+    setWorkflowLoading(false); setWorkflowError(null); setNotice(null); setSelectedCustomerId(null); setSearch('');
+  }, [crm.sessionKey]);
+  const closeCreate = () => { if (!createLock.current) { ++actionRun.current; setCreateOpen(false); } };
+  const createFocus = useCrmDialogFocus(createOpen && formSession === crm.sessionKey, closeCreate);
+  const createInputKey = `${crm.sessionKey}:${form.country}:${form.taxCode}:`;
+  const identityChecked = !form.taxCode.trim() || (createCheck?.inputKey === createInputKey && createCheck.status === 'CLEAR');
+  const crmReady = crm.enabled && crm.ready;
 
   // Activity form state
   const [actForm, setActForm] = useState({
@@ -102,6 +135,7 @@ export const CrmModule: React.FC = () => {
       return (
         c.companyName.toLowerCase().includes(q) ||
         c.code.toLowerCase().includes(q) ||
+        (Boolean(taxSearchKey(q)) && taxSearchKey(c.taxCode || '').includes(taxSearchKey(q))) ||
         c.industry.toLowerCase().includes(q) ||
         c.city.toLowerCase().includes(q)
       );
@@ -115,38 +149,74 @@ export const CrmModule: React.FC = () => {
 
   const selectedProfit = selectedCustomer ? profitabilityMap.get(selectedCustomer.id) : undefined;
 
-  const handleCreateCustomer = (e: React.FormEvent) => {
+  const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!form.companyName.trim()) return;
-    addCustomer({
+    if (!form.companyName.trim() || !crmReady || !identityChecked || createLock.current || formSession !== crm.sessionKey) return;
+    const session = crm.sessionKey;
+    const run = ++actionRun.current;
+    createLock.current = true; setCreateBusy(true); setCreateError(null);
+    try {
+    const created = await addCustomer({
       companyName: form.companyName.trim(),
-      taxCode: form.taxCode.trim() || '0319000000',
+      taxCode: form.taxCode.trim(),
       industry: form.industry,
       city: form.city,
-      country: form.country,
+      country: normalizeCustomerCountry(form.country),
       segment: form.segment,
       stage: form.stage,
       isLead: form.stage !== 'WON',
       ownerId: currentUser.id,
       ownerName: currentUser.name,
-      creditLimitUsd: Number(form.creditLimitUsd) || 30000,
-      paymentTermDays: Number(form.paymentTermDays) || 30,
-      estimatedAnnualRevenueUsd: Number(form.estimatedAnnualRevenueUsd) || 100000,
-      contacts: form.contactName
+      creditLimitUsd: Number(form.creditLimitUsd),
+      paymentTermDays: Number(form.paymentTermDays),
+      estimatedAnnualRevenueUsd: Number(form.estimatedAnnualRevenueUsd),
+      contacts: form.contactName.trim()
         ? [
             {
-              id: `ct-${Date.now()}`,
-              name: form.contactName,
+              id: form.contactId,
+              name: form.contactName.trim(),
               role: form.contactRole,
-              email: form.contactEmail || 'contact@company.vn',
-              phone: form.contactPhone || '+84 900 000 000',
+              email: form.contactEmail.trim(),
+              phone: form.contactPhone.trim(),
               primary: true,
             },
           ]
         : [],
     });
-    setCreateOpen(false);
-    setForm({ ...form, companyName: '', taxCode: '', contactName: '', contactEmail: '', contactPhone: '' });
+    if (mounted.current && sessionRef.current === session && actionRun.current === run) {
+      setCreateOpen(false); setForm(newCustomerForm()); setSelectedCustomerId(created.id); setView('directory');
+      setNotice(lang === 'vi' ? 'Đã lưu khách hàng trên máy chủ. Danh bạ đang cập nhật từ dữ liệu có phân quyền.' : 'Account saved on the server. The directory updates from the authorized data stream.');
+    }
+    } catch (error) {
+      if (mounted.current && sessionRef.current === session && actionRun.current === run) {
+        setCreateError(crmErrorText(error, lang)); setCreateCheck(null); setCreateCheckVersion((value) => value + 1);
+      }
+    } finally {
+      if (mounted.current && sessionRef.current === session && actionRun.current === run) { createLock.current = false; setCreateBusy(false); }
+    }
+  };
+
+  const requestCustomer = async (customerId: string) => {
+    if (workflowLoading || !crmReady) return;
+    const session = crm.sessionKey;
+    const run = ++actionRun.current;
+    setWorkflowLoading(true); setWorkflowError(null);
+    try {
+      const summary = await crm.getCustomerSummary(customerId);
+      if (mounted.current && sessionRef.current === session && actionRun.current === run) setComposeSubject(summary);
+    } catch (error) {
+      if (mounted.current && sessionRef.current === session && actionRun.current === run) setWorkflowError(crmErrorText(error, lang));
+    } finally {
+      if (mounted.current && sessionRef.current === session && actionRun.current === run) setWorkflowLoading(false);
+    }
+  };
+  const openMatchedCustomer = (match: CustomerTaxMatch) => {
+    if (!match.canOpen) return;
+    closeCreate(); setSelectedCustomerId(match.customerId); setView('directory'); setSearch('');
+  };
+  const requestMatchedCustomer = (match: CustomerTaxMatch) => {
+    if (!match.canRequest) return;
+    closeCreate(); setComposeSubject(match);
   };
 
   const handleLogActivity = (e: React.FormEvent) => {
@@ -174,14 +244,18 @@ export const CrmModule: React.FC = () => {
           <>
             <SegmentedTabs
               tabs={[
-                { id: 'directory', label: lang === 'vi' ? 'Danh bạ & 360°' : 'Accounts & 360°', count: scopedCustomers.length },
-                { id: 'pipeline', label: lang === 'vi' ? 'Phễu bán hàng' : 'Sales Pipeline' },
+                { id: 'directory', label: lang === 'vi' ? 'Danh bạ' : 'Accounts', count: scopedCustomers.length },
+                { id: 'pipeline', label: lang === 'vi' ? 'Phễu Sales' : 'Pipeline' },
+                { id: 'requests', label: lang === 'vi' ? 'Yêu cầu' : 'Requests', count: crm.incomingRequests.filter((request) => isCustomerTransferPending(request.status)).length },
               ]}
               activeId={view}
-              onChange={(id) => setView(id as 'directory' | 'pipeline')}
+              onChange={(id) => setView(id as 'directory' | 'pipeline' | 'requests')}
             />
+            <SecondaryButton size="sm" onClick={() => setLookupOpen((value) => !value)} aria-expanded={lookupOpen} data-testid="crm-toggle-tax-lookup">
+              <Search className="h-4 w-4" />{lang === 'vi' ? 'Tra cứu MST' : 'Tax ID lookup'}
+            </SecondaryButton>
             {can('crm:write') && (
-              <PrimaryButton size="sm" onClick={() => setCreateOpen(true)}>
+              <PrimaryButton size="sm" disabled={!crmReady} onClick={() => { setCreateError(null); setCreateCheck(null); setCreateOpen(true); }} data-testid="crm-add-account">
                 <Plus className="w-4 h-4" />
                 {lang === 'vi' ? 'Thêm khách hàng / Lead' : 'Add Account / Lead'}
               </PrimaryButton>
@@ -190,15 +264,29 @@ export const CrmModule: React.FC = () => {
         }
       />
 
+      {notice && <p role="status" className="rounded-xl bg-emerald-50 p-3 text-xs text-emerald-800 dark:bg-emerald-950/30 dark:text-emerald-200">{notice}</p>}
+      {workflowError && <p role="alert" className="break-words text-xs text-rose-700 dark:text-rose-300">{workflowError}</p>}
+      {crm.error && view !== 'requests' && <p role="alert" className="break-words rounded-xl bg-amber-50 p-3 text-xs text-amber-900 dark:bg-amber-950/30 dark:text-amber-200">{crm.error}</p>}
+      {lookupOpen && <GlassCard className="min-w-0 space-y-3">
+        <h2 className="text-sm font-semibold">{lang === 'vi' ? 'Tra cứu chính xác mã số thuế' : 'Find an account by exact tax ID'}</h2>
+        <p className="text-xs text-slate-500">{lang === 'vi' ? 'Khách ngoài phạm vi của bạn chỉ hiện MST vừa nhập và Sales phụ trách. Gửi yêu cầu để nhận hoặc hoán đổi khách.' : 'Accounts outside your scope show only the entered tax ID and owner. Send a request to receive or swap the account.'}</p>
+        <div className="grid grid-cols-[minmax(0,1fr)_6rem] gap-3">
+          <label className="space-y-1 text-xs">{lang === 'vi' ? 'Mã số thuế' : 'Tax ID'}<input className={crmInputClass} value={lookupTax} maxLength={64} onChange={(event) => setLookupTax(event.target.value)} data-testid="crm-lookup-tax" /></label>
+          <label className="space-y-1 text-xs">{lang === 'vi' ? 'Quốc gia' : 'Country'}<input className={crmInputClass} value={lookupCountry} maxLength={32} onChange={(event) => setLookupCountry(event.target.value)} data-testid="crm-lookup-country" /></label>
+        </div>
+        <CustomerTaxCheck taxCode={lookupTax} country={lookupCountry} enabled={crmReady} sessionKey={crm.sessionKey} lang={lang} lookup={crm.lookupTax} onOpenMatch={openMatchedCustomer} onRequestMatch={can('crm:write') ? requestMatchedCustomer : undefined} />
+      </GlassCard>}
+
       {/* Search & Segment Filter Bar */}
-      <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
+      {view !== 'requests' && <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-3">
         <div className="relative max-w-sm w-full">
           <Search className="w-4 h-4 text-slate-400 absolute left-3.5 top-1/2 -translate-y-1/2" />
           <input
             type="text"
             value={search}
             onChange={(e) => setSearch(e.target.value)}
-            placeholder={lang === 'vi' ? 'Tìm theo tên công ty, mã KH, ngành hàng...' : 'Search company, code, industry...'}
+            placeholder={lang === 'vi' ? 'Tìm công ty, mã KH, mã số thuế…' : 'Search company, account code, tax ID…'}
+            data-testid="crm-customer-search"
             className="w-full pl-10 pr-4 py-2 rounded-xl text-sm glass-panel focus:outline-none focus:ring-2 focus:ring-blue-500"
           />
         </div>
@@ -213,9 +301,9 @@ export const CrmModule: React.FC = () => {
           activeId={segmentFilter}
           onChange={(id) => setSegmentFilter(id as 'ALL' | CustomerSegment)}
         />
-      </div>
+      </div>}
 
-      {view === 'pipeline' ? (
+      {view === 'requests' ? <CustomerRequestInbox requests={crm.requests} lang={lang} sessionKey={crm.sessionKey} onAction={crm.action} loading={crm.loading} error={crm.error} hasMore={Boolean(crm.nextCursor)} showingHistory={crm.showingHistory} onShowHistory={crm.showHistory} onShowPending={crm.showPending} onRefresh={crm.refresh} onLoadMore={crm.loadMore} /> : view === 'pipeline' ? (
         <div className="grid grid-cols-1 md:grid-cols-3 xl:grid-cols-5 gap-4">
           {STAGES.map((stage) => {
             const items = filteredCustomers.filter((c) => c.stage === stage);
@@ -314,8 +402,9 @@ export const CrmModule: React.FC = () => {
                           <td className="py-3.5 px-4">
                             <p className="font-semibold text-slate-900 dark:text-white">{c.companyName}</p>
                             <p className="text-[11px] text-slate-500 mt-0.5">
-                              <span className="font-mono">{c.code}</span> · {c.industry} · {c.city}
+                              <span className="break-all font-mono">{c.code}</span> · {c.industry} · {c.city}
                             </p>
+                            <p className="mt-0.5 break-all font-mono text-[11px] text-slate-500">{c.taxCode ? `${lang === 'vi' ? 'MST' : 'Tax ID'}: ${c.taxCode}` : lang === 'vi' ? 'Chưa có MST' : 'No tax ID'}</p>
                           </td>
                           <td className="py-3.5 px-4">
                             <div className="flex items-center gap-2">
@@ -351,12 +440,12 @@ export const CrmModule: React.FC = () => {
             {selectedCustomer ? (
               <>
                 <div className="flex items-start justify-between gap-3 pb-4 border-b border-slate-200/80 dark:border-slate-800">
-                  <div>
-                    <div className="flex items-center gap-2 text-xs text-slate-500">
+                  <div className="min-w-0">
+                    <div className="flex flex-wrap items-center gap-2 text-xs text-slate-500">
                       <Building2 className="w-3.5 h-3.5" />
-                      <span className="font-mono">{selectedCustomer.code}</span>
+                      <span className="break-all font-mono">{selectedCustomer.code}</span>
                       <span>·</span>
-                      <span>MST: {selectedCustomer.taxCode}</span>
+                      <span className="break-all">{lang === 'vi' ? 'MST: ' : 'Tax ID: '}{selectedCustomer.taxCode || (lang === 'vi' ? 'Chưa có MST' : 'No tax ID')}</span>
                     </div>
                     <h2 className="mt-1 text-lg font-bold text-slate-900 dark:text-white">
                       {selectedCustomer.companyName}
@@ -368,23 +457,12 @@ export const CrmModule: React.FC = () => {
                       <span className="text-[11px] text-slate-500">
                         {lang === 'vi' ? 'Phụ trách:' : 'Owner:'}
                       </span>
-                      {canReassignOwner && assignableOwners.length > 0 ? (
-                        <select
-                          value={selectedCustomer.ownerId}
-                          onChange={(e) => reassignCustomerOwner(selectedCustomer.id, e.target.value)}
-                          className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[11px] font-medium"
-                        >
-                          {assignableOwners.map((u) => (
-                            <option key={u.id} value={u.id}>
-                              {u.name}
-                            </option>
-                          ))}
-                        </select>
-                      ) : (
-                        <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">
-                          {selectedCustomer.ownerName}
-                        </span>
-                      )}
+                      <span className="text-[11px] font-semibold text-slate-800 dark:text-slate-200">{selectedCustomer.ownerName}</span>
+                    </div>
+                    <div className="mt-3 flex flex-wrap gap-2">
+                      {canReassignOwner && assignableOwners.some((owner) => owner.id !== selectedCustomer.ownerId) && <SecondaryButton size="sm" disabled={!crmReady} onClick={() => setOwnerChangeId(selectedCustomer.id)} data-testid="crm-reassign-owner">{lang === 'vi' ? 'Chuyển phụ trách' : 'Reassign owner'}</SecondaryButton>}
+                      {can('crm:write') && <SecondaryButton size="sm" disabled={!crmReady} onClick={() => setIdentityEditId(selectedCustomer.id)} data-testid="crm-edit-identity">{lang === 'vi' ? 'Cập nhật MST' : 'Edit tax ID'}</SecondaryButton>}
+                      {can('crm:write') && selectedCustomer.ownerId === currentUser.id && <SecondaryButton size="sm" disabled={!crmReady || workflowLoading} onClick={() => void requestCustomer(selectedCustomer.id)} data-testid="crm-request-own"><ArrowRightLeft className="h-3.5 w-3.5" />{workflowLoading ? lang === 'vi' ? 'Đang tải…' : 'Loading…' : lang === 'vi' ? 'Yêu cầu chuyển / đổi' : 'Request transfer / swap'}</SecondaryButton>}
                     </div>
                   </div>
                   <SecondaryButton size="sm" onClick={() => setActiveModule('quotations')}>
@@ -528,16 +606,18 @@ export const CrmModule: React.FC = () => {
 
       {/* Create Customer Modal */}
       <ModalDialog
-        open={createOpen}
-        onClose={() => setCreateOpen(false)}
+        open={createOpen && formSession === crm.sessionKey}
+        onClose={closeCreate}
         title={lang === 'vi' ? 'Tạo Hồ Sơ Khách Hàng / Lead Mới' : 'Create Customer / Lead'}
       >
-        <form onSubmit={handleCreateCustomer} className="grid grid-cols-1 sm:grid-cols-2 gap-4 text-xs">
+        <div ref={createFocus}><form onSubmit={handleCreateCustomer} className="space-y-4 text-xs" data-testid="crm-create-form">
+        <fieldset disabled={createBusy} className="grid min-w-0 grid-cols-1 gap-4 sm:grid-cols-2">
           <div className="sm:col-span-2">
             <label className="block font-semibold mb-1">{lang === 'vi' ? 'Tên doanh nghiệp *' : 'Company Name *'}</label>
             <input
               required
               value={form.companyName}
+              data-testid="crm-create-company"
               onChange={(e) => setForm({ ...form, companyName: e.target.value })}
               className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
             />
@@ -546,9 +626,19 @@ export const CrmModule: React.FC = () => {
             <label className="block font-semibold mb-1">{lang === 'vi' ? 'Mã số thuế' : 'Tax Code'}</label>
             <input
               value={form.taxCode}
+              maxLength={64}
+              data-testid="crm-create-tax"
               onChange={(e) => setForm({ ...form, taxCode: e.target.value })}
               className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
             />
+          </div>
+          <div>
+            <label className="block font-semibold mb-1">{lang === 'vi' ? 'Mã quốc gia (VN, SG…)' : 'Country code (VN, SG…)'}
+              <input required value={form.country} maxLength={32} onChange={(event) => setForm({ ...form, country: event.target.value })} className={crmInputClass} data-testid="crm-create-country" />
+            </label>
+          </div>
+          <div className="sm:col-span-2">
+            <CustomerTaxCheck taxCode={form.taxCode} country={form.country} enabled={crmReady} sessionKey={crm.sessionKey} lang={lang} lookup={crm.lookupTax} onStateChange={setCreateCheck} refreshToken={createCheckVersion} onOpenMatch={openMatchedCustomer} onRequestMatch={requestMatchedCustomer} />
           </div>
           <div>
             <label className="block font-semibold mb-1">{lang === 'vi' ? 'Ngành hàng' : 'Industry'}</label>
@@ -587,6 +677,7 @@ export const CrmModule: React.FC = () => {
             <label className="block font-semibold mb-1">{lang === 'vi' ? 'Hạn mức tín dụng (USD)' : 'Credit Limit (USD)'}</label>
             <input
               type="number"
+              min={0}
               value={form.creditLimitUsd}
               onChange={(e) => setForm({ ...form, creditLimitUsd: Number(e.target.value) })}
               className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
@@ -596,6 +687,7 @@ export const CrmModule: React.FC = () => {
             <label className="block font-semibold mb-1">{lang === 'vi' ? 'Người liên hệ chính' : 'Primary Contact'}</label>
             <input
               value={form.contactName}
+              data-testid="crm-create-contact"
               onChange={(e) => setForm({ ...form, contactName: e.target.value })}
               className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
             />
@@ -617,14 +709,19 @@ export const CrmModule: React.FC = () => {
               className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
             />
           </div>
-          <div className="sm:col-span-2 flex justify-end gap-2 pt-2">
-            <SecondaryButton type="button" onClick={() => setCreateOpen(false)}>
+          </fieldset>
+          {createError && <p role="alert" className="break-words text-xs text-rose-700 dark:text-rose-300">{createError}</p>}
+          <div className="flex flex-wrap justify-end gap-2 pt-2">
+            <SecondaryButton type="button" disabled={createBusy} onClick={closeCreate}>
               {lang === 'vi' ? 'Hủy' : 'Cancel'}
             </SecondaryButton>
-            <PrimaryButton type="submit">{lang === 'vi' ? 'Lưu khách hàng' : 'Save Account'}</PrimaryButton>
+            <PrimaryButton type="submit" disabled={createBusy || !crmReady || !identityChecked || !form.companyName.trim()} data-testid="crm-save-account">{createBusy ? lang === 'vi' ? 'Đang lưu…' : 'Saving…' : lang === 'vi' ? 'Lưu khách hàng' : 'Save Account'}</PrimaryButton>
           </div>
-        </form>
+        </form></div>
       </ModalDialog>
+      <CustomerRequestComposeModal key={`compose:${crm.sessionKey}`} subject={formSession === crm.sessionKey ? composeSubject : null} actor={currentUser} ownCustomers={scopedCustomers.filter((customer) => customer.ownerId === currentUser.id)} participants={crm.participants} lang={lang} sessionKey={crm.sessionKey} enabled={crmReady} lookupTax={crm.lookupTax} getCustomerSummary={crm.getCustomerSummary} createRequest={crm.createRequest} onClose={() => setComposeSubject(null)} onCreated={() => { setView('requests'); setNotice(lang === 'vi' ? 'Đã gửi yêu cầu. Chờ Sales xác nhận và quản lý duyệt.' : 'Request sent. Awaiting Sales consent and manager approval.'); }} />
+      <CustomerOwnerConfirmModal key={`owner:${crm.sessionKey}`} customer={formSession === crm.sessionKey && canReassignOwner ? scopedCustomers.find((customer) => customer.id === ownerChangeId) || null : null} owners={assignableOwners} lang={lang} sessionKey={crm.sessionKey} onConfirm={reassignCustomerOwner} onClose={() => setOwnerChangeId(null)} />
+      <CustomerIdentityModal key={`identity:${crm.sessionKey}`} customer={formSession === crm.sessionKey && can('crm:write') ? scopedCustomers.find((customer) => customer.id === identityEditId) || null : null} lang={lang} sessionKey={crm.sessionKey} enabled={crmReady} lookupTax={crm.lookupTax} onSave={updateCustomerIdentity} onClose={() => setIdentityEditId(null)} />
     </div>
   );
 };

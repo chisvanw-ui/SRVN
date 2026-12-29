@@ -74,7 +74,7 @@
     },
     "CustomerRecord": {
       "title": "CustomerRecord",
-      "description": "CRM customer account persisted in Cloud Firestore.",
+      "description": "Legacy customer account retained for scoped historical reads only. Client writes are closed; current CRM records use workspace_records v2 and the server-owned tax identity registry.",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 1, "maxLength": 40 },
@@ -248,7 +248,7 @@
     },
     "WorkspaceRecord": {
       "title": "WorkspaceRecord",
-      "description": "Version 2 operational envelope. Payload is a structured map so Security Rules validate canonical ownership, approval transitions and channel membership. Legacy string payloads require reviewed offline migration.",
+      "description": "Version 2 operational envelope. Payload is a structured map so Security Rules validate canonical ownership, approval transitions and channel membership. Customer creates, taxCode/country/owner changes and lifecycle changes require the authenticated CRM backend; normal customer edits retain owner/team scope and revision checks. Legacy string payloads require reviewed offline migration.",
       "type": "object",
       "properties": {
         "kind": {
@@ -394,6 +394,105 @@
         "updatedAt"
       ]
     },
+    "CustomerIdentityReadiness": {
+      "title": "CustomerIdentityReadiness",
+      "description": "Server-controlled gate after a reviewed identity registry migration. Active staff may get this marker; clients cannot create, update or delete it. Backend CRM commands also require workspace_sync schemaVersion 2 readiness.",
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "migrationCompleted": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["schemaVersion", "migrationCompleted"]
+    },
+    "CustomerTaxIdentity": {
+      "title": "CustomerTaxIdentity",
+      "description": "Server-only unique claim at countryCode__normalizedTaxCode. NFKC, uppercase and formatting removal are matching rules, not tax registration or checksum validation. Empty tax IDs have no claim. Revision belongs to this registry document and is independent of workspace revision.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "key": { "type": "string", "pattern": "^[A-Z]{2}__[A-Z0-9]{4,32}$" },
+        "countryCode": { "type": "string", "pattern": "^[A-Z]{2}$" },
+        "normalizedTaxCode": { "type": "string", "pattern": "^[A-Z0-9]{4,32}$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Firestore server timestamp." }
+      },
+      "required": ["schemaVersion", "key", "countryCode", "normalizedTaxCode", "customerId", "ownerId", "revision", "updatedAt"]
+    },
+    "CustomerTransferLeg": {
+      "title": "CustomerTransferLeg",
+      "description": "Minimal consent snapshot for a single ownership transition. No contacts, activities, contracts or financial amounts. Expected revision refers to workspace_records.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerCode": { "type": "string" },
+        "companyName": { "type": "string" },
+        "taxCode": { "type": "string", "maxLength": 120 },
+        "country": { "type": "string", "maxLength": 80 },
+        "fromOwnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fromOwnerName": { "type": "string", "maxLength": 120 },
+        "toOwnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "toOwnerName": { "type": "string", "maxLength": 120 },
+        "expectedRevision": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["customerId", "customerCode", "companyName", "taxCode", "country", "fromOwnerId", "fromOwnerName", "toOwnerId", "toOwnerName", "expectedRevision"]
+    },
+    "CustomerTransferRequest": {
+      "title": "CustomerTransferRequest",
+      "description": "Server-only consent and approval ledger. TRANSFER has one leg; SWAP has two legs committed atomically. All participants consent before an independent current manager/director/Admin approves. Backend rechecks active membership, role/team snapshots, current ownership and workspace revisions on every response. allowedActions is computed per actor and never persisted.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["TRANSFER", "SWAP"] },
+        "requesterId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "participantIds": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2, "uniqueItems": true },
+        "consentIds": { "type": "array", "items": { "type": "string" }, "maxItems": 2, "uniqueItems": true },
+        "viewerIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "reviewerIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "legs": { "type": "array", "items": { "$ref": "#/entities/CustomerTransferLeg" }, "minItems": 1, "maxItems": 2 },
+        "ownerContexts": {
+          "type": "object",
+          "description": "Role and manager snapshot keyed by participant UID; a change makes the request stale.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "role": { "type": "string" }, "managerId": { "type": "string" } },
+            "required": ["role", "managerId"]
+          }
+        },
+        "status": { "type": "string", "enum": ["WAITING_CONSENT", "PENDING_APPROVAL", "APPROVED", "REJECTED", "CANCELLED", "STALE"] },
+        "revision": { "type": "integer", "minimum": 1 },
+        "reason": { "type": "string", "maxLength": 1000 },
+        "decisionReason": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "Reason recorded for a rejection/cancellation (minimum 3 characters for those decisions), or an optional response/approval note when supplied." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server-generated UTC ISO string for stable pagination." },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "staleReason": { "type": "string" },
+        "completedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["schemaVersion", "id", "type", "requesterId", "participantIds", "consentIds", "viewerIds", "reviewerIds", "legs", "ownerContexts", "status", "revision", "reason", "createdAt", "updatedAt"]
+    },
+    "CustomerCommand": {
+      "title": "CustomerCommand",
+      "description": "Server-only idempotency receipt addressed by a digest of actor UID plus caller operation key. A key cannot be reused with a different operation or payload fingerprint. Contains no full customer data.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "operation": { "type": "string" },
+        "fingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Firestore server timestamp." }
+      },
+      "required": ["schemaVersion", "actorUid", "operation", "fingerprint", "entityId", "createdAt"]
+    },
     "EmailDelivery": {
       "title": "EmailDelivery",
       "description": "Server-only SMTP idempotency/delivery ledger. Client reads and writes denied.",
@@ -480,7 +579,7 @@
     },
     "/customers/{customerId}": {
       "schema": { "$ref": "#/entities/CustomerRecord" },
-      "description": "CRM customer accounts synced to Firestore."
+      "description": "Legacy historical customer accounts: scoped reads only, all client writes denied. Never used to bypass workspace v2 identity checks."
     },
     "/rates/{rateId}": {
       "schema": { "$ref": "#/entities/FreightRateRecord" },
@@ -510,13 +609,29 @@
       "schema": {
         "$ref": "#/entities/WorkspaceRecord"
       },
-      "description": "Version 2 structured ERP records with owner/team authorization and revisioned writes."
+      "description": "Version 2 structured ERP records with owner/team authorization and revisioned writes. Customer identity/ownership/lifecycle commands go through the authenticated backend; normal customer edits retain scoped client sync."
     },
     "/settings/workspace_sync": {
       "schema": {
         "$ref": "#/entities/WorkspaceSyncReadiness"
       },
       "description": "Explicit readiness gate for workspace_records v2. Missing/false keeps application sync closed."
+    },
+    "/settings/customer_identity": {
+      "schema": { "$ref": "#/entities/CustomerIdentityReadiness" },
+      "description": "Server-owned identity migration readiness marker. Missing/false closes backend CRM identity and transfer operations. Never set by the offline planner or browser."
+    },
+    "/customer_tax_identities/{identityId}": {
+      "schema": { "$ref": "#/entities/CustomerTaxIdentity" },
+      "description": "Trusted backend only. Exact point lookup by country__tax; no client enumeration. Reservation and customer write commit in the same transaction."
+    },
+    "/customer_transfer_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/CustomerTransferRequest" },
+      "description": "Trusted backend only. APIs return minimal per-user views; query viewerIds with createdAt/document-ID pagination."
+    },
+    "/customer_commands/{commandId}": {
+      "schema": { "$ref": "#/entities/CustomerCommand" },
+      "description": "Trusted backend-only idempotency receipts; clients cannot read or alter them."
     },
     "/email_deliveries/{deliveryId}": {
       "schema": {

@@ -1,7 +1,7 @@
 import { beforeAll, afterAll, describe, it, expect } from 'vitest';
 import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment, assertSucceeds, assertFails, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
-import { collection, doc, getDoc, getDocs, query, where, setDoc, writeBatch, runTransaction, serverTimestamp, Timestamp } from 'firebase/firestore';
+import { collection, doc, getDoc, getDocs, query, where, setDoc, deleteDoc, writeBatch, runTransaction, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { buildWorkspaceStoredRecord, workspaceDocId, type WorkspaceStoredRecord } from '../src/domain/workspaceAccess';
 import type { RoleId } from '../src/domain/types';
 
@@ -25,6 +25,11 @@ run('Firestore v2 emulator: actual authorization and query contracts', () => {
     updatedAt: Timestamp.now(),
   });
   const refs = (db: ReturnType<typeof dbFor>, kind: WorkspaceStoredRecord['kind'], id: string) => doc(db, 'workspace_records', workspaceDocId(kind, id));
+  const legacyCustomer = (ownerId: string) => ({
+    code: 'LEGACY-REVIEW', companyName: 'Historical account', taxCode: '0312345678', ownerId,
+    stage: 'LEAD', tier: 'STANDARD', currency: 'USD', paymentTermDays: 30, creditLimitUsd: 0,
+    createdBy: 'admin', createdAt: Timestamp.now(), updatedAt: Timestamp.now(),
+  });
   const update = async (uid: string, kind: WorkspaceStoredRecord['kind'], id: string, change: (old: WorkspaceStoredRecord) => WorkspaceStoredRecord) => {
     const db = dbFor(uid);
     const ref = refs(db, kind, id);
@@ -40,10 +45,11 @@ run('Firestore v2 emulator: actual authorization and query contracts', () => {
       for (const [uid, role, managerId] of accounts) batch.set(doc(db, 'users', uid), profile(uid, role, managerId, uid === 'suspended' ? 'SUSPENDED' : 'ACTIVE'));
       batch.set(doc(db, 'admins', 'admin'), { uid: 'admin', grantedBy: 'admin', createdAt: Timestamp.now() });
       batch.set(doc(db, 'settings', 'workspace_sync'), { schemaVersion: 2, migrationCompleted: true, updatedBy: 'admin', updatedAt: Timestamp.now() });
+      batch.set(doc(db, 'settings', 'customer_identity'), { schemaVersion: 1, migrationCompleted: true });
       batch.set(doc(db, 'settings', 'company'), { enforceMakerCheckerProfit: true });
       for (const owner of ['sales-a', 'sales-a2', 'sales-b', 'manager-a', 'director', ...Array.from({ length: 5 }, (_, index) => `team-${index}`)]) {
         for (const kind of ['customer', 'quotation', 'shipment'] as const) {
-          const payload = kind === 'customer' ? { ownerId: owner, companyName: owner } : kind === 'quotation'
+          const payload = kind === 'customer' ? { ownerId: owner, ownerName: owner, companyName: owner, taxCode: `TAX-${owner}`, country: 'VN' } : kind === 'quotation'
             ? { salesOwnerId: owner, status: 'DRAFT' } : { salesOwnerId: owner, profitApproved: false, costLines: [], commissionRate: 0.08 };
           batch.set(refs(db, kind, `${kind}-${owner}`), record(kind, `${kind}-${owner}`, payload));
         }
@@ -58,7 +64,12 @@ run('Firestore v2 emulator: actual authorization and query contracts', () => {
       batch.set(refs(db, 'document', 'finance-doc'), record('document', 'finance-doc', { accessLevel: 'FINANCE_ONLY' }, 'finance'));
       batch.set(refs(db, 'document', 'department-doc'), record('document', 'department-doc', { accessLevel: 'DEPARTMENT' }, 'sales-a'));
       batch.set(doc(db, 'workspace_records', 'legacy-string'), { kind: 'customer', entityId: 'legacy', payload: JSON.stringify({ id: 'legacy', ownerId: 'sales-a' }), deleted: false, updatedBy: 'admin', updatedAt: Timestamp.now() });
-      batch.set(doc(db, 'customers', 'legacy-customer-b'), { ownerId: 'sales-b' });
+      batch.set(doc(db, 'customers', 'legacy-customer-b'), legacyCustomer('sales-b'));
+      batch.set(doc(db, 'customers', 'legacy-customer-a'), legacyCustomer('sales-a'));
+      batch.set(refs(db, 'customer', 'deleted-customer'), { ...record('customer', 'deleted-customer', { ownerId: 'sales-a', taxCode: '0987654321', country: 'VN' }), deleted: true });
+      for (const name of ['customer_tax_identities', 'customer_transfer_requests', 'customer_commands']) {
+        batch.set(doc(db, name, 'server-owned'), { schemaVersion: 1, ownerId: 'sales-a' });
+      }
       await batch.commit();
     });
   }, 30000);
@@ -97,10 +108,65 @@ run('Firestore v2 emulator: actual authorization and query contracts', () => {
     const cross = record('customer', 'new-cross', { ownerId: 'sales-b' }, 'sales-a');
     await assertFails(setDoc(refs(db, 'customer', 'new-cross'), { ...cross, updatedAt: serverTimestamp() }));
   });
-  it('lets managers transfer customers only inside their own team', async () => {
+  it('reserves owner changes for the backend even within one manager team', async () => {
     await assertFails(update('sales-a', 'customer', 'customer-sales-a', (old) => ({ ...old, ownerId: 'sales-a2', payload: { ...old.payload, ownerId: 'sales-a2' } })));
     await assertFails(update('manager-a', 'customer', 'customer-sales-a', (old) => ({ ...old, ownerId: 'sales-b', payload: { ...old.payload, ownerId: 'sales-b' } })));
-    await assertSucceeds(update('manager-a', 'customer', 'customer-sales-a2', (old) => ({ ...old, ownerId: 'sales-a', payload: { ...old.payload, ownerId: 'sales-a' } })));
+    await assertFails(update('manager-a', 'customer', 'customer-sales-a2', (old) => ({ ...old, ownerId: 'sales-a', payload: { ...old.payload, ownerId: 'sales-a' } })));
+    for (const uid of ['director', 'admin']) {
+      await assertFails(update(uid, 'customer', 'customer-sales-a', (old) => ({ ...old, ownerId: 'sales-a2', payload: { ...old.payload, ownerId: 'sales-a2' } })));
+    }
+  });
+  it('denies direct creation, identity changes, owner-name forgery and lifecycle bypasses for customers', async () => {
+    for (const uid of ['sales-a', 'manager-a', 'director', 'admin']) {
+      const db = dbFor(uid);
+      await assertFails(setDoc(refs(db, 'customer', `direct-${uid}`), {
+        ...record('customer', `direct-${uid}`, { ownerId: 'sales-a', taxCode: '0312345678', country: 'VN' }, uid), updatedAt: serverTimestamp(),
+      }));
+      for (const change of [{ taxCode: '0987654321' }, { country: 'SG' }, { ownerName: 'Forged owner' }, { taxIdentityKey: 'VN__0987654321' }]) {
+        await assertFails(update(uid, 'customer', 'customer-sales-a', (old) => ({ ...old, payload: { ...old.payload, ...change } })));
+      }
+      await assertFails(update(uid, 'customer', 'customer-sales-a', (old) => {
+        const { taxCode: _taxCode, ...payload } = old.payload; return { ...old, payload };
+      }));
+      await assertFails(update(uid, 'customer', 'customer-sales-a', (old) => ({ ...old, deleted: true })));
+      await assertFails(update(uid, 'customer', 'deleted-customer', (old) => ({ ...old, deleted: false })));
+      await assertFails(deleteDoc(refs(db, 'customer', 'customer-sales-a')));
+    }
+  });
+  it('keeps normal customer updates revisioned and scoped to owner or manager team', async () => {
+    await assertSucceeds(update('sales-a', 'customer', 'customer-sales-a', (old) => ({ ...old, payload: { ...old.payload, stage: 'QUALIFIED' } })));
+    await assertSucceeds(update('manager-a', 'customer', 'customer-sales-a2', (old) => ({ ...old, payload: { ...old.payload, activities: [{ text: 'Reviewed' }] } })));
+    await assertSucceeds(update('director', 'customer', 'customer-sales-b', (old) => ({ ...old, payload: { ...old.payload, stage: 'PROPOSAL' } })));
+    const db = dbFor('manager-b');
+    const original = (await getDoc(refs(dbFor('sales-a'), 'customer', 'customer-sales-a'))).data()!;
+    await assertFails(setDoc(refs(db, 'customer', 'customer-sales-a'), { ...original, revision: original.revision + 1,
+      payload: { ...original.payload, stage: 'WON' }, updatedBy: 'manager-b', updatedAt: serverTimestamp() }));
+  });
+  it('keeps legacy customers scoped and read-only, including for administrators', async () => {
+    await assertSucceeds(getDoc(doc(dbFor('sales-a'), 'customers', 'legacy-customer-a')));
+    await assertSucceeds(getDoc(doc(dbFor('manager-a'), 'customers', 'legacy-customer-a')));
+    for (const uid of ['sales-a', 'manager-a', 'director', 'admin']) {
+      const db = dbFor(uid);
+      await assertFails(setDoc(doc(db, 'customers', `new-legacy-${uid}`), { ...legacyCustomer('sales-a'), createdBy: uid, createdAt: serverTimestamp(), updatedAt: serverTimestamp() }));
+      const old = (await getDoc(doc(db, 'customers', 'legacy-customer-a'))).data()!;
+      await assertFails(setDoc(doc(db, 'customers', 'legacy-customer-a'), { ...old, notes: 'Client edit', updatedAt: serverTimestamp() }));
+      await assertFails(deleteDoc(doc(db, 'customers', 'legacy-customer-a')));
+    }
+  });
+  it('prevents client access to registry, transfer ledger and receipts, and prevents client readiness changes', async () => {
+    for (const uid of ['sales-a', 'manager-a', 'director', 'admin']) {
+      const db = dbFor(uid);
+      for (const name of ['customer_tax_identities', 'customer_transfer_requests', 'customer_commands']) {
+        await assertFails(getDoc(doc(db, name, 'server-owned')));
+        await assertFails(getDocs(collection(db, name)));
+        await assertFails(setDoc(doc(db, name, 'client-owned'), { schemaVersion: 1, ownerId: uid }));
+        await assertFails(setDoc(doc(db, name, 'server-owned'), { schemaVersion: 1, ownerId: uid }));
+        await assertFails(deleteDoc(doc(db, name, 'server-owned')));
+      }
+      await assertSucceeds(getDoc(doc(db, 'settings', 'customer_identity')));
+      await assertFails(setDoc(doc(db, 'settings', 'customer_identity'), { schemaVersion: 1, migrationCompleted: true, updatedBy: uid, updatedAt: serverTimestamp() }));
+      await assertFails(deleteDoc(doc(db, 'settings', 'customer_identity')));
+    }
   });
   it('rejects stale revisions without overwriting the acknowledged record', async () => {
     const db = dbFor('sales-a');
@@ -161,7 +227,7 @@ run('Firestore v2 emulator: actual authorization and query contracts', () => {
     const db = dbFor('manager-a'); const batch = writeBatch(db);
     for (let index = 0; index < 5; index += 1) {
       const id = `batch-${index}`;
-      batch.set(refs(db, 'customer', id), { ...record('customer', id, { ownerId: `team-${index}` }, 'manager-a'), updatedAt: serverTimestamp() });
+      batch.set(refs(db, 'quotation', id), { ...record('quotation', id, { salesOwnerId: `team-${index}`, status: 'DRAFT' }, 'manager-a'), updatedAt: serverTimestamp() });
     }
     await assertSucceeds(batch.commit());
   });

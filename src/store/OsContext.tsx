@@ -78,6 +78,8 @@ import {
 } from '../lib/workspaceCloudSync';
 import { clearCloudProjection, prepareCloudSession, reconcileWorkspaceItems, type ProjectionRecord } from '../domain/workspaceProjection';
 import { preserveCloudRecovery, getCloudRecovery, cloudRecoveryWarning } from '../domain/cloudRecovery';
+import { captureCrmSession, CrmApiError, crmClient, type CreateCustomerInput } from '../lib/crmClient';
+import { useCustomerWorkflow, type CustomerWorkflowState } from '../lib/useCustomerWorkflow';
 
 const STORAGE_KEY = 'sunrise_business_os_state_v19_clean';
 const UI_PREF_KEY = 'sunrise_business_os_ui_prefs';
@@ -171,9 +173,11 @@ interface OsContextValue {
   revokeSession: (sessionId: string) => void;
   setDisplayCurrency: (c: CurrencyCode) => void;
   // CRM actions
-  addCustomer: (customer: Omit<Customer, 'id' | 'code' | 'createdAt' | 'activities' | 'contracts'>) => void;
+  crm: CustomerWorkflowState;
+  addCustomer: (customer: CreateCustomerInput) => Promise<Customer>;
+  updateCustomerIdentity: (customerId: string, identity: { taxCode: string; country: string }) => Promise<Customer>;
   updateCustomerStage: (customerId: string, stage: LeadStage) => void;
-  reassignCustomerOwner: (customerId: string, newOwnerId: string) => void;
+  reassignCustomerOwner: (customerId: string, newOwnerId: string, reason?: string) => Promise<void>;
   addCustomerActivity: (customerId: string, activity: Omit<CustomerActivity, 'id' | 'authorName'>) => void;
   // Pricing & RFQ actions
   addRate: (rate: Omit<FreightRate, 'id' | 'code'>) => void;
@@ -818,6 +822,9 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     owners: getManagedSalesTeamIds(currentUser, state.users),
   }), [state.currentUserId, currentUser, state.users]);
 
+  const crm = useCustomerWorkflow({ enabled: cloudAuthActive && state.isAuthenticated,
+    actor: currentUser, users: state.users, scopeKey: cloudScopeKey, lang: prefs.lang });
+
   // 2) Complete, scoped snapshots. Account/team changes clear the old projection before new reads.
   useEffect(() => {
     const generation = ++cloudGenerationRef.current;
@@ -1269,28 +1276,54 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     }));
   }, []);
 
-  const addCustomer = useCallback(
-    (customer: Omit<Customer, 'id' | 'code' | 'createdAt' | 'activities' | 'contracts'>) => {
-      setState((prev) => {
-        const code = `CUS-${String(prev.customers.length + 1).padStart(3, '0')}`;
-        const newCust: Customer = {
-          ...customer,
-          id: `cust-${Date.now().toString(36)}`,
-          code,
-          createdAt: new Date().toISOString().slice(0, 10),
-          activities: [],
-          contracts: [],
-        };
-        return {
-          ...prev,
-          customers: [newCust, ...prev.customers],
-          auditLogs: appendAudit(prev, 'crm', 'CUSTOMER_CREATED', `Tạo hồ sơ khách hàng ${code} — ${newCust.companyName}`, code),
-        };
-      });
-      pushToast({ title: prefs.lang === 'vi' ? 'Đã thêm khách hàng mới' : 'Customer created', tone: 'success' });
-    },
-    [appendAudit, prefs.lang, pushToast]
-  );
+  const requireCrmCloudSession = useCallback((customerId?: string) => {
+    const snapshot = latestStateRef.current;
+    const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+    if (!cloudAuthActiveRef.current || !snapshot.isAuthenticated || !cloudHydratedRef.current || actor?.status !== 'ACTIVE') {
+      throw new CrmApiError('CLOUD_NOT_READY', 'Đang chờ dữ liệu đám mây / Waiting for the cloud workspace.');
+    }
+    const session = captureCrmSession(actor.id);
+    const generation = cloudGenerationRef.current;
+    const stored = customerId ? cloudConfirmedRef.current.get(`customer::${customerId}`) : undefined;
+    if (customerId) {
+      const customer = snapshot.customers.find((item) => item.id === customerId);
+      if (!customer || !stored || stored.deleted) throw new CrmApiError('CLOUD_NOT_READY', 'Khách hàng chưa được máy chủ xác nhận / Customer is not confirmed by the server.');
+      if (serializeWorkspaceItem('customer', customer) !== stored.payload) {
+        throw new CrmApiError('LOCAL_CHANGES_PENDING', 'Khách hàng còn thay đổi chưa đồng bộ / Customer has pending local changes.');
+      }
+    }
+    return { actor, stored, assertCurrent() {
+      session.assertCurrent();
+      if (generation !== cloudGenerationRef.current || !cloudAuthActiveRef.current ||
+        !latestStateRef.current.isAuthenticated || latestStateRef.current.currentUserId !== actor.id) {
+        throw new CrmApiError('AUTH_SESSION_CHANGED', 'Phiên hoặc phạm vi truy cập đã thay đổi / Session or access scope changed.');
+      }
+    } };
+  }, []);
+
+  // The scoped snapshot remains the single projection writer. An HTTP acknowledgement must
+  // never turn into a new generic Firestore create or resurrect a record after scope removal.
+  const addCustomer = useCallback(async (customer: CreateCustomerInput): Promise<Customer> => {
+    const session = requireCrmCloudSession();
+    const endSync = beginSync();
+    try {
+      const result = await crmClient.createCustomer(customer);
+      session.assertCurrent();
+      pushToast({ title: prefs.lang === 'vi' ? 'Máy chủ đã lưu khách hàng mới' : 'Customer saved on the server', tone: 'success' });
+      return result.customer;
+    } finally { endSync(); }
+  }, [requireCrmCloudSession, beginSync, prefs.lang, pushToast]);
+
+  const updateCustomerIdentity = useCallback(async (customerId: string, identity: { taxCode: string; country: string }): Promise<Customer> => {
+    const session = requireCrmCloudSession(customerId);
+    const endSync = beginSync();
+    try {
+      const result = await crmClient.updateIdentity(customerId, { ...identity, expectedRevision: session.stored!.storage.revision });
+      session.assertCurrent();
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật mã số thuế' : 'Tax identity updated', tone: 'success' });
+      return result.customer;
+    } finally { endSync(); }
+  }, [requireCrmCloudSession, beginSync, prefs.lang, pushToast]);
 
   const updateCustomerStage = useCallback(
     (customerId: string, stage: LeadStage) => {
@@ -1315,45 +1348,23 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   );
 
   const reassignCustomerOwner = useCallback(
-    (customerId: string, newOwnerId: string) => {
+    async (customerId: string, newOwnerId: string, reason = ''): Promise<void> => {
+      const session = requireCrmCloudSession(customerId);
       const snap = latestStateRef.current;
-      const actor = snap.users.find((u) => u.id === snap.currentUserId);
       const target = snap.customers.find((c) => c.id === customerId);
       const newOwner = snap.users.find((u) => u.id === newOwnerId);
-      if (!actor || !target || !newOwner) return;
-      if (!canReassignCustomerOwner(actor, target.ownerId, newOwnerId, snap.users)) {
-        pushToast({
-          title:
-            prefs.lang === 'vi'
-              ? 'Không đủ quyền chuyển khách hàng ra ngoài team phụ trách'
-              : 'Cannot reassign customer outside your managed team',
-          tone: 'error',
-        });
-        return;
+      if (!target || !newOwner || !canReassignCustomerOwner(session.actor, target.ownerId, newOwnerId, snap.users)) {
+        throw new CrmApiError('FORBIDDEN', 'Không đủ quyền chuyển khách hàng trong phạm vi này / Reassignment is outside your managed scope.');
       }
-      setState((prev) => ({
-        ...prev,
-        customers: prev.customers.map((c) =>
-          c.id === customerId ? { ...c, ownerId: newOwner.id, ownerName: newOwner.name } : c
-        ),
-        auditLogs: appendAudit(
-          prev,
-          'crm',
-          'CUSTOMER_REASSIGNED',
-          `Chuyển khách hàng ${target.companyName} (${target.ownerName}) → ${newOwner.name}`,
-          target.code,
-          'INFO'
-        ),
-      }));
-      pushToast({
-        title:
-          prefs.lang === 'vi'
-            ? `Đã chuyển ${target.companyName} cho ${newOwner.name}`
-            : `Reassigned ${target.companyName} to ${newOwner.name}`,
-        tone: 'success',
-      });
+      const endSync = beginSync();
+      try {
+        await crmClient.reassign(customerId, { newOwnerId, reason, expectedRevision: session.stored!.storage.revision });
+        session.assertCurrent();
+        pushToast({ title: prefs.lang === 'vi' ? `Đã chuyển ${target.companyName} cho ${newOwner.name}`
+          : `Reassigned ${target.companyName} to ${newOwner.name}`, tone: 'success' });
+      } finally { endSync(); }
     },
-    [appendAudit, prefs.lang, pushToast]
+    [requireCrmCloudSession, beginSync, prefs.lang, pushToast]
   );
 
   const addCustomerActivity = useCallback(
@@ -3466,7 +3477,9 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         syncCloudUser,
         revokeSession,
         setDisplayCurrency,
+        crm,
         addCustomer,
+        updateCustomerIdentity,
         updateCustomerStage,
         reassignCustomerOwner,
         addCustomerActivity,

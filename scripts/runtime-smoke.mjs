@@ -249,6 +249,10 @@ export async function main() {
       ['GET', '/api/schedules/status'], ['POST', '/api/schedules/search'], ['POST', '/api/tracking/vessel'], ['POST', '/api/tracking/cargo'],
       ['GET', '/api/email/status'], ['POST', '/api/email/send'], ['GET', '/api/email/deliveries/runtime-key-12345678'],
       ['POST', '/api/invites/nonexistent/send'], ['GET', '/api/connect/state'], ['GET', '/api/connect/stream'], ['POST', '/api/connect/ai'],
+      ['POST', '/api/crm/tax-check'], ['POST', '/api/crm/customers'], ['GET', '/api/crm/customers/nonexistent/summary'],
+      ['PATCH', '/api/crm/customers/nonexistent/identity'], ['POST', '/api/crm/customers/nonexistent/reassign'],
+      ['GET', '/api/crm/requests'], ['POST', '/api/crm/requests'],
+      ['POST', '/api/crm/requests/nonexistent/respond'], ['POST', '/api/crm/requests/nonexistent/approve'],
     ]) await (await request(method, route, 401, /json/)).arrayBuffer();
     for (const route of ['/api/auth/login', '/api/auth/preview-token']) await (await request('POST', route, 403, /json/)).arrayBuffer();
     await (await request('GET', '/api/runtime-smoke-unknown', 404, /json/)).arrayBuffer();

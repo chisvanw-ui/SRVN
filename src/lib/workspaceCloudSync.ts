@@ -84,6 +84,14 @@ export function serializeWorkspaceItem(kind: WorkspaceRecordKind, item: unknown)
   });
 }
 
+/** Customer identity and ownership are transactionally managed with the tax registry. */
+export function requiresCustomerCommand(change: WorkspaceDiffEntry): boolean {
+  if (change.kind !== 'customer') return false;
+  if (!change.previous || change.previous.deleted || change.deleted) return true;
+  const next = parseWorkspacePayload(change.payload);
+  return ['ownerId', 'ownerName', 'taxCode', 'country'].some((field) => next[field] !== change.previous!.payload[field]);
+}
+
 export function decodeWorkspaceEnvelope(docId: string, data: Record<string, unknown>): WorkspaceRecordEnvelope | null {
   if (data.schemaVersion !== WORKSPACE_SCHEMA_VERSION || !isWorkspaceKind(data.kind)
     || typeof data.entityId !== 'string' || !data.payload || typeof data.payload !== 'object'
@@ -208,6 +216,9 @@ export async function flushWorkspaceDiffs(changes: WorkspaceDiffEntry[], actor: 
       result.failed.push({ key, reason: 'FORBIDDEN' }); continue;
     }
     try {
+      if (requiresCustomerCommand(item)) {
+        result.failed.push({ key, reason: 'FORBIDDEN' }); continue;
+      }
       valid.push({ item, storage: buildWorkspaceStoredRecord(item.kind, item.entityId, item.payload, actor, item.deleted, item.previous) });
     } catch {
       result.failed.push({ key, reason: 'INVALID' });
@@ -250,6 +261,9 @@ export async function upsertSingleWorkspaceRecord(
       const snapshot = await transaction.get(ref);
       const previous = snapshot.exists() ? decodeWorkspaceEnvelope(docId, snapshot.data())?.storage : undefined;
       if (snapshot.exists() && !previous) throw new Error('Legacy record requires the approved v2 migration.');
+      if (requiresCustomerCommand({ kind, entityId, payload, deleted, previous })) {
+        throw new Error('Customer creation, deletion, tax identity and ownership require a server CRM command.');
+      }
       const record = buildWorkspaceStoredRecord(kind, entityId, payload, {
         ...actor, role: actor.role || 'sales_executive',
       }, deleted, previous);

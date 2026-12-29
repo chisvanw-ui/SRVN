@@ -20,6 +20,9 @@ describe('Express route authentication gates (no external services)', () => {
     ['GET', '/api/schedules/status'], ['POST', '/api/schedules/search'], ['POST', '/api/tracking/vessel'], ['POST', '/api/tracking/cargo'],
     ['GET', '/api/email/status'], ['POST', '/api/email/send'], ['GET', '/api/email/deliveries/test-key-12345678'],
     ['POST', '/api/invites/inv_test/send'], ['GET', '/api/connect/state'], ['GET', '/api/connect/stream'], ['POST', '/api/connect/ai'],
+    ['POST', '/api/crm/tax-check'], ['POST', '/api/crm/customers'], ['GET', '/api/crm/customers/test/summary'],
+    ['PATCH', '/api/crm/customers/test/identity'], ['POST', '/api/crm/customers/test/reassign'],
+    ['GET', '/api/crm/requests'], ['POST', '/api/crm/requests'], ['POST', '/api/crm/requests/test/respond'], ['POST', '/api/crm/requests/test/approve'],
   ])('%s %s rejects anonymous requests before provider work', async (method, path) => {
     const response = await fetch(`${origin}${path}`, { method, ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: '{}' } : {}) });
     expect(response.status).toBe(401);

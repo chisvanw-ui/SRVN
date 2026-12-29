@@ -2,7 +2,7 @@
 
 **Kết quả local: PASS. Đây là kiểm chứng filesystem/dependency/runtime trên host, chưa phải kết quả build hoặc chạy Docker image.**
 
-Lần thực thi được ghi dưới đây hoàn tất ngày 29/12/2026 lúc 19:18:05, Asia/Ho_Chi_Minh (UTC+07:00). Report máy đọc ghi thời gian UTC `2026-12-29T12:18:05.091Z`. Chạy lại sau khi chốt source và build cuối; report của lần chạy mới là bằng chứng hiện hành.
+Lần thực thi đợt CRM được ghi dưới đây hoàn tất ngày 29/12/2026 lúc 20:41:34, Asia/Ho_Chi_Minh (UTC+07:00). Report máy đọc ghi thời gian UTC `2026-12-29T13:41:34.372Z`. Report của lần chạy mới hơn là bằng chứng hiện hành; packaging/build cần chạy lại khi thay source hoặc tài liệu bàn giao.
 
 ## Cách chạy
 
@@ -57,13 +57,13 @@ Nguồn kiểm tra chính: [runtime-smoke.mjs](../scripts/runtime-smoke.mjs). AP
 | --- | --- |
 | Runtime host | Node.js **24.24.0**, npm **11.21.3**. |
 | Cài dependency trong thư mục mới | **846** package có trong lock được cài; **0** package có flag `dev: true` trong lock được cài. Dependency vừa phục vụ dev vừa được production cần đến có thể vẫn hợp lệ. |
-| Module thực được nạp | **933** file module trong runtime; **916** file nằm trong `node_modules` production vừa cài. Không có module thoát phạm vi runtime được nạp. |
+| Module thực được nạp | **937** file module trong runtime; **916** file nằm trong `node_modules` production vừa cài. Bao gồm router/service/domain CRM mới; không có module thoát phạm vi runtime được nạp. |
 | Preflight | **2/2 PASS:** fixture production hợp lệ; fixture QA/emulator bị từ chối với exit code 1 và thông báo đúng. |
 | Guard | **5/5 PASS:** ba loại truy cập mạng bị chặn, import ngoài runtime bị chặn, listener IP số hoạt động. |
-| HTTP/PWA | **26/26 PASS:** health; 14 API yêu cầu auth trả 401; 2 endpoint QA trả 403; API không tồn tại trả JSON 404; HTML, manifest, service worker, icon, ảnh `src/assets`, bundle JS và 2 URL ZIP. |
+| HTTP/PWA | **35/35 PASS:** health; 23 API yêu cầu auth trả 401 (gồm 9 route CRM); 2 endpoint QA trả 403; API không tồn tại trả JSON 404; HTML, manifest, service worker, icon, ảnh `src/assets`, bundle JS và 2 URL ZIP. |
 | File phục vụ | Byte của manifest, service worker, icon và ảnh được đối chiếu với `dist` đã copy. Hai ZIP được kiểm tra MIME và kích thước bằng HEAD. |
 | Kết nối provider | **0 lần ứng dụng/preflight thử kết nối outbound** được quan sát; các lần chặn có chủ đích chỉ nằm trong process self-check. Không có token hợp lệ hoặc dữ liệu thực được gửi vào API. |
-| Tổng thời gian của lần chạy | Khoảng **14,3 giây**, có cache npm trên host; không phải dự báo thời gian CI hoặc latency production. |
+| Tổng thời gian của lần chạy | Khoảng **25,5 giây**, có cache npm trên host; không phải dự báo thời gian CI hoặc latency production. |
 
 Định danh của lần chạy này:
 

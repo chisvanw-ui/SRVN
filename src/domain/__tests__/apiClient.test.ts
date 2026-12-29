@@ -70,6 +70,22 @@ describe('authenticated API transport', () => {
     await expect(authenticatedFetch('/api/email/send')).rejects.toThrow('AUTH_SESSION_CHANGED');
     expect(fetch).toHaveBeenCalledOnce();
   });
+  it('rejects A → sign out → A while loading a token even though the UID is unchanged', async () => {
+    mocks.auth.currentUser.getIdToken.mockImplementationOnce(async () => {
+      mocks.auth.currentUser = { uid: 'staff-a', getIdToken: vi.fn() };
+      return 'old-session-token';
+    });
+    await expect(authenticatedFetch('/api/crm/requests')).rejects.toThrow('AUTH_SESSION_CHANGED');
+    expect(fetch).not.toHaveBeenCalled();
+  });
+  it('does not dispatch a CRM command under a new identity after authStateReady', async () => {
+    const expectedUser = mocks.auth.currentUser;
+    mocks.auth.authStateReady.mockImplementationOnce(async () => {
+      mocks.auth.currentUser = { uid: 'staff-b', getIdToken: vi.fn() };
+    });
+    await expect(authenticatedFetch('/api/crm/requests', { method: 'POST' }, expectedUser)).rejects.toThrow('AUTH_SESSION_CHANGED');
+    expect(fetch).not.toHaveBeenCalled();
+  });
   it('does not retry a refresh if the account changes during it', async () => {
     vi.mocked(fetch).mockResolvedValueOnce(new Response('{}', { status: 401 }));
     mocks.auth.currentUser.getIdToken.mockResolvedValueOnce('old-token').mockImplementationOnce(async () => {

@@ -1,6 +1,25 @@
 {
   "indexes": [
     {
+      "collectionGroup": "customer_transfer_requests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "viewerIds", "arrayConfig": "CONTAINS" },
+        { "fieldPath": "status", "order": "ASCENDING" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" },
+        { "fieldPath": "__name__", "order": "DESCENDING" }
+      ]
+    },
+    {
+      "collectionGroup": "customer_transfer_requests",
+      "queryScope": "COLLECTION",
+      "fields": [
+        { "fieldPath": "viewerIds", "arrayConfig": "CONTAINS" },
+        { "fieldPath": "createdAt", "order": "DESCENDING" },
+        { "fieldPath": "__name__", "order": "DESCENDING" }
+      ]
+    },
+    {
       "collectionGroup": "workspace_records",
       "queryScope": "COLLECTION",
       "fields": [
@@ -278,6 +297,16 @@
     }
   ],
   "fieldOverrides": [
+    {
+      "collectionGroup": "customer_transfer_requests",
+      "fieldPath": "legs",
+      "indexes": []
+    },
+    {
+      "collectionGroup": "customer_transfer_requests",
+      "fieldPath": "ownerContexts",
+      "indexes": []
+    },
     {
       "collectionGroup": "workspace_records",
       "fieldPath": "payload",

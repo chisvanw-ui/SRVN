@@ -392,13 +392,6 @@ service cloud.firestore {
         || (role in ['sales_manager', 'sales_executive'] && isOwnSalesTeam(ownerId));
     }
 
-    function canReassignCommercialOwners(beforeOwner, afterOwner) {
-      let role = currentRole();
-      return role == 'executive_director' || (role == 'super_admin' && isAdmin())
-        || (role == 'sales_executive' && beforeOwner == request.auth.uid && afterOwner == request.auth.uid)
-        || (role == 'sales_manager' && isOwnSalesTeam(beforeOwner) && isOwnSalesTeam(afterOwner));
-    }
-
     function canReadFinance() {
       return isAdmin() || currentRole() in ['executive_director', 'finance_controller'];
     }
@@ -491,8 +484,8 @@ service cloud.firestore {
     }
 
     function canCreateWorkspaceRecord(data) {
-      return (data.kind == 'customer' && canWriteCommercialOwner(data.ownerId))
-        || (data.kind == 'quotation' && canWriteCommercialOwner(data.ownerId)
+      // Customer creation reserves the tax identity through the authenticated backend.
+      return (data.kind == 'quotation' && canWriteCommercialOwner(data.ownerId)
           && (canApproveQuote() || (!data.payload.keys().hasAny(['approvedBy', 'approvedAt', 'managerReviewedBy', 'managerReviewedAt']) && !(data.payload.status in ['APPROVED', 'REJECTED']))))
         || (data.kind == 'shipment' && (isPricingWriter() || canWriteCommercialOwner(data.ownerId)) && data.payload.profitApproved == false)
         || (data.kind == 'invoice' && (isAdmin() || currentRole() == 'finance_controller'))
@@ -546,9 +539,18 @@ service cloud.firestore {
         ));
     }
 
+    function canUpdateCustomerRecord(before, after) {
+      let changed = after.payload.diff(before.payload).affectedKeys();
+      // Normal CRM edits keep scoped/revisioned client sync. Identity, ownership and
+      // lifecycle changes must update the server-only registry in the same transaction.
+      return canWriteCommercialOwner(before.ownerId)
+        && before.ownerId == after.ownerId && before.deleted == after.deleted
+        && !changed.hasAny(['ownerId', 'ownerName', 'taxCode', 'country', 'taxIdentityKey', 'normalizedTaxCode', 'countryCode']);
+    }
+
     function canUpdateWorkspaceRecord(before, after) {
       let changed = after.payload.diff(before.payload).affectedKeys();
-      return (after.kind == 'customer' && canReassignCommercialOwners(before.ownerId, after.ownerId))
+      return (after.kind == 'customer' && canUpdateCustomerRecord(before, after))
         || (after.kind == 'quotation' && canUpdateQuotation(before, after))
         || (after.kind == 'shipment' && canUpdateShipment(before, after))
         || (after.kind == 'invoice' && (isAdmin() || currentRole() == 'finance_controller'))
@@ -732,32 +734,29 @@ service cloud.firestore {
       allow read, write: if false;
     }
 
+    // Exact tax matches, consent/approval and replay receipts use authenticated APIs.
+    // No client, including Admin, can enumerate or mutate these server-owned records.
+    match /customer_tax_identities/{identityId} {
+      allow read, write: if false;
+    }
+    match /customer_transfer_requests/{requestId} {
+      allow read, write: if false;
+    }
+    match /customer_commands/{commandId} {
+      allow read, write: if false;
+    }
+    match /settings/customer_identity {
+      allow get: if isActiveStaff();
+      // Only the reviewed backend migration may enable this marker.
+      allow list, write: if false;
+    }
+
     // --- /customers/{customerId} ---
     match /customers/{customerId} {
       allow get: if isVerified() && isValidId(customerId) && isActiveStaff() && canReadCommercialOwner(existing().ownerId);
       allow list: if isVerified() && isActiveStaff() && canReadCommercialOwner(existing().ownerId);
-      allow create: if isVerified()
-        && isValidId(customerId)
-        && isValidCustomer(incoming())
-        && canWriteCommercialOwner(incoming().ownerId)
-        && incoming().createdBy == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && isCommercialWriter();
-      allow update: if isVerified()
-        && isValidId(customerId)
-        && isValidCustomer(incoming())
-        && canWriteCommercialOwner(incoming().ownerId)
-        && canWriteCommercialOwner(existing().ownerId)
-        && (incoming().ownerId == existing().ownerId || isDirectorOrAdmin() || currentRole() == 'sales_manager')
-        && incoming().createdBy == existing().createdBy
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          isAdmin()
-          || (isCommercialWriter() && incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'taxCode', 'industry', 'ownerId', 'ownerName', 'stage', 'tier', 'currency', 'paymentTermDays', 'creditLimitUsd', 'notes', 'updatedAt']))
-        );
-      allow delete: if isVerified() && isValidId(customerId) && isAdmin();
+      // Retained for scoped historical reads only; never bypass the v2 tax registry.
+      allow write: if false;
     }
 
     // --- /rates/{rateId} ---

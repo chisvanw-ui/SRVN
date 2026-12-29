@@ -26,6 +26,11 @@ try {
     ['POST', '/api/tracking/cargo'], ['GET', '/api/email/status'],
     ['POST', '/api/email/send'], ['GET', '/api/connect/state'],
     ['POST', '/api/invites/nonexistent/send'],
+    ['POST', '/api/crm/tax-check'], ['POST', '/api/crm/customers'],
+    ['GET', '/api/crm/customers/nonexistent/summary'], ['PATCH', '/api/crm/customers/nonexistent/identity'],
+    ['POST', '/api/crm/customers/nonexistent/reassign'], ['GET', '/api/crm/requests'],
+    ['POST', '/api/crm/requests'], ['POST', '/api/crm/requests/nonexistent/respond'],
+    ['POST', '/api/crm/requests/nonexistent/approve'],
   ]) {
     const response = await fetch(`${origin}${path}`, { method, ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: '{}' } : {}) });
     assert.equal(response.status, 401, `${method} ${path} must authenticate before acting`);
