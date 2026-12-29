@@ -1,4 +1,4 @@
-import React, { useState } from 'react';
+import React, { useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { MOTION_EASE, MOTION_SPRING, AnimatedTabPanel } from '../components/ui/MotionPrimitives';
 import {
@@ -16,7 +16,7 @@ import {
   Trash2,
   X,
 } from 'lucide-react';
-import { isDemoTestUser, useOs } from '../store/OsContext';
+import { isDemoTestUser, useOs, type CompanySettingsUpdate } from '../store/OsContext';
 import { useFirebaseAuth } from '../store/FirebaseAuthContext';
 import { clearCloudBusinessData, writeCloudAuditLog } from '../lib/cloudStore';
 import type { CurrencyCode, RoleId } from '../domain/types';
@@ -47,6 +47,7 @@ export const AdminModule: React.FC = () => {
   const {
     state,
     currentUser,
+    cloudAuthActive,
     lang,
     can,
     setActiveModule,
@@ -65,6 +66,8 @@ export const AdminModule: React.FC = () => {
     pushToast,
   } = useOs();
   const { firebaseUser, profile, isCloudAdmin } = useFirebaseAuth();
+  const cloudAccountMode = cloudAuthActive || Boolean(firebaseUser);
+  const openCloudAccounts = () => document.getElementById('cloud-account-management')?.scrollIntoView({ behavior: 'smooth', block: 'start' });
 
   const dict = getDict(lang);
   const [tab, setTab] = useState<'users' | 'company' | 'master' | 'audit' | 'diagnostics'>('users');
@@ -97,6 +100,30 @@ export const AdminModule: React.FC = () => {
   const [minMargin, setMinMargin] = useState(state.company.minMarginApprovalPct);
   const [maxDisc, setMaxDisc] = useState(state.company.maxDiscountNoApprovalPct);
   const [makerChecker, setMakerChecker] = useState(state.company.enforceMakerCheckerProfit);
+  const [companyDraftBase, setCompanyDraftBase] = useState(state.company);
+  const [savingCompany, setSavingCompany] = useState(false);
+  const [savedCompanyPatch, setSavedCompanyPatch] = useState<CompanySettingsUpdate | null>(null);
+  const companyEditorGenerationRef = useRef(0);
+  const companyDirty = minMargin !== companyDraftBase.minMarginApprovalPct || maxDisc !== companyDraftBase.maxDiscountNoApprovalPct
+    || makerChecker !== companyDraftBase.enforceMakerCheckerProfit
+    || (['VND', 'EUR', 'CNY', 'SGD', 'JPY'] as const).some((currency) => ratesDraft[currency] !== companyDraftBase.usdToCurrency[currency]);
+  const resetCompanyDraft = () => {
+    setCompanyDraftBase(state.company); setRatesDraft(state.company.usdToCurrency);
+    setMinMargin(state.company.minMarginApprovalPct); setMaxDisc(state.company.maxDiscountNoApprovalPct);
+    setMakerChecker(state.company.enforceMakerCheckerProfit); setSavedCompanyPatch(null);
+  };
+  useEffect(() => {
+    companyEditorGenerationRef.current += 1;
+    resetCompanyDraft(); setSavingCompany(false);
+    return () => { companyEditorGenerationRef.current += 1; };
+  }, [currentUser.id, firebaseUser]);
+  useEffect(() => {
+    const confirmedSaved = savedCompanyPatch &&
+      (['minMarginApprovalPct', 'maxDiscountNoApprovalPct', 'enforceMakerCheckerProfit'] as const).every((field) =>
+        !Object.hasOwn(savedCompanyPatch, field) || savedCompanyPatch[field] === state.company[field]) &&
+      Object.entries(savedCompanyPatch.usdToCurrency || {}).every(([currency, value]) => state.company.usdToCurrency[currency as CurrencyCode] === value);
+    if (!companyDirty || confirmedSaved) resetCompanyDraft();
+  }, [state.company, companyDirty, savedCompanyPatch]);
 
   const handleConfirmClearAll = async () => {
     setClearingData(true);
@@ -145,18 +172,30 @@ export const AdminModule: React.FC = () => {
     );
   }
 
-  const handleSaveCompany = (e: React.FormEvent) => {
+  const handleSaveCompany = async (e: React.FormEvent) => {
     e.preventDefault();
-    const exchangeRatesToUsd = Object.fromEntries(
-      Object.entries(ratesDraft).map(([k, v]) => [k, v > 0 ? 1 / v : 1])
-    ) as Record<CurrencyCode, number>;
-    updateCompanySettings({
-      minMarginApprovalPct: Number(minMargin),
-      maxDiscountNoApprovalPct: Number(maxDisc),
-      enforceMakerCheckerProfit: makerChecker,
-      usdToCurrency: ratesDraft,
-      exchangeRatesToUsd,
-    });
+    if (savingCompany) return;
+    const fields = ['minMarginApprovalPct', 'maxDiscountNoApprovalPct', 'enforceMakerCheckerProfit'] as const;
+    const currencies = ['VND', 'EUR', 'CNY', 'SGD', 'JPY'] as const;
+    if (companyDirty && (fields.some((field) => state.company[field] !== companyDraftBase[field])
+      || currencies.some((currency) => state.company.usdToCurrency[currency] !== companyDraftBase.usdToCurrency[currency]))) {
+      pushToast({ title: lang === 'vi' ? 'Cấu hình đã thay đổi trên máy khác' : 'Settings changed on another device',
+        description: lang === 'vi' ? 'Tải cấu hình hiện tại và kiểm tra lại bản nháp trước khi lưu.' : 'Reload the current settings and review your draft before saving.', tone: 'warning' });
+      return;
+    }
+    const patch: CompanySettingsUpdate = {};
+    if (minMargin !== companyDraftBase.minMarginApprovalPct) patch.minMarginApprovalPct = minMargin;
+    if (maxDisc !== companyDraftBase.maxDiscountNoApprovalPct) patch.maxDiscountNoApprovalPct = maxDisc;
+    if (makerChecker !== companyDraftBase.enforceMakerCheckerProfit) patch.enforceMakerCheckerProfit = makerChecker;
+    for (const currency of currencies) if (ratesDraft[currency] !== companyDraftBase.usdToCurrency[currency]) {
+      (patch.usdToCurrency ||= {})[currency] = ratesDraft[currency];
+    }
+    setSavingCompany(true);
+    const generation = companyEditorGenerationRef.current;
+    try {
+      const saved = await updateCompanySettings(patch);
+      if (saved && generation === companyEditorGenerationRef.current) setSavedCompanyPatch(patch);
+    } finally { if (generation === companyEditorGenerationRef.current) setSavingCompany(false); }
   };
 
   const handleDownloadBackup = () => {
@@ -168,7 +207,8 @@ export const AdminModule: React.FC = () => {
     a.download = `sunrise-business-os-backup-${new Date().toISOString().slice(0, 10)}.json`;
     a.click();
     URL.revokeObjectURL(url);
-    pushToast({ title: lang === 'vi' ? 'Đã xuất bản sao lưu JSON toàn hệ thống' : 'Exported workspace JSON backup', tone: 'success' });
+    pushToast({ title: lang === 'vi' ? 'Đã xuất JSON dữ liệu và metadata.' : 'Exported workspace data and metadata JSON.',
+      description: lang === 'vi' ? 'Tệp này không chứa tệp gốc hoặc cache tệp cũ của trình duyệt. Chưa được xóa cache cũ chỉ dựa vào bản xuất này.' : 'This export contains no original files or legacy browser file cache. Do not clear legacy cache based on this export.', tone: 'success' });
   };
 
   const runDiagnostics = async () => {
@@ -230,7 +270,7 @@ export const AdminModule: React.FC = () => {
       {tab === 'users' && (
         <div className="space-y-5">
           {/* Cloud Firestore Registration Approvals & 5-Tier RBAC */}
-          <CloudRbacPanel />
+          <section id="cloud-account-management" className="scroll-mt-4"><CloudRbacPanel onOpenCompanySettings={() => setTab('company')} /></section>
 
           {/* 4-Tier Management Hierarchy & Sales Team Assignment */}
           <OrgStructureCard />
@@ -288,7 +328,7 @@ export const AdminModule: React.FC = () => {
                   <span className="font-mono tabular-nums text-xs text-slate-500">
                     {state.users.length} {lang === 'vi' ? 'nhân sự' : 'staff'}
                   </span>
-                  {can('admin:manage') &&
+                  {!cloudAccountMode && can('admin:manage') &&
                     (() => {
                       const demoCount = state.users.filter((u) => isDemoTestUser(u) && u.id !== currentUser.id).length;
                       if (demoCount === 0) return null;
@@ -316,7 +356,7 @@ export const AdminModule: React.FC = () => {
                         </DangerButton>
                       );
                     })()}
-                  {can('admin:manage') && (
+                  {!cloudAccountMode && can('admin:manage') && (
                     <PrimaryButton size="sm" type="button" onClick={() => setAddingStaff((v) => !v)}>
                       <Plus className="w-3.5 h-3.5" />
                       {lang === 'vi' ? 'Thêm nhân sự' : 'Add Staff'}
@@ -324,6 +364,15 @@ export const AdminModule: React.FC = () => {
                   )}
                 </div>
               </div>
+
+              {cloudAccountMode && <div role="status" className="rounded-xl border border-blue-200 bg-blue-50 p-3 text-sm text-blue-900 dark:border-blue-900 dark:bg-blue-950/40 dark:text-blue-200">
+                <p>{lang === 'vi'
+                  ? 'Danh bạ này hiển thị tài khoản đã đồng bộ. Dùng phần quản lý Cloud phía trên để mời nhân sự, sửa hồ sơ, đổi quyền hoặc tạm khóa tài khoản.'
+                  : 'This directory shows synchronized accounts. Use Cloud account management above to invite staff, edit profiles, change roles or suspend an account.'}</p>
+                <button type="button" className="mt-2 font-semibold underline underline-offset-2" onClick={openCloudAccounts}>
+                  {lang === 'vi' ? 'Mở quản lý tài khoản Cloud' : 'Open Cloud account management'}
+                </button>
+              </div>}
 
               <div className="flex flex-wrap items-center gap-2 text-xs">
                 <div className="relative flex-1 min-w-[200px]">
@@ -347,7 +396,7 @@ export const AdminModule: React.FC = () => {
                 </select>
               </div>
 
-              {addingStaff && can('admin:manage') && (
+              {!cloudAccountMode && addingStaff && can('admin:manage') && (
                 <div className="p-3 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200 dark:border-slate-800 grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2 text-xs">
                   <input
                     value={newStaff.name}
@@ -458,7 +507,7 @@ export const AdminModule: React.FC = () => {
                     .map((u) => {
                     const dept = state.departments.find((d) => d.id === u.departmentId);
                     const meta = ROLE_LABELS[u.role];
-                    const isEditing = editingUserId === u.id;
+                    const isEditing = !cloudAccountMode && editingUserId === u.id;
                     return (
                       <tr key={u.id}>
                         <td className="py-3.5 px-4">
@@ -507,7 +556,7 @@ export const AdminModule: React.FC = () => {
                         </td>
                         <td className="py-3.5 px-4">
                           <select
-                            disabled={!can('admin:manage')}
+                            disabled={cloudAccountMode || !can('admin:manage')}
                             value={u.role}
                             onChange={(e) => updateUserRole(u.id, e.target.value as RoleId)}
                             className="px-2.5 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 disabled:opacity-60"
@@ -529,7 +578,7 @@ export const AdminModule: React.FC = () => {
                         <td className="py-3.5 px-4 whitespace-nowrap">
                           {u.role === 'sales_executive' ? (
                             <select
-                              disabled={!canAssignManager(currentUser)}
+                              disabled={cloudAccountMode || !canAssignManager(currentUser)}
                               value={u.managerId || ''}
                               onChange={(e) => updateUserManager(u.id, e.target.value || undefined)}
                               className="px-2 py-1.5 rounded-lg text-xs bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 disabled:opacity-60"
@@ -552,7 +601,11 @@ export const AdminModule: React.FC = () => {
                           )}
                         </td>
                         <td className="py-3.5 px-4 text-right whitespace-nowrap">
-                          {can('admin:manage') ? (
+                          {cloudAccountMode ? (
+                            <button type="button" onClick={openCloudAccounts} className="text-xs font-semibold text-blue-700 underline underline-offset-2 dark:text-blue-300">
+                              {lang === 'vi' ? 'Quản lý trên Cloud' : 'Manage in Cloud'}
+                            </button>
+                          ) : can('admin:manage') ? (
                             isEditing ? (
                               <div className="inline-flex items-center gap-1.5">
                                 <PrimaryButton
@@ -703,18 +756,18 @@ export const AdminModule: React.FC = () => {
             <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
               <div>
                 <label className="block font-semibold mb-1">{lang === 'vi' ? 'Ngưỡng biên LN cảnh báo Manager theo dõi (%)' : 'Advisory Margin Watch Threshold (%)'}</label>
-                <input type="number" disabled={!can('admin:manage')} value={minMargin} onChange={(e) => setMinMargin(Number(e.target.value))} className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono" />
+                <input type="number" disabled={savingCompany || !can('admin:manage')} value={minMargin} onChange={(e) => setMinMargin(Number(e.target.value))} className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono" />
               </div>
               <div>
                 <label className="block font-semibold mb-1">{lang === 'vi' ? 'Ngưỡng chiết khấu cảnh báo Manager theo dõi (%)' : 'Advisory Discount Watch Threshold (%)'}</label>
-                <input type="number" disabled={!can('admin:manage')} value={maxDisc} onChange={(e) => setMaxDisc(Number(e.target.value))} className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono" />
+                <input type="number" disabled={savingCompany || !can('admin:manage')} value={maxDisc} onChange={(e) => setMaxDisc(Number(e.target.value))} className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono" />
               </div>
             </div>
 
             <label className="flex items-center gap-3 p-3.5 rounded-xl bg-blue-500/8 border border-blue-500/20 cursor-pointer">
               <input
                 type="checkbox"
-                disabled={!can('admin:manage')}
+                disabled={savingCompany || !can('admin:manage')}
                 checked={makerChecker}
                 onChange={(e) => setMakerChecker(e.target.checked)}
                 className="accent-blue-600 w-4 h-4"
@@ -741,7 +794,7 @@ export const AdminModule: React.FC = () => {
                     <input
                       type="number"
                       step="0.01"
-                      disabled={!can('admin:manage')}
+                      disabled={savingCompany || !can('admin:manage')}
                       value={ratesDraft[ccy]}
                       onChange={(e) => setRatesDraft({ ...ratesDraft, [ccy]: Number(e.target.value) })}
                       className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
@@ -752,7 +805,12 @@ export const AdminModule: React.FC = () => {
             </div>
 
             {can('admin:manage') && (
-              <PrimaryButton type="submit">{lang === 'vi' ? 'Lưu cấu hình hệ thống' : 'Save System Policies'}</PrimaryButton>
+              <div className="flex flex-wrap gap-2">
+                <PrimaryButton type="submit" disabled={savingCompany}>{savingCompany
+                  ? (lang === 'vi' ? 'Đang chờ xác nhận…' : 'Waiting for confirmation…')
+                  : (lang === 'vi' ? 'Lưu cấu hình hệ thống' : 'Save System Policies')}</PrimaryButton>
+                <SecondaryButton type="button" disabled={savingCompany} onClick={resetCompanyDraft}>{lang === 'vi' ? 'Tải cấu hình hiện tại' : 'Reload current settings'}</SecondaryButton>
+              </div>
             )}
           </form>
         </GlassCard>
@@ -783,7 +841,7 @@ export const AdminModule: React.FC = () => {
               <h3 className="text-sm font-bold text-slate-900 dark:text-white">
                 {lang === 'vi' ? 'Cơ cấu Phòng ban Doanh nghiệp' : 'Corporate Departments'}
               </h3>
-              {can('admin:manage') && (
+              {!cloudAccountMode && can('admin:manage') && (
                 <SecondaryButton size="sm" type="button" onClick={() => setAddingDept((v) => !v)}>
                   <Plus className="w-3.5 h-3.5" />
                   {lang === 'vi' ? 'Thêm phòng ban' : 'Add Department'}
@@ -791,7 +849,13 @@ export const AdminModule: React.FC = () => {
               )}
             </div>
 
-            {addingDept && can('admin:manage') && (
+            {cloudAccountMode && <p role="status" className="rounded-lg border border-amber-200 bg-amber-50 p-3 text-xs text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+              {lang === 'vi'
+                ? 'Danh mục phòng ban đang chỉ đọc. Chưa có luồng lưu danh mục dùng chung; giữ các mã phòng ban đã cấu hình cho tới khi đối soát và triển khai danh mục chung.'
+                : 'The department catalog is read-only. Shared catalog editing is not available yet; keep the configured department IDs until the shared catalog has been reviewed and deployed.'}
+            </p>}
+
+            {!cloudAccountMode && addingDept && can('admin:manage') && (
               <form
                 onSubmit={(e) => {
                   e.preventDefault();
@@ -828,7 +892,7 @@ export const AdminModule: React.FC = () => {
 
             <div className="divide-y divide-slate-200/70 dark:divide-slate-800 text-xs">
               {state.departments.map((d) => {
-                const isEditing = editingDeptId === d.id;
+                const isEditing = !cloudAccountMode && editingDeptId === d.id;
                 return (
                   <div key={d.id} className="py-3 flex flex-wrap items-center justify-between gap-2">
                     {isEditing ? (
@@ -878,7 +942,7 @@ export const AdminModule: React.FC = () => {
                           <span className="font-mono font-semibold text-slate-700 dark:text-slate-300 tabular-nums">
                             Target ${d.monthlyTargetUsd.toLocaleString()}/mo
                           </span>
-                          {can('admin:manage') && (
+                          {!cloudAccountMode && can('admin:manage') && (
                             <SecondaryButton
                               size="sm"
                               type="button"
@@ -952,7 +1016,7 @@ export const AdminModule: React.FC = () => {
             </PrimaryButton>
             <SecondaryButton size="sm" onClick={handleDownloadBackup}>
               <Download className="w-4 h-4" />
-              {lang === 'vi' ? 'Xuất sao lưu JSON' : 'Export Backup JSON'}
+              {lang === 'vi' ? 'Xuất JSON dữ liệu / metadata' : 'Export Data / Metadata JSON'}
             </SecondaryButton>
             {can('admin:manage') && (
               <>
@@ -967,6 +1031,12 @@ export const AdminModule: React.FC = () => {
               </>
             )}
           </div>
+
+          <p role="status" className="rounded-xl border border-amber-200 bg-amber-50 p-3 text-amber-900 dark:border-amber-900 dark:bg-amber-950/30 dark:text-amber-200">
+            {lang === 'vi'
+              ? 'JSON chỉ sao lưu dữ liệu và metadata đang có quyền xem, không chứa tệp gốc trên máy chủ hoặc byte tệp trong cache trình duyệt cũ. Công cụ hiện tại chưa xuất cache tệp cũ. Giữ nguyên cache đó; cần sao lưu tệp gốc và kiểm tra khôi phục riêng trước khi xóa dữ liệu trình duyệt.'
+              : 'JSON backs up authorized workspace data and metadata, without server originals or file bytes in the legacy browser cache. This tool does not export legacy file cache. Preserve that cache; original-file backup and a separate restore check are required before clearing browser data.'}
+          </p>
 
           <div className="p-3.5 rounded-xl bg-slate-50 dark:bg-slate-900/60 border border-slate-200/80 dark:border-slate-800 space-y-1 text-[11.5px] text-slate-600 dark:text-slate-300">
             <p className="font-semibold text-slate-900 dark:text-white">

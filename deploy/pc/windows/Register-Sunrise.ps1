@@ -20,7 +20,7 @@ Assert-SunriseMachineEnvironment
 $config = Resolve-SunrisePath $ConfigDirectory -Kind Directory
 $metadataPath = Resolve-SunrisePath (Join-Path $config 'installation.json') -Kind File
 $metadata = Read-SunriseJson $metadataPath 'Installation metadata'
-if ((Get-SunriseJsonField $metadata 'SchemaVersion') -ne 1) { throw 'Unsupported installation metadata. Run Prepare from this release.' }
+if ((Get-SunriseJsonField $metadata 'SchemaVersion') -ne 2) { throw 'Unsupported installation metadata. Follow the offline upgrade guide, then run Prepare from this release.' }
 $release = Assert-SunriseRelease ([string](Get-SunriseJsonField $metadata 'AppDirectory')) $PSScriptRoot
 $null = Get-SunriseConfigDirectory $config $release.AppDirectory
 $executables = Assert-SunriseExecutables ([string](Get-SunriseJsonField $metadata 'NodePath')) ([string](Get-SunriseJsonField $metadata 'CloudflaredPath')) $release.AppDirectory
@@ -32,7 +32,7 @@ if ((Get-SunriseJsonField $metadata 'ProjectId') -cne $release.ProjectId -or
 }
 foreach ($pair in @(
     @('RuntimeEnvPath', 'runtime.env'), @('FirebaseCredentialPath', 'firebase-admin-credentials.json'),
-    @('TunnelTokenPath', 'cloudflared.token'), @('LogDirectory', 'logs')
+    @('TunnelTokenPath', 'cloudflared.token'), @('LogDirectory', 'logs'), @('FilesDirectory', 'files')
 )) {
     $expected = Join-Path $config $pair[1]
     if (-not ([string](Get-SunriseJsonField $metadata $pair[0])).Equals($expected, [StringComparison]::OrdinalIgnoreCase)) {
@@ -43,6 +43,8 @@ $runtime = Resolve-SunrisePath $metadata.RuntimeEnvPath -Kind File
 $firebase = Resolve-SunrisePath $metadata.FirebaseCredentialPath -Kind File
 $token = Resolve-SunrisePath $metadata.TunnelTokenPath -Kind File
 $logs = Resolve-SunrisePath $metadata.LogDirectory -Kind Directory
+$files = Resolve-SunrisePath $metadata.FilesDirectory -Kind Directory
+Assert-SunriseFilesVolume $files
 Assert-SunriseFirebaseCredential $firebase $release.ProjectId
 $null = Read-SunriseTunnelToken $token
 $settings = Get-SunriseRuntimeSettings $executables.NodePath $release.AppDirectory $metadataPath
@@ -59,6 +61,7 @@ if (Get-Service -Name $serviceName -ErrorAction SilentlyContinue) {
 Set-SunrisePrivateAcl $config
 foreach ($file in @($metadataPath, $runtime, $firebase, $token)) { Set-SunrisePrivateAcl $file }
 Set-SunrisePrivateAcl $logs -LogDirectory
+Set-SunriseOriginalsAcl $files
 Grant-SunriseReleaseReadOnly $release.AppDirectory
 
 $supervisor = Join-Path $release.AppDirectory 'deploy\pc\windows-supervisor.mjs'

@@ -1,8 +1,18 @@
-import { describe, expect, it } from 'vitest';
-import { assertProductionEnvironment, validateProductionEnvironment } from '../../../scripts/check-production-env.mjs';
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
+import { assertProductionEnvironment, validateProductionEnvironment, validPrivateFilesDirectory } from '../../../scripts/check-production-env.mjs';
 
 const config = { projectId: 'demo-srvn-config', firestoreDatabaseId: '(default)' };
-const valid = { NODE_ENV: 'production', APP_URL: 'https://srvn.example.test', SESSION_SECRET: 'test-only-configuration-value-long-enough' };
+let temporary = '';
+const valid = { NODE_ENV: 'production', APP_URL: 'https://srvn.example.test', SESSION_SECRET: 'test-only-configuration-value-long-enough', SRVN_FILES_DIR: '' };
+beforeAll(() => {
+  temporary = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'srvn-production-env-'));
+  valid.SRVN_FILES_DIR = path.join(temporary, 'private-files');
+  fs.mkdirSync(valid.SRVN_FILES_DIR);
+});
+afterAll(() => { if (temporary) fs.rmSync(temporary, { recursive: true, force: true }); });
 describe('production configuration preflight', () => {
   it('allows HTTPS with identifiers and externally provided secrets', () => expect(validateProductionEnvironment(valid, config)).toEqual([]));
   it('rejects demo credentials and accidental emulator routing', () => {
@@ -14,6 +24,30 @@ describe('production configuration preflight', () => {
     expect(errors).toHaveLength(5);
   });
   it('does not require production secrets for local development', () => expect(validateProductionEnvironment({ NODE_ENV: 'development' }, {})).toEqual([]));
+  it('requires an explicit existing private originals directory in production', () => {
+    for (const directory of ['', 'files', path.join(temporary, 'missing')]) {
+      expect(validateProductionEnvironment({ ...valid, SRVN_FILES_DIR: directory }, config).join(' ')).toMatch(/SRVN_FILES_DIR/);
+    }
+    const ordinaryFile = path.join(temporary, 'not-a-directory');
+    fs.writeFileSync(ordinaryFile, 'synthetic fixture');
+    expect(validPrivateFilesDirectory(ordinaryFile)).toBe(false);
+  });
+  it('rejects files under the application/webroot and an ancestor of the application', () => {
+    const app = path.join(temporary, 'app');
+    for (const relative of ['public/files', 'dist/files']) fs.mkdirSync(path.join(app, relative), { recursive: true });
+    for (const directory of [app, path.join(app, 'public/files'), path.join(app, 'dist/files'), temporary]) {
+      expect(validPrivateFilesDirectory(directory, app)).toBe(false);
+    }
+    expect(validPrivateFilesDirectory(valid.SRVN_FILES_DIR, app)).toBe(true);
+  });
+  it.runIf(process.platform !== 'win32')('rejects a symlink leaf or parent even when its destination is private', () => {
+    const leaf = path.join(temporary, 'linked-files');
+    const parent = path.join(temporary, 'linked-parent');
+    fs.symlinkSync(valid.SRVN_FILES_DIR, leaf, 'dir');
+    fs.symlinkSync(temporary, parent, 'dir');
+    expect(validPrivateFilesDirectory(leaf)).toBe(false);
+    expect(validPrivateFilesDirectory(path.join(parent, 'private-files'))).toBe(false);
+  });
   it('rejects backend overrides that point away from the frontend project or database', () => {
     const errors = validateProductionEnvironment({ ...valid, FIREBASE_PROJECT_ID: 'demo-other', FIRESTORE_DATABASE_ID: 'other-database' }, config);
     expect(errors).toHaveLength(2);

@@ -26,6 +26,8 @@ INPUTS = (
     "server", "src/domain", "dist", "deploy/pc",
     "scripts/check-production-env.mjs", "scripts/check-production-data.ts",
     "docs/PC_SELF_HOST.md", "docs/PC_HOST_VERIFICATION.md",
+    "docs/CI_RECOVERY.md", "docs/PRIVATE_FILES_STORAGE.md", "docs/PRIVATE_FILES_VERIFICATION.md",
+    "docs/RELIABILITY_REVIEW.md",
     "docs/FIRESTORE_V2_ROLLOUT.md", "docs/CRM_IDENTITY_ROLLOUT.md",
     "docs/PRODUCTION_PREPARATION.md", "docs/QA_CANDIDATE.md",
     "docs/SHIPMENT_FINANCE_CORRECTIONS.md", "docs/RUNTIME_VERIFICATION.md",
@@ -35,6 +37,7 @@ EXCLUDED = (handoff.EXCLUDE_DIRS - {"dist"}) | {"__tests__"}
 
 
 def package_runtime() -> Path:
+    handoff.assert_private_storage_outside(ROOT)
     handoff.read_regular_file(ROOT / "dist/index.html")
     output_directory = ROOT / "public/downloads"
     if (ROOT / "public").is_symlink() or output_directory.is_symlink():
@@ -69,7 +72,11 @@ def package_runtime() -> Path:
                         continue
                     if handoff.is_secret_env(rel) or handoff.is_credential_path(rel) or rel.lower().endswith(".log"):
                         raise ValueError("A private file was found in runtime inputs; remove it before packaging")
+                    if handoff.is_private_original_path(rel):
+                        raise ValueError("Private original/partial bytes must remain outside runtime inputs")
                     data, info = handoff.read_regular_file(filename)
+                    if handoff.is_private_installation_metadata(rel, data):
+                        raise ValueError("Private host installation metadata must remain outside runtime inputs")
                     if not stat.S_ISREG(info.st_mode) or handoff.contains_credentials(rel, data):
                         raise ValueError("An unsafe runtime input was found")
                     # Do not nest earlier Windows-host distributions or old patches.
@@ -83,6 +90,9 @@ def package_runtime() -> Path:
                 "format": "srvn-windows-host-v1", "packageVersion": json.loads((ROOT / "package.json").read_text())["version"],
                 "requires": {"node": "24.x", "npm": ">=11", "cloudflared": ">=2025.4.0"},
                 "dependenciesIncluded": False, "windowsStartupVerified": False, "liveDeploymentVerified": False,
+                "originalsStorage": {"environment": "SRVN_FILES_DIR", "required": True, "included": False,
+                                     "windowsFilesystem": "NTFS", "metadata": "Firestore/private_files",
+                                     "backupTogether": ["Firestore metadata", "private originals directory"]},
                 "installDependencies": "npm ci --omit=dev --ignore-scripts", "filesSha256": hashes,
             }
             archive.writestr("SunriseBusinessOS/RUNTIME_MANIFEST.json", json.dumps(manifest, ensure_ascii=False, indent=2) + "\n")

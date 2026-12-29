@@ -47,7 +47,6 @@ import {
   canUserManageThread,
   computeThreadWorkflowProgress,
   sanitizeChatText,
-  validateAttachmentUpload,
 } from '../../domain/connectEngine';
 import type {
   ChatAttachment,
@@ -71,6 +70,8 @@ import {
   UserAvatar,
 } from '../ui/GlassPrimitives';
 import { BusinessEntityCard } from './BusinessEntityCard';
+import { LegacyFileCacheWarning, PrivateChatDraftList, usePrivateChatFiles, VaultCopyDialog, type VaultCopyTarget } from './PrivateFileControls';
+import { hasPrivateFileReceipt, privateFileErrorMessage } from '../../lib/privateFilesApi';
 
 interface SunriseConnectModuleProps {
   embedded?: boolean;
@@ -122,7 +123,6 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
     convertMessageToTask,
     updateTaskStatus,
     downloadPrivateAttachment,
-    uploadDocument,
     purgeConnectRetention,
     notificationPrefs,
     updateNotificationPrefs,
@@ -157,11 +157,14 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
   const [threadReplyDraft, setThreadReplyDraft] = useState('');
   const [replyTo, setReplyTo] = useState<ChatMessage | null>(null);
   const [attachedRef, setAttachedRef] = useState<ChatLinkedRef | undefined>(undefined);
-  const [stagedAttachments, setStagedAttachments] = useState<ChatAttachment[]>([]);
   const [attachmentAccessLevel, setAttachmentAccessLevel] =
     useState<DocumentRecord['accessLevel']>('DEPARTMENT');
   const [attachmentCategory, setAttachmentCategory] =
     useState<DocumentCategory>('COMMERCIAL_INVOICE');
+  const fileDrafts = usePrivateChatFiles(activeThreadId);
+  const sendingFilesRef = useRef(false);
+  const stagedAttachments = fileDrafts.drafts;
+  const [vaultTarget, setVaultTarget] = useState<VaultCopyTarget | null>(null);
   const [markImportantDraft, setMarkImportantDraft] = useState(false);
   const [entityPickerOpen, setEntityPickerOpen] = useState(false);
   const [entityFilterType, setEntityFilterType] = useState<string>('ALL');
@@ -215,6 +218,14 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
     blobUrl?: string;
     previewText?: string;
   } | null>(null);
+
+  const previewRequestRef = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setPreviewModal(null);
+    setVaultTarget(null);
+    return () => { previewRequestRef.current?.abort(); };
+  }, [activeThreadId, currentUser.id, currentUser.status, currentUser.role, currentUser.departmentId, state.isAuthenticated]);
+  useEffect(() => () => { if (previewModal?.blobUrl) URL.revokeObjectURL(previewModal.blobUrl); }, [previewModal?.blobUrl]);
 
   // Gemini AI Copilot state
   const [aiLoading, setAiLoading] = useState(false);
@@ -516,39 +527,9 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
   );
 
   // Handlers
-  const handleSelectFiles = async (e: React.ChangeEvent<HTMLInputElement>) => {
-    const files = Array.from(e.target.files || []);
-    e.target.value = '';
-    for (const file of files) {
-      const check = validateAttachmentUpload(file.name, file.type, file.size);
-      if (!check.valid) {
-        pushToast({
-          title: lang === 'vi' ? 'Từ chối tệp đính kèm không an toàn' : 'Blocked insecure attachment',
-          description: check.reason,
-          tone: 'error',
-        });
-        continue;
-      }
-      const reader = new FileReader();
-      reader.onload = () => {
-        const result = typeof reader.result === 'string' ? reader.result : '';
-        const base64 = result.includes(',') ? result.split(',')[1] : '';
-        const newAtt: ChatAttachment = {
-          id: `att-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
-          fileName: sanitizeChatText(file.name),
-          mimeType: file.type,
-          fileSizeKb: Math.max(1, Math.ceil(file.size / 1024)),
-          category: attachmentCategory,
-          accessLevel: attachmentAccessLevel,
-          uploadStatus: 'UPLOADED',
-          retentionPolicyDays: 365,
-          previewSnippet: `${file.name} · ${Math.ceil(file.size / 1024)} KB · Private RBAC Attachment`,
-          localDataBase64: base64,
-        };
-        setStagedAttachments((prev) => [...prev, newAtt]);
-      };
-      reader.readAsDataURL(file);
-    }
+  const handleSelectFiles = (event: React.ChangeEvent<HTMLInputElement>) => {
+    fileDrafts.stageFiles(Array.from(event.target.files || []), { category: attachmentCategory, accessLevel: attachmentAccessLevel });
+    event.target.value = '';
   };
 
   const handleDraftChange = (value: string) => {
@@ -568,28 +549,24 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
     setMentionQuery(null);
   };
 
-  const handleSend = (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!draft.trim() && stagedAttachments.length === 0) return;
-    const finalAttachments = stagedAttachments.map((att) => ({
-      ...att,
-      category: attachmentCategory,
-      accessLevel: attachmentAccessLevel,
-    }));
-    sendChatMessage(activeThreadId, draft, {
-      replyToId: replyTo?.id,
-      linkedRef: attachedRef,
-      attachments: finalAttachments,
-      important: markImportantDraft,
-    });
-    sendTypingSignal(activeThreadId, false);
-    setDraft('');
-    setReplyTo(null);
-    setAttachedRef(undefined);
-    setStagedAttachments([]);
-    setMarkImportantDraft(false);
-    setEntityPickerOpen(false);
-    setMentionQuery(null);
+  const handleSend = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    if (sendingFilesRef.current || fileDrafts.uploading || (!draft.trim() && stagedAttachments.length === 0)) return;
+    sendingFilesRef.current = true;
+    try {
+      const finalAttachments = await fileDrafts.uploadAll({ category: attachmentCategory, accessLevel: attachmentAccessLevel });
+      sendChatMessage(activeThreadId, draft, {
+        replyToId: replyTo?.id, linkedRef: attachedRef, attachments: finalAttachments,
+        important: markImportantDraft,
+      });
+      sendTypingSignal(activeThreadId, false);
+      setDraft(''); setReplyTo(null); setAttachedRef(undefined); fileDrafts.clear();
+      setMarkImportantDraft(false); setEntityPickerOpen(false); setMentionQuery(null);
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ABORTED')) {
+        pushToast({ title: privateFileErrorMessage(error, lang), tone: 'error' });
+      }
+    } finally { sendingFilesRef.current = false; }
   };
 
   const handleSendThreadReply = (e: React.FormEvent) => {
@@ -661,45 +638,33 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
     }
   };
 
-  const handleOpenAttachment = async (att: ChatAttachment) => {
-    const res = await downloadPrivateAttachment(att);
-    if (!res.ok) {
-      pushToast({ title: res.error || 'Access denied', tone: 'error' });
+  const handleOpenAttachment = async (attachment: ChatAttachment, message: ChatMessage) => {
+    previewRequestRef.current?.abort();
+    const controller = new AbortController();
+    previewRequestRef.current = controller;
+    const result = await downloadPrivateAttachment(attachment, { threadId: message.channel, messageId: message.id }, controller.signal);
+    if (controller.signal.aborted) { if (result.blobUrl) URL.revokeObjectURL(result.blobUrl); return; }
+    if (!result.ok || !result.blobUrl) {
+      pushToast({ title: result.error || (lang === 'vi' ? 'Chưa có tệp gốc.' : 'Original file unavailable.'), tone: 'error' });
       return;
     }
-    setPreviewModal({
-      attachment: att,
-      blobUrl: res.blobUrl,
-      previewText: res.previewText,
-    });
+    setPreviewModal({ attachment, blobUrl: result.blobUrl });
   };
 
-  const handleSyncAttachmentToVault = (att: ChatAttachment, linkedRefLabel: string) => {
-    if (!can('documents:write')) {
-      pushToast({
-        title: lang === 'vi' ? 'Không đủ quyền lưu vào Kho chứng từ' : 'Permission denied',
-        tone: 'error',
-      });
+  const handleSyncAttachmentToVault = (attachment: ChatAttachment, message: ChatMessage) => {
+    if (!can('documents:write') || !hasPrivateFileReceipt(attachment)) {
+      pushToast({ title: lang === 'vi' ? 'Không đủ quyền hoặc chưa có tệp gốc để chia sẻ.' : 'Permission or original file is unavailable.', tone: 'error' });
       return;
     }
-    uploadDocument(
-      {
-        name: att.fileName,
-        category: att.category,
-        linkedType:
-          activeThreadMeta.linkedEntityType === 'QUOTATION'
-            ? 'QUOTATION'
-            : activeThreadMeta.linkedEntityType === 'CUSTOMER'
-            ? 'CUSTOMER'
-            : 'SHIPMENT',
-        linkedRef: linkedRefLabel || activeThreadMeta.linkedCode || 'INTERNAL',
-        accessLevel: att.accessLevel,
-        mimeType: att.mimeType,
-        contentPreview: att.previewSnippet,
-      },
-      att.fileSizeKb,
-      `Synced from Sunrise Connect (#${activeThreadMeta.name})`
-    );
+    const linkedType = activeThreadMeta.linkedEntityType === 'QUOTATION' ? 'QUOTATION'
+      : activeThreadMeta.linkedEntityType === 'CUSTOMER' ? 'CUSTOMER'
+      : activeThreadMeta.linkedEntityType === 'SHIPMENT' ? 'SHIPMENT' : 'INTERNAL';
+    setVaultTarget({ attachment, context: { threadId: message.channel, messageId: message.id },
+      document: { name: attachment.fileName, category: attachment.category, linkedType,
+        linkedRef: message.linkedRef?.label.split(/[·(\s]/)[0] || activeThreadMeta.linkedCode || 'INTERNAL',
+        accessLevel: attachment.accessLevel },
+      notes: `Copied from Sunrise Connect (#${activeThreadMeta.name})`,
+    });
   };
 
   const handleRunAiCopilot = async (mode: string) => {
@@ -763,6 +728,7 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
 
   return (
     <div className={embedded ? '' : 'space-y-3'}>
+      <LegacyFileCacheWarning />
       {!embedded && (
         <div className="flex items-center justify-between gap-3">
           <div className="flex items-center gap-3 min-w-0">
@@ -1571,10 +1537,11 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
                         {m.linkedRef && !m.deletedAt && <BusinessEntityCard linkedRef={m.linkedRef} />}
 
                         {/* Private Attachments */}
-                        {m.attachments && m.attachments.length > 0 && !m.deletedAt && (
+                        {!m.deletedAt && m.attachments && m.attachments.length > 0 && (
                           <div className="mt-2 space-y-1">
                             {m.attachments.map((att) => {
                               const allowedAtt = canUserAccessAttachment(currentUser, att);
+                              const originalAvailable = hasPrivateFileReceipt(att);
                               return (
                                 <div
                                   key={att.id}
@@ -1586,28 +1553,26 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
                                       {allowedAtt ? att.fileName : '[Chứng từ mật — Giới hạn RBAC]'}
                                     </span>
                                     <span className="text-[10.5px] font-mono text-slate-400 shrink-0 hidden sm:inline">
-                                      {att.fileSizeKb} KB · {att.accessLevel}
+                                      {att.fileSizeKb} KB · {att.accessLevel}{!originalAvailable && (lang === 'vi' ? ' · Chưa có tệp gốc' : ' · Original unavailable')}
                                     </span>
                                   </div>
                                   {allowedAtt ? (
                                     <div className="flex items-center gap-1.5 shrink-0">
                                       <button
                                         type="button"
-                                        onClick={() => handleOpenAttachment(att)}
+                                        onClick={() => void handleOpenAttachment(att, m)}
                                         className="px-2 py-0.5 rounded text-[11px] font-semibold text-blue-600 dark:text-blue-400 hover:bg-blue-50 dark:hover:bg-blue-950/40 cursor-pointer inline-flex items-center gap-1"
                                       >
                                         <Eye className="w-3 h-3" />
-                                        <span>{lang === 'vi' ? 'Xem' : 'View'}</span>
+                                        <span>{originalAvailable ? (lang === 'vi' ? 'Xem' : 'View') : (lang === 'vi' ? 'Khôi phục/tải tệp cũ' : 'Recover/download legacy file')}</span>
                                       </button>
                                       <button
                                         type="button"
                                         onClick={() =>
-                                          handleSyncAttachmentToVault(
-                                            att,
-                                            m.linkedRef?.label.split(/[·(\s]/)[0] || ''
-                                          )
+                                          handleSyncAttachmentToVault(att, m)
                                         }
                                         className="px-1.5 py-0.5 rounded text-[11px] font-medium text-slate-500 hover:text-slate-900 dark:hover:text-white cursor-pointer"
+                                        disabled={!originalAvailable || !can('documents:write')}
                                         title={lang === 'vi' ? 'Lưu vào Kho chứng từ' : 'Save to Document Vault'}
                                       >
                                         +Vault
@@ -1712,28 +1677,11 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
                 )}
                 {stagedAttachments.length > 0 && (
                   <div className="space-y-1.5 pt-0.5">
-                    {stagedAttachments.map((att) => (
-                      <div
-                        key={att.id}
-                        className="flex items-center justify-between gap-2 text-indigo-700 dark:text-indigo-300"
-                      >
-                        <span className="truncate">
-                          {att.fileName} ({att.fileSizeKb} KB)
-                        </span>
-                        <button
-                          type="button"
-                          onClick={() =>
-                            setStagedAttachments((p) => p.filter((x) => x.id !== att.id))
-                          }
-                          className="text-slate-400 hover:text-slate-700 cursor-pointer"
-                        >
-                          <X className="w-3.5 h-3.5" />
-                        </button>
-                      </div>
-                    ))}
+                    <PrivateChatDraftList files={fileDrafts} />
                     <div className="flex flex-wrap items-center gap-2 pt-1 border-t border-slate-200/70 dark:border-slate-700/70">
                       <select
                         value={attachmentCategory}
+                        disabled={fileDrafts.classificationLocked}
                         onChange={(e) => setAttachmentCategory(e.target.value as DocumentCategory)}
                         className="px-2 py-0.5 rounded bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 text-[10.5px]"
                       >
@@ -1747,6 +1695,7 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
                       </select>
                       <select
                         value={attachmentAccessLevel}
+                        disabled={fileDrafts.classificationLocked}
                         onChange={(e) =>
                           setAttachmentAccessLevel(e.target.value as DocumentRecord['accessLevel'])
                         }
@@ -1891,6 +1840,7 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
               <textarea
                 rows={1}
                 value={draft}
+                disabled={fileDrafts.uploading}
                 onChange={(e) => handleDraftChange(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && !e.shiftKey) {
@@ -1909,7 +1859,7 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
               <PrimaryButton
                 type="submit"
                 size="sm"
-                disabled={!draft.trim() && stagedAttachments.length === 0}
+                disabled={fileDrafts.uploading || (!draft.trim() && stagedAttachments.length === 0)}
                 aria-label="Send message"
               >
                 <Send className="w-3.5 h-3.5" />
@@ -2179,7 +2129,7 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
                             </div>
                             <button
                               type="button"
-                              onClick={() => handleOpenAttachment(att)}
+                              onClick={() => void handleOpenAttachment(att, msg)}
                               className="p-1 rounded text-blue-600 hover:bg-blue-50 dark:hover:bg-blue-950/30 cursor-pointer shrink-0"
                             >
                               <Download className="w-3.5 h-3.5" />
@@ -2637,6 +2587,9 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
           })}
         </div>
       </ModalDialog>
+
+      {vaultTarget && state.chatMessages.some((message) => message.id === vaultTarget.context.messageId && message.channel === vaultTarget.context.threadId && !message.deletedAt)
+        && <VaultCopyDialog target={vaultTarget} onClose={() => setVaultTarget(null)} />}
 
       {/* PRIVATE FILE PREVIEW MODAL */}
       <ModalDialog

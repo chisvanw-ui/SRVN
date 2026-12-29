@@ -149,11 +149,12 @@ describe('Sunrise Connect — RBAC, Security, Deduplication & Workflow Guards', 
       attachments: [
         {
           id: 'att-secret-99',
-          fileName: 'Reconciliation_Q4.xlsx',
-          mimeType: 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
-          fileSizeKb: 42,
+          fileName: 'Reconciliation_Q4.txt',
+          mimeType: 'text/plain',
+          fileSizeKb: 1,
           category: 'COMMERCIAL_INVOICE',
           accessLevel: 'FINANCE_ONLY',
+          localDataBase64: Buffer.from('Private QA reconciliation original').toString('base64'),
         },
       ],
     });

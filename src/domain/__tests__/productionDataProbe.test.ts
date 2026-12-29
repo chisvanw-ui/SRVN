@@ -1,8 +1,13 @@
-import { afterEach, describe, expect, it, vi } from 'vitest';
+import { afterAll, afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
+import fs from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { runProductionDataProbe, type ProbeAuthUser, type ProbeDocument, type ProbeTarget, type ReadOnlyProbeClients } from '../../../scripts/check-production-data.ts';
 
 const config = { projectId: 'demo-srvn-data-probe', firestoreDatabaseId: 'srvn-private-named-database' };
-const env = { NODE_ENV: 'production', APP_URL: 'https://srvn.example.test', SESSION_SECRET: 'fixture-only-session-secret-do-not-print' };
+const env = { NODE_ENV: 'production', APP_URL: 'https://srvn.example.test', SESSION_SECRET: 'fixture-only-session-secret-do-not-print', SRVN_FILES_DIR: '' };
+beforeAll(() => { env.SRVN_FILES_DIR = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'srvn-data-probe-files-')); });
+afterAll(() => { if (env.SRVN_FILES_DIR) fs.rmSync(env.SRVN_FILES_DIR, { recursive: true, force: true }); });
 const adminUid = 'private_admin_fixture';
 const customerId = 'private_customer_fixture';
 const ownerId = 'private_owner_fixture';

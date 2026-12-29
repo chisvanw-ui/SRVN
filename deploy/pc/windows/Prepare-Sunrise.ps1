@@ -26,9 +26,10 @@ $executables = Assert-SunriseExecutables $NodePath $CloudflaredPath $release.App
 $origin = Get-SunrisePublicOrigin $PublicUrl
 $config = Get-SunriseConfigDirectory $ConfigDirectory $release.AppDirectory
 Assert-SunriseMachineEnvironment
+Assert-SunriseFilesVolume (Join-Path $config 'files')
 
 $paths = [ordered]@{
-    SchemaVersion = 1
+    SchemaVersion = 2
     AppDirectory = $release.AppDirectory
     NodePath = $executables.NodePath
     CloudflaredPath = $executables.CloudflaredPath
@@ -40,10 +41,14 @@ $paths = [ordered]@{
     FirebaseCredentialPath = (Join-Path $config 'firebase-admin-credentials.json')
     TunnelTokenPath = (Join-Path $config 'cloudflared.token')
     LogDirectory = (Join-Path $config 'logs')
+    FilesDirectory = (Join-Path $config 'files')
 }
 $metadataPath = Join-Path $config 'installation.json'
 if (Test-Path -LiteralPath $metadataPath) {
     $existing = Read-SunriseJson $metadataPath 'Existing installation metadata'
+    if ((Get-SunriseJsonField $existing 'SchemaVersion') -ne 2) {
+        throw 'Older installation metadata needs the documented offline upgrade. Preserve runtime.env and files; no metadata was overwritten. See deploy/pc/windows/README.md.'
+    }
     foreach ($name in $paths.Keys) {
         if ([string](Get-SunriseJsonField $existing $name) -cne [string]$paths[$name]) {
             throw 'This ConfigDirectory belongs to a different release or configuration. No installation metadata was overwritten.'
@@ -55,6 +60,9 @@ if (-not (Test-Path -LiteralPath $config)) { $null = New-Item -ItemType Director
 Set-SunrisePrivateAcl $config
 if (-not (Test-Path -LiteralPath $paths.LogDirectory)) { $null = New-Item -ItemType Directory -Path $paths.LogDirectory }
 Set-SunrisePrivateAcl $paths.LogDirectory -LogDirectory
+Assert-SunriseFilesVolume $paths.FilesDirectory
+if (-not (Test-Path -LiteralPath $paths.FilesDirectory)) { $null = New-Item -ItemType Directory -Path $paths.FilesDirectory }
+Set-SunriseOriginalsAcl $paths.FilesDirectory
 if (-not (Test-Path -LiteralPath $metadataPath)) {
     Write-SunrisePrivateTextNew $metadataPath ($paths | ConvertTo-Json -Depth 3)
 } else { Set-SunrisePrivateAcl $metadataPath }
@@ -76,6 +84,7 @@ if (-not (Test-Path -LiteralPath $paths.RuntimeEnvPath)) {
         FIREBASE_PROJECT_ID = $release.ProjectId
         FIRESTORE_DATABASE_ID = $release.DatabaseId
         GOOGLE_APPLICATION_CREDENTIALS = $paths.FirebaseCredentialPath.Replace('\', '/')
+        SRVN_FILES_DIR = $paths.FilesDirectory.Replace('\', '/')
         SESSION_SECRET = $secret
         ENABLE_QA_LOGIN = 'false'
         QA_DEMO_PASSWORD = ''
@@ -93,6 +102,8 @@ if (-not (Test-Path -LiteralPath $paths.RuntimeEnvPath)) {
 Write-Host 'Private configuration prepared. No task or service has been registered or started.'
 Write-Host ('Configuration directory: ' + $config)
 Write-Host 'Existing runtime.env was preserved; a new file receives a random SESSION_SECRET once.'
+Write-Host 'Original bytes use ConfigDirectory\files on NTFS; LOCAL SERVICE can modify only files/logs, not runtime secrets.'
+Write-Host 'Back up both Firestore metadata and the private files directory at the same quiescent point.'
 if (-not $hasFirebase) { Write-Warning 'Firebase credentials are still missing. Rerun Prepare with -FirebaseCredentialFile pointing to a private file.' }
 if (-not $hasTunnel) { Write-Warning 'Cloudflare token is still missing. Rerun Prepare with -TunnelTokenFile pointing to a private file.' }
 Write-Host 'Review runtime.env and the migration/readiness steps in docs/PC_SELF_HOST.md before registration.'

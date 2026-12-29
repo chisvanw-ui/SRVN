@@ -1,19 +1,62 @@
 # Kiểm tra đợt chuẩn bị host Windows — 29/12/2026
 
-Tiếp nối remote candidate **`08709771c1e82294fd4a6fb322292b7e2a400ec0`**, repository `chisvanw-ui/SRVN`. Phiên bản ứng dụng vẫn **`0.0.0`**. Hướng hiện tại: Windows PC + named Cloudflare Tunnel + Firebase hiện hữu; hostname đề xuất `os.sunrisevnlog.com`.
+Đợt host ban đầu tiếp nối remote candidate **`08709771c1e82294fd4a6fb322292b7e2a400ec0`**, repository `chisvanw-ui/SRVN`. Phần tích hợp kho tệp bên dưới tiếp nối baseline **`b91834d44ed40c31ffc99193dfea47f313deaf77`** và chưa được chứng nhận bằng CI trên remote. Phiên bản ứng dụng vẫn **`0.0.0`**. Hướng hiện tại: Windows PC + named Cloudflare Tunnel + Firebase hiện hữu; hostname đề xuất `os.sunrisevnlog.com`.
 
 **Kết luận: đã chuẩn bị source/bộ đóng gói và kiểm tra cục bộ; chưa phát hành online.** Không có kết nối PC, không thay DNS, tạo tunnel, cài Windows service/task, triển khai rules hoặc sửa dữ liệu production trong đợt này. Kết nối SentinelX được đề xuất để truy cập PC; chưa xác nhận có host được đăng ký.
+
+## Điểm kiểm chứng hiện hành — rà soát độ tin cậy
+
+[RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md) ghi finding, cách tái hiện, bản sửa và gate của source hiện tại. Đợt này bổ sung deadline download 90 giây, retry flush trước ACK, Admin/profile transaction, Manager giữ owner của Sale bị khóa, guard local CRUD/phòng ban, gán Manager và lưu cấu hình theo ACK/snapshot, cùng IPC shutdown có hạn. Không thay baseline/version hoặc tự triển khai online.
+
+Supervisor gửi IPC đến child; HTTP drain tối đa 20 giây và parent force-stop sau thêm 5 giây. SSE được cleanup trong drain. Đây là best effort cho kết nối HTTP hiện hữu; `Stop-ScheduledTask`, reboot, background work và NTFS chưa được chứng nhận. **Gate tổng mới lấy ở report Reliability; các bảng bên dưới là lịch sử.**
+
+## Lịch sử tích hợp lưu tệp trước đợt rà soát
+
+**Phần triển khai persistence đã hoàn thành trong candidate.** Original bytes, API có auth, client/ba màn hình, server-only metadata, legacy recovery, attachment bất biến sau publish và cấu hình kho PC đã được nối. Điều kiện còn thiếu thuộc nghiệm thu PC/dữ liệu thật/CI và đóng gói đúng source cuối; không còn mô tả tính năng này là mới lưu metadata hoặc đang chờ nối API.
+
+| Gate đã ghi nhận | Kết quả và giới hạn |
+| --- | --- |
+| TypeScript / rules lint | **PASS**, gồm TypeScript sau guard soft-delete. |
+| Unit | **557 PASS, 65 SKIP**, 46 file PASS/4 SKIP ở mốc lưu tệp. 65 ca skip được chạy ở emulator riêng; không tính skip là PASS trong lượt unit. |
+| Full rules/emulator | **65/65 PASS, 4 suites, 17.04 giây**, sau khi chốt strict receipts và browser không sửa attachment đã publish; project demo loopback. |
+| Browser | Bộ lớn **PASS**; actual OsProvider store **4/4 PASS**; private-files UI **9/9 PASS**, 18 HTTP fixtures, 0 external/unhandled, **realOsProvider:false** ở bộ private-files. |
+| Packaging | **8/8 Python tests PASS**, bảo vệ kho originals và runtime backend. |
+| Build / production smoke | Build cuối **PASS**: **3330.82 kB / 947.52 kB gzip**, `index-BWOo0v6i.js`, 21 PWA entries/6246.55 KiB. Production smoke trên dist cuối **32/32 HTTP/PWA checks PASS**, exit 0. |
+| Runtime isolation | **36 HTTP + 3 preflight + 5 guard PASS** trên dist cuối; 846 locked packages, 941 loaded module files, 916 dependency files, 0 dev-only/escape/outbound. |
+
+Runtime evidence của mốc lưu tệp: `2026-12-29T15:46:14.059Z`, **16.276 giây**, report `test-results/runtime-smoke.json`. Đây là Linux isolated production dependencies, không phải Docker/Windows/NTFS hoặc live Firebase. Gate sau rà soát ở [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md); phạm vi lưu tệp và nguồn triển khai ở [PRIVATE_FILES_VERIFICATION.md](PRIVATE_FILES_VERIFICATION.md).
+
+Các bảng host-only và lịch sử tiếp theo được giữ để đối chiếu; không cộng chúng vào tổng candidate mới. Hash/manifest/commit công bố phải lấy từ `HANDOFF_STATUS.json`/`SHA256SUMS.txt` đi kèm gói cuối, không suy ra từ build.
 
 ## Thay đổi
 
 - `SRVN_LISTEN_HOST=127.0.0.1` cho PC; default `0.0.0.0` giữ tương thích container. Production preflight vẫn chạy cả khi gọi trực tiếp `node server.ts`.
-- Supervisor đọc runtime.env riêng, từ chối development/listener công khai và đường dẫn secret/log trong source; chạy Node, theo dõi health loopback, giới hạn/luân chuyển log và trả lỗi cho Task Scheduler phục hồi.
+- Supervisor đọc runtime.env riêng, từ chối development/listener công khai và đường dẫn secret/log trong source; chạy Node, theo dõi health loopback, giới hạn/luân chuyển log và trả lỗi cho Task Scheduler phục hồi. Stop/recycle hợp tác dùng IPC và HTTP drain có hạn; không coi `child.kill('SIGTERM')` là graceful shutdown native Windows.
 - PowerShell Prepare tạo cấu hình/ACL và session secret một lần; Register đăng ký LOCAL SERVICE, AtStartup, không giới hạn 72 giờ, không chồng tiến trình. Tunnel được đăng ký Stopped + Manual, không tự công bố từ bước chuẩn bị.
 - `/downloads/*` yêu cầu Firebase Bearer và ACTIVE Admin với marker hợp lệ ở production. Quyền được kiểm tra lại cho GET/HEAD/Range/conditional requests; không nhận token trên URL. Public files được tra trong manifest tại startup, tránh alias đường dẫn NTFS đi vòng qua middleware.
 - UI dùng authenticated fetch, timeout 60 giây, hủy khi đóng/đổi phiên, không báo thành công trước khi nhận đủ Blob. Bộ cài ưu tiên HTTPS origin hiện tại; giữ Shared/Custom, VI/EN, PWA và `copy-unbundled-src-assets`.
 - ZIP source bỏ token/private files. `scripts/package-pc.py` đóng gói dist và runtime cùng lockfile, scripts Windows, tài liệu và manifest hash; không đưa node_modules hay secrets vào gói.
+- Production preflight bắt buộc `SRVN_FILES_DIR` là thư mục tuyệt đối đã tồn tại và ngoài cây ứng dụng. Supervisor chỉ nhận `ConfigDirectory\files`, không nhận inherited-only setting hoặc credential trong kho có quyền ghi; thay release vẫn dùng cùng kho.
+- Prepare/Register schema 2 xác nhận ổ NTFS, tạo/restrict ACL kho riêng cho LOCAL SERVICE Modify, giữ runtime.env/ADC/token chỉ đọc. Bộ đóng gói chặn kho giao với source, filename blob/part của backend và bản sao installation.json riêng tư; runtime giữ toàn bộ backend qua input `server` đệ quy.
 
-## Kết quả đã thực thi
+## Lịch sử kiểm tra tích hợp host và kho tệp
+
+Các kết quả này chỉ thuộc phần host/config/packaging, không thay kết quả gate tích hợp API, client, Firestore rules/emulator hoặc browser của candidate mới:
+
+| Kiểm tra đã chạy | Kết quả / phạm vi |
+| --- | --- |
+| `npm run lint` | **PASS**, TypeScript toàn repo tại thời điểm chạy. |
+| `npx vitest run src/domain/__tests__/productionEnvironment.test.ts src/domain/__tests__/pcSupervisor.test.ts src/domain/__tests__/productionDataProbe.test.ts` | **50/50 PASS**, 3 file. Gồm thiếu/relative/missing/file path, source/webroot/ancestor/symlink, cùng kho qua hai release, secrets ngoài vùng ghi, loopback và process recovery fixture. |
+| `python3 -m unittest discover -s tests -p 'test_private_files_packaging.py' -v` | **8/8 PASS**. Kho ngoài source không bị đưa vào ZIP; giữ component hợp lệ trong thư mục tên files; từ chối overlap/alias, blob/partial và installation metadata riêng tư. Gói runtime thu nhận module backend mới đệ quy và ghi rõ kho dữ liệu nằm ngoài gói. |
+| `git diff --check` | **PASS**. |
+
+Production/runtime smoke và production-data probe đã được thêm fixture `SRVN_FILES_DIR` ở thư mục tạm ngoài app. Không dùng dữ liệu/credential thật; các thay đổi fixture không làm giảm guard mạng/file của runtime test. Build, production smoke và runtime của mốc lưu tệp đã chốt ở bảng lịch sử phía trên; gate source hiện tại lấy ở [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md). Archive/patch/hash cần đối chiếu với đúng source và SHA công bố. Bảng lịch sử dưới đây không được cộng vào lượt kiểm tra này.
+
+Chỉ rà soát tĩnh PowerShell: **chưa chạy PowerShell 5.1/7, Get-Volume, effective ACL, NTFS hard link, Task Scheduler hoặc SCM trên Windows**. Schema 1 không tự nâng cấp; quy trình offline giữ nguyên runtime secrets/files và cập nhật metadata/task được ghi trong [README Windows](../deploy/pc/windows/README.md). Backup/restore Firestore cùng originals tại một mốc ngừng ghi và thử reboot/tải lại checksum vẫn chưa được thực hiện trên PC.
+
+## Kết quả lịch sử của đợt host trước khi thêm kho tệp
+
+Bảng này giữ bằng chứng đợt trước để đối chiếu. Nó **không chứng nhận candidate lưu tệp mới**.
 
 | Kiểm tra | Kết quả / phạm vi |
 | --- | --- |
@@ -32,22 +75,23 @@ Tiếp nối remote candidate **`08709771c1e82294fd4a6fb322292b7e2a400ec0`**, re
 
 Runtime isolation hoàn tất lúc **22:03:15 ngày 29/12/2026, UTC+07:00** (`2026-12-29T15:03:15.412Z`), thời gian 16,7 giây. Report ở `test-results/runtime-smoke.json`, log riêng có prefix `pc-`; không đóng gói test-results vào bản phát hành. Runtime test dùng project demo trong bản sao cô lập và chặn kết nối provider. Đây **không phải** test Docker image, NTFS/SCM hoặc Windows đang chạy thật.
 
-Source ZIP, runtime ZIP và patch được tạo sau khi chốt tài liệu. Hash, manifest, kiểm tra archive/patch và commit công bố trên nhánh được bàn giao riêng trong `HANDOFF_STATUS.json`/`SHA256SUMS.txt`; không suy ra độ mới của ZIP từ việc build đơn thuần. Lượt build lại sau khi cập nhật tài liệu chỉ đổi các file handoff trong downloads, không thay logic đã kiểm tra.
+Trong đợt trước, source ZIP, runtime ZIP và patch được tạo sau khi chốt tài liệu. Hash, manifest, kiểm tra archive/patch và commit công bố trên nhánh được bàn giao riêng trong `HANDOFF_STATUS.json`/`SHA256SUMS.txt`; không suy ra độ mới của ZIP từ việc build đơn thuần. Candidate lưu tệp mới cần đóng gói và đối chiếu hash lại sau khi các gate tích hợp đạt.
 
 ## Những kiểm tra chưa chạy trong đợt này
 
-- **PowerShell 5.1/7 trên Windows, effective ACL và binary permissions của LOCAL SERVICE.** LOCAL SERVICE là tài khoản hệ thống dùng chung; các test Linux không chứng nhận cách ly giữa Windows services.
+- **PowerShell 5.1/7 trên Windows, NTFS/hard links, effective ACL và binary permissions của LOCAL SERVICE.** LOCAL SERVICE là tài khoản hệ thống dùng chung; các test Linux không chứng nhận cách ly giữa Windows services. Cần chứng minh dịch vụ ghi kho tệp được nhưng không sửa runtime.env/ADC/token.
 - **Custom SCM service `SunriseCloudflared`**, nguồn event log `Cloudflared`, Task Scheduler recovery, reboot không đăng nhập, việc đóng tiến trình con/cổng khi Stop-ScheduledTask.
 - Docker image build/run, Windows/ARM runtime, ký mã, tải 15 nhân viên đồng thời, đo mạng/CPU/RAM của PC.
 - DNS/Cloudflare/HTTPS, Firebase Authorized domains, Google Sign-In và mọi provider/credential production.
 - Toàn bộ inventory/backup/migration/registry, quyền ghi IAM và rollout rules/indexes Enterprise. Read-only probe vẫn chưa chạy thành công trên dữ liệu thật.
-- Emulator và hai bộ browser lớn không chạy lại trong đợt cấu hình host; kết quả gần nhất của code nghiệp vụ trước đó nằm trong [QA_CANDIDATE.md](QA_CANDIDATE.md). Không cộng kết quả cũ thành test mới.
+- Bộ emulator và browser có kết quả tích hợp riêng ở [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md); chúng không thuộc tập 50 test host/config lịch sử. Bằng chứng cũ ở [PRIVATE_FILES_VERIFICATION.md](PRIVATE_FILES_VERIFICATION.md) và [QA_CANDIDATE.md](QA_CANDIDATE.md) được giữ để đối chiếu, không cộng thành test mới.
+- Backup/restore đồng bộ Firestore + byte riêng trên PC, thiếu byte, dung lượng thấp và đối chiếu checksum sau reboot Windows. Tệp cũ thiếu original phải kiểm kê/tải lại; không thể phục hồi chỉ từ metadata.
 
 ## Những điểm còn chặn việc gọi đây là bản chính thức hoàn chỉnh
 
 1. **Dữ liệu và provider thật:** chưa có quyền/kết nối để xác minh trên PC và Firebase. Không được lấy `/api/health` làm bằng chứng data readiness hoặc tự bật marker.
-2. **CI:** tại HEAD trước `08709771`, [run 52540848443](https://github.com/chisvanw-ui/SRVN/actions/runs/52540848443) thất bại trước khi có runner (`runner_id=0`, không step/log). Nguyên nhân chưa xác định. Cần kiểm tra CI đúng HEAD mới; không bỏ gate hoặc gọi local tests là GitHub CI đạt.
-3. **Tệp nghiệp vụ:** chat cloud hiện loại `localDataBase64` lớn trong serializer; chưa có uploader object storage được xác minh. Document Vault lưu metadata và tạo download dạng summary, chưa lưu bản gốc. Phải hoàn thiện/kiểm chứng persistence trước khi công bố đầy đủ chức năng lưu tệp.
-4. **Vận hành:** API Connect cũ giữ state RAM; restart không bảo đảm drain mọi request. Giữ chat cloud chính, đối soát SMTP delivery không chắc chắn và kiểm tra phục hồi thực tế.
+2. **CI:** [run 52548672348](https://github.com/chisvanw-ui/SRVN/actions/runs/52548672348) trên baseline `b91834d4` thất bại trước khi có runner (`runner_id=0`, steps rỗng). Connector chưa cho đọc nội dung annotation/quyền runner và phiên gh chưa đăng nhập, nên chưa xác định được nguyên nhân gốc. Bằng chứng và bước xử lý trong [CI_RECOVERY.md](CI_RECOVERY.md); không bỏ gate hoặc gọi local tests là GitHub CI đạt.
+3. **Tệp nghiệp vụ:** phần code/API/client/rules đã triển khai và có gate cục bộ tại [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md). Blocker còn lại là nghiệm thu kho NTFS/effective ACL trên PC thật, dữ liệu legacy cần đối soát và backup/restore Firestore + originals; không phải thiếu persistence trong mã nguồn. Tệp chỉ có metadata cần bản gốc còn tồn tại để tải lại. Gate cuối và archive phải khớp SHA công bố.
+4. **Vận hành:** API Connect cũ giữ state RAM. Shutdown mới drain HTTP còn kết nối trong hạn, không bảo đảm background work sau client disconnect hoặc Task Scheduler hard-stop. Giữ chat cloud chính, đối soát SMTP delivery không chắc chắn và kiểm tra phục hồi thực tế.
 
 Ủy quyền phát hành đã có. Các blocker trên là thiếu kết nối và bằng chứng kỹ thuật; không phải yêu cầu chủ dự án phê duyệt lại việc phát hành. Hướng triển khai và lệnh đầy đủ ở [PC_SELF_HOST.md](PC_SELF_HOST.md).

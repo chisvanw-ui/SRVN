@@ -1,9 +1,31 @@
 import 'dotenv/config';
-import { readFileSync } from 'node:fs';
+import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 
-export function validateProductionEnvironment(env, firebaseConfig = {}) {
+function insideDirectory(root, candidate) {
+  const relative = path.relative(root, candidate);
+  return !relative || (relative !== '..' && !relative.startsWith('..' + path.sep) && !path.isAbsolute(relative));
+}
+
+/** Validate location only; effective service ACLs and backup/restore need host checks. */
+export function validPrivateFilesDirectory(value, appDirectory = process.cwd()) {
+  if (typeof value !== 'string' || !value || value !== value.trim() || !path.isAbsolute(value) || /[\u0000-\u001f\u007f]/.test(value)) return false;
+  if (process.platform === 'win32' && (!/^[A-Za-z]:[\\/]/.test(value) || value.slice(2).includes(':') || value.split(/[\\/]/).slice(1).some((part) => /[. ]$/.test(part)))) return false;
+  try {
+    const directory = path.resolve(value);
+    if (lstatSync(directory).isSymbolicLink() || !lstatSync(directory).isDirectory()) return false;
+    const normalize = (entry) => process.platform === 'win32' ? entry.toLowerCase() : entry;
+    const actual = realpathSync(directory);
+    // Canonical resolution includes all ancestors, without reading unrelated
+    // parent directories outside an isolated runtime's filesystem permissions.
+    if (normalize(actual) !== normalize(directory)) return false;
+    const application = realpathSync(appDirectory);
+    return !insideDirectory(application, actual) && !insideDirectory(actual, application);
+  } catch { return false; }
+}
+
+export function validateProductionEnvironment(env, firebaseConfig = {}, appDirectory = process.cwd()) {
   if (env.NODE_ENV !== 'production') return [];
   const problems = [];
   if (Number(process.versions.node.split('.')[0]) !== 24) problems.push('Use the supported Node.js 24 runtime.');
@@ -20,6 +42,7 @@ export function validateProductionEnvironment(env, firebaseConfig = {}) {
   if (firebaseConfig.projectId && projectId !== firebaseConfig.projectId) problems.push('Backend Firebase project must match firebase-applet-config.json used by the frontend.');
   if (firebaseConfig.firestoreDatabaseId && databaseId !== firebaseConfig.firestoreDatabaseId) problems.push('Backend Firestore database must match firebase-applet-config.json used by the frontend.');
   if (env.FIRESTORE_EMULATOR_HOST || env.FIREBASE_AUTH_EMULATOR_HOST) problems.push('Emulator endpoints must not be set in production.');
+  if (!validPrivateFilesDirectory(env.SRVN_FILES_DIR, appDirectory)) problems.push('SRVN_FILES_DIR must be an existing absolute private directory outside the application tree, with no symlink or junction ancestors.');
   if (env.SMTP_HOST) {
     const port = Number(env.SMTP_PORT || 587);
     if (!Number.isInteger(port) || port < 1 || port > 65535) problems.push('SMTP_PORT must be a valid TCP port.');

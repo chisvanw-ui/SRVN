@@ -4,6 +4,7 @@ import path from 'node:path';
 import { parseEnv } from 'node:util';
 import { pathToFileURL } from 'node:url';
 import { validateProductionEnvironment } from '../../scripts/check-production-env.mjs';
+import { HTTP_DRAIN_TIMEOUT_MS, SHUTDOWN_IPC_TYPE } from '../../server/httpLifecycle.ts';
 
 function realPath(input, directory) {
   if (!path.isAbsolute(input)) throw new Error('Use absolute paths for the PC runtime.');
@@ -13,6 +14,10 @@ function realPath(input, directory) {
   if (normalize(actual) !== normalize(resolved)) throw new Error('Runtime paths must not contain symlinks or junctions.');
   const stat = fs.lstatSync(resolved);
   if (stat.isSymbolicLink() || (directory ? !stat.isDirectory() : !stat.isFile())) throw new Error('Unexpected runtime file type.');
+  for (let cursor = resolved; ; cursor = path.dirname(cursor)) {
+    if (fs.lstatSync(cursor).isSymbolicLink()) throw new Error('Runtime paths must not contain symlinks or junctions.');
+    if (path.dirname(cursor) === cursor) break;
+  }
   return actual;
 }
 
@@ -39,11 +44,19 @@ export function loadRuntime({ appDir, envFile, logDir }, inherited = process.env
   }
   const port = Number(fileEnvironment.PORT);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) throw new Error('Use an explicit unprivileged local TCP port.');
-  const problems = validateProductionEnvironment(environment, firebase);
+  const filesDir = realPath(fileEnvironment.SRVN_FILES_DIR || '', true);
+  const expectedFilesDir = path.join(path.dirname(envFile), 'files');
+  const normalize = (value) => process.platform === 'win32' ? value.toLowerCase() : value;
+  if (normalize(filesDir) !== normalize(expectedFilesDir) || isInside(appDir, filesDir) || isInside(filesDir, appDir)
+      || isInside(logDir, filesDir) || isInside(filesDir, logDir)) {
+    throw new Error('SRVN_FILES_DIR must be the private configuration files directory, separate from the release and logs.');
+  }
+  const problems = validateProductionEnvironment(environment, firebase, appDir);
   if (problems.length) throw new Error('Production environment validation failed. Run the production preflight without printing private values.');
   const credentialFile = realPath(environment.GOOGLE_APPLICATION_CREDENTIALS || '', false);
   if (isInside(appDir, credentialFile)) throw new Error('Keep Firebase Admin credentials outside the application directory.');
-  return { appDir, envFile, logDir, serverFile, environment, port };
+  if (isInside(filesDir, credentialFile) || isInside(filesDir, envFile)) throw new Error('Keep runtime secrets outside the writable original-files directory.');
+  return { appDir, envFile, logDir, filesDir, serverFile, environment, port };
 }
 
 export class RotatingLog {
@@ -91,9 +104,14 @@ export class RotatingLog {
 // child exits unexpectedly or stops answering health checks. No Firebase writes.
 /**
  * @param {ReturnType<typeof loadRuntime>} runtime
- * @param {{signal?: AbortSignal, graceMs?: number, intervalMs?: number, healthTimeoutMs?: number, maxFailures?: number}} [options]
+ * @param {{signal?: AbortSignal, graceMs?: number, intervalMs?: number, healthTimeoutMs?: number, maxFailures?: number, shutdownTimeoutMs?: number, forceKillGraceMs?: number}} [options]
  */
-export async function supervise(runtime, { signal, graceMs = 120_000, intervalMs = 30_000, healthTimeoutMs = 5_000, maxFailures = 3 } = {}) {
+export async function supervise(runtime, { signal, graceMs = 120_000, intervalMs = 30_000, healthTimeoutMs = 5_000, maxFailures = 3,
+  shutdownTimeoutMs = HTTP_DRAIN_TIMEOUT_MS, forceKillGraceMs = 5_000 } = {}) {
+  if (!Number.isSafeInteger(shutdownTimeoutMs) || shutdownTimeoutMs < 1 || shutdownTimeoutMs > HTTP_DRAIN_TIMEOUT_MS
+    || !Number.isSafeInteger(forceKillGraceMs) || forceKillGraceMs < 1 || forceKillGraceMs > 5_000) {
+    throw new Error('Invalid supervisor shutdown deadline.');
+  }
   const stdout = new RotatingLog(path.join(runtime.logDir, 'stdout.log'));
   const stderr = new RotatingLog(path.join(runtime.logDir, 'stderr.log'));
   const events = new RotatingLog(path.join(runtime.logDir, 'supervisor.log'), 1024 * 1024, 2);
@@ -101,19 +119,33 @@ export async function supervise(runtime, { signal, graceMs = 120_000, intervalMs
   if (signal?.aborted) return 0;
   event('Starting the local Sunrise process.');
   const child = spawn(process.execPath, [`--env-file=${runtime.envFile}`, runtime.serverFile], {
-    cwd: runtime.appDir, env: runtime.environment, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe'], shell: false,
+    cwd: runtime.appDir, env: runtime.environment, windowsHide: true, stdio: ['ignore', 'pipe', 'pipe', 'ipc'], shell: false,
   });
   let stopped = false;
   let failed = false;
   let checking = false;
   let failures = 0;
+  let terminating = false;
   let killTimer;
   const startedAt = Date.now();
   const healthController = new AbortController();
   const terminate = () => {
-    child.kill('SIGTERM');
-    killTimer ??= setTimeout(() => child.kill('SIGKILL'), 20_000);
+    if (terminating) return;
+    terminating = true;
+    healthController.abort();
+    try { event('Requesting bounded HTTP drain through the parent IPC channel.'); } catch { /* Still stop. */ }
+    killTimer = setTimeout(() => {
+      try { event('HTTP shutdown deadline expired; force-stopping the local process.'); } catch { /* Still stop. */ }
+      child.kill('SIGKILL');
+      child.stdout.destroy();
+      child.stderr.destroy();
+    }, shutdownTimeoutMs + forceKillGraceMs);
     killTimer.unref();
+    if (child.connected) {
+      child.send({ type: SHUTDOWN_IPC_TYPE, timeoutMs: shutdownTimeoutMs }, (error) => {
+        if (error) { try { event('The child IPC shutdown request could not be delivered; awaiting the force-stop deadline.'); } catch { /* Still stop. */ } }
+      });
+    }
   };
   const onStop = () => { stopped = true; terminate(); };
   signal?.addEventListener('abort', onStop, { once: true });
@@ -124,7 +156,7 @@ export async function supervise(runtime, { signal, graceMs = 120_000, intervalMs
   child.stdout.on('data', (chunk) => handleLog(stdout, chunk));
   child.stderr.on('data', (chunk) => handleLog(stderr, chunk));
   const timer = setInterval(async () => {
-    if (checking || stopped || failed || Date.now() - startedAt < graceMs) return;
+    if (checking || stopped || failed || terminating || Date.now() - startedAt < graceMs) return;
     checking = true;
     try {
       const response = await fetch(`http://127.0.0.1:${runtime.port}/api/health`, {
@@ -145,6 +177,8 @@ export async function supervise(runtime, { signal, graceMs = 120_000, intervalMs
   timer.unref();
   return await new Promise((resolve) => {
     let completed = false;
+    let exited = false;
+    let exitCode = null;
     const finish = (code) => {
       if (completed) return;
       completed = true;
@@ -156,6 +190,14 @@ export async function supervise(runtime, { signal, graceMs = 120_000, intervalMs
       try { event(`Local Sunrise process stopped; supervisor exit code ${result}.`); } catch { /* Preserve exit status. */ }
       resolve(result);
     };
+    // IPC disconnect can suppress ChildProcess's aggregate close event on some
+    // Node builds. Wait for the process and both captured pipes explicitly too.
+    const finishAfterOutput = () => {
+      if (exited && child.stdout.destroyed && child.stderr.destroyed) finish(exitCode);
+    };
+    child.once('exit', (code) => { exited = true; exitCode = code; finishAfterOutput(); });
+    child.stdout.once('close', finishAfterOutput);
+    child.stderr.once('close', finishAfterOutput);
     child.once('error', () => { failed = true; finish(1); });
     child.once('close', finish);
   });
@@ -175,8 +217,8 @@ function argumentsFrom(argv) {
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
   const controller = new AbortController();
-  process.once('SIGINT', () => controller.abort());
-  process.once('SIGTERM', () => controller.abort());
+  process.on('SIGINT', () => controller.abort());
+  process.on('SIGTERM', () => controller.abort());
   try {
     const runtime = loadRuntime(argumentsFrom(process.argv.slice(2)));
     process.exitCode = await supervise(runtime, { signal: controller.signal });

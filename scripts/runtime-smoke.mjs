@@ -203,10 +203,13 @@ export async function main() {
     const guard = path.join(controlRoot, 'runtime-smoke-guard.mjs');
     await cp(path.join(repository, 'scripts/runtime-smoke-guard.mjs'), guard);
     const nodeFlags = ['--permission', `--allow-fs-read=${temporaryRoot}`, `--allow-fs-write=${controlRoot}`, '--no-global-search-paths', '--import', pathToFileURL(guard).href];
+    const privateFilesFixture = path.join(controlRoot, 'files');
+    await mkdir(privateFilesFixture);
     const fixtureEnv = {
       NODE_ENV: 'production', PORT: '0', APP_URL: 'https://srvn-runtime.example.test',
       SESSION_SECRET: randomBytes(32).toString('base64url'), ENABLE_QA_LOGIN: 'false',
       FIREBASE_PROJECT_ID: 'demo-srvn-runtime', FIRESTORE_DATABASE_ID: '(default)',
+      SRVN_FILES_DIR: privateFilesFixture,
       NODE_OPTIONS: '', NODE_PATH: '', SRVN_RUNTIME_ROOT: runtimeRoot, SRVN_RUNTIME_CONTROL: controlRoot,
       ...(process.env.SystemRoot ? { SystemRoot: process.env.SystemRoot } : {}),
     };

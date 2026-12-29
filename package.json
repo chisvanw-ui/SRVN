@@ -13,12 +13,14 @@
     "lint": "tsc --noEmit",
     "prestart": "node scripts/check-production-env.mjs",
     "lint:rules": "eslint firestore.rules",
-    "test:rules": "firebase emulators:exec --config firebase.test.json --project demo-srvn-rbac --only firestore \"vitest run tests/firestore.emulator.test.ts server/__tests__/mailLedger.emulator.test.ts server/__tests__/crmService.emulator.test.ts\"",
+    "test:rules": "firebase emulators:exec --config firebase.test.json --project demo-srvn-rbac --only firestore \"vitest run tests/firestore.emulator.test.ts server/__tests__/mailLedger.emulator.test.ts server/__tests__/crmService.emulator.test.ts server/__tests__/privateFilesService.emulator.test.ts\"",
     "check:production": "node scripts/check-production-env.mjs",
     "check:production:data": "node scripts/check-production-data.ts",
     "test:production": "node scripts/production-smoke.mjs",
     "test:browser": "node scripts/browser-smoke.mjs",
     "test:store-browser": "node scripts/store-browser-smoke.mjs",
+    "test:private-files-browser": "node scripts/private-files-browser-smoke.mjs",
+    "test:private-files-store-browser": "node scripts/private-files-store-browser-smoke.mjs",
     "test:runtime": "node scripts/runtime-smoke.mjs"
   },
   "dependencies": {

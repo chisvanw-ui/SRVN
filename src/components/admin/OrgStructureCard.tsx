@@ -18,7 +18,7 @@ interface OrgStructureCardProps {
 }
 
 export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam = false }) => {
-  const { state, currentUser, lang, updateUserManager } = useOs();
+  const { state, currentUser, lang, updateUserManager, pendingManagerAssignmentIds } = useOs();
 
   const canEditAssignments = canAssignManager(currentUser);
   const admins = useMemo(
@@ -129,6 +129,10 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
         </div>
       </div>
 
+      {pendingManagerAssignmentIds.length > 0 && <p role="status" className="text-xs text-blue-700 dark:text-blue-300">
+        {lang === 'vi' ? 'Đang chờ Cloud xác nhận phân bổ team…' : 'Waiting for Cloud to confirm the team assignment…'}
+      </p>}
+
       {/* Top governance tiers (hidden when Sales Manager views focused own-team mode) */}
       {(!focusMyTeam || currentUser.role !== 'sales_manager') && (
         <div className="grid grid-cols-1 md:grid-cols-2 gap-3">
@@ -205,6 +209,7 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
                     <span>{lang === 'vi' ? 'Giám đốc / Admin phụ trách' : 'Supervising Director / Admin'}</span>
                     <select
                       aria-label={lang === 'vi' ? `Quản lý của ${mgr.name}` : `Supervisor for ${mgr.name}`}
+                      disabled={pendingManagerAssignmentIds.includes(mgr.id)}
                       value={mgr.managerId || ''}
                       onChange={(event) => updateUserManager(mgr.id, event.target.value || undefined)}
                       className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
@@ -259,6 +264,7 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
                           </div>
                           {canEditAssignments && (
                             <select
+                              disabled={pendingManagerAssignmentIds.includes(rep.id)}
                               value={rep.managerId || ''}
                               onChange={(e) => updateUserManager(rep.id, e.target.value || undefined)}
                               className="px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px]"
@@ -303,6 +309,8 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
                   <p className="text-[10.5px] text-slate-500 truncate">{rep.email || rep.title}</p>
                 </div>
                 <select
+                  aria-label={lang === 'vi' ? `Phân team cho ${rep.name}` : `Assign team for ${rep.name}`}
+                  disabled={pendingManagerAssignmentIds.includes(rep.id)}
                   value=""
                   onChange={(e) => {
                     if (e.target.value) updateUserManager(rep.id, e.target.value);

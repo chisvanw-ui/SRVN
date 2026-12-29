@@ -17,6 +17,8 @@ import { handleDeliveryStatus, handleInviteEmail, handleWorkspaceEmail, smtpConf
 import { loadCloudThreadContext } from './server/cloudChatContext.ts';
 import { createCrmRouter } from './server/crmRoutes.ts';
 import { createFrontendFiles } from './server/frontendFiles.ts';
+import { createPrivateFilesRouter } from './server/privateFilesRoutes.ts';
+import { HttpLifecycle, installProcessShutdown } from './server/httpLifecycle.ts';
 import { assertProductionEnvironment } from './scripts/check-production-env.mjs';
 
 let sharedGeminiClient: GoogleGenAI | null = null;
@@ -137,10 +139,9 @@ const KNOWN_QA_EMAILS = new Set([
   'huy.vu@sunriselogistics.vn',
 ]);
 
-export async function createApp(options: { serveFrontend?: boolean } = {}) {
+export async function createApp(options: { serveFrontend?: boolean; lifecycle?: HttpLifecycle } = {}) {
   const app = express();
   app.disable('x-powered-by');
-  app.use(express.json({ limit: '15mb' }));
 
   // Basic security headers (avoid X-Frame-Options to remain compatible with preview iframe)
   app.use((_req, res, next) => {
@@ -149,6 +150,7 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
     if (_req.path === '/api' || _req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
     next();
   });
+  if (options.lifecycle) app.use(options.lifecycle.middleware);
 
   // Source handoffs are private even when their build files live under dist.
   // Production static responses use an exact file manifest, so Windows aliases
@@ -162,6 +164,11 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
     } : undefined,
   });
   app.use(frontendFiles.downloads);
+
+  // Authenticate before buffering file bodies. Originals are never mounted as static assets.
+  app.use('/api/files', requireFirebaseAuth, requireAnyPermission('documents:view'),
+    createRateLimiter({ maxRequests: 90, windowMs: 60_000 }), createPrivateFilesRouter());
+  app.use(express.json({ limit: '15mb' }));
 
   // Firebase identity and current membership are verified for every sensitive
   // API request. Firestore client-side rules do not protect Express routes.
@@ -272,12 +279,19 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
       }
     }, 25_000);
 
-    req.on('close', () => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(heartbeat);
       if (recheck) clearInterval(recheck);
       if (expiry) clearTimeout(expiry);
       connectStore.removeSubscriber(subId);
-    });
+    };
+    req.once('close', cleanup);
+    res.once('close', cleanup);
+    res.once('finish', cleanup);
+    options.lifecycle?.trackEventStream(res, cleanup);
   });
 
   app.post('/api/connect/channels', requireConnectAuth, (req: AuthedRequest, res) => {
@@ -1685,10 +1699,19 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
 export async function startServer() {
   // Direct `node server.ts` deployments must enforce the same checks as npm prestart.
   assertProductionEnvironment();
-  const app = await createApp();
-  return app.listen(PORT, LISTEN_HOST, () => {
-    console.log(`Sunrise Business OS running on http://${LISTEN_HOST}:${PORT}`);
-  });
+  const lifecycle = new HttpLifecycle();
+  const uninstallShutdown = installProcessShutdown(lifecycle);
+  try {
+    const app = await createApp({ lifecycle });
+    const server = app.listen(PORT, LISTEN_HOST, () => {
+      console.log(`Sunrise Business OS running on http://${LISTEN_HOST}:${PORT}`);
+    });
+    lifecycle.attach(server);
+    return server;
+  } catch (error) {
+    uninstallShutdown();
+    throw error;
+  }
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

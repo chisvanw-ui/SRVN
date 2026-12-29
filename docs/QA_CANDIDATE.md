@@ -1,3 +1,7 @@
+> **Điểm vào QA hiện hành — rà soát độ tin cậy, 29/12/2026:** Candidate tiếp nối remote `b91834d44ed40c31ffc99193dfea47f313deaf77`, giữ version `0.0.0`. Finding → tái hiện → sửa → bằng chứng, gate mới nhất và giới hạn fixtures nằm trong [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md). [PRIVATE_FILES_VERIFICATION.md](PRIVATE_FILES_VERIFICATION.md) giữ lịch sử lưu tệp; [PC_HOST_VERIFICATION.md](PC_HOST_VERIFICATION.md) ghi điều kiện Windows/CI/dữ liệu thật. Phần dưới là **bằng chứng lịch sử**, được giữ nguyên; các tổng 391/46, 557/65 và emulator 46/65 không phải gate của source sau rà soát. Chưa triển khai production hoặc chạy migration dữ liệu thật.
+
+---
+
 # Hồ sơ kiểm tra candidate — 29/12/2026
 
 > **Cập nhật hướng hosting:** Người dùng đã chuyển sang PC Windows 10/11 + tên miền `sunrisevnlog.com` + Firebase hiện tại. Kiểm tra mới của supervisor, bảo vệ source downloads và gói Windows nằm trong [PC_HOST_VERIFICATION.md](PC_HOST_VERIFICATION.md). Các số liệu bên dưới ghi nhận đợt sửa nghiệp vụ tại `08709771`, không tự trở thành bằng chứng Windows/live deployment. Chưa nối PC, đổi DNS hoặc phát hành production.

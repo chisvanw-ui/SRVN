@@ -27,7 +27,7 @@ import {
 import { getDmThreadId, useOs } from '../../store/OsContext';
 import {
   canUserAccessThread,
-  validateAttachmentUpload,
+  canUserAccessAttachment,
 } from '../../domain/connectEngine';
 import type {
   ChatAttachment,
@@ -39,6 +39,8 @@ import type {
 } from '../../domain/types';
 import { PrimaryButton, SecondaryButton, UserAvatar } from '../ui/GlassPrimitives';
 import { BusinessEntityCard } from '../connect/BusinessEntityCard';
+import { LegacyFileCacheWarning, PrivateChatDraftList, usePrivateChatFiles, VaultCopyDialog, type VaultCopyTarget } from '../connect/PrivateFileControls';
+import { PRIVATE_FILE_ACCEPT, downloadBlobUrl, hasPrivateFileReceipt, privateFileErrorMessage } from '../../lib/privateFilesApi';
 
 interface WorkspaceChatPanelProps {
   variant?: 'docked' | 'drawer' | 'full';
@@ -89,19 +91,6 @@ function isWithinGroupingWindow(aIso: string, bIso: string): boolean {
   return Math.abs(b - a) <= 5 * 60 * 1000 && aIso.slice(0, 10) === bIso.slice(0, 10);
 }
 
-function readFileAsBase64(file: File): Promise<string> {
-  return new Promise((resolve, reject) => {
-    const reader = new FileReader();
-    reader.onload = () => {
-      const result = typeof reader.result === 'string' ? reader.result : '';
-      const base64 = result.includes(',') ? result.split(',')[1] : result;
-      resolve(base64);
-    };
-    reader.onerror = () => reject(new Error('Failed to read file'));
-    reader.readAsDataURL(file);
-  });
-}
-
 export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
   variant = 'full',
   onClose,
@@ -111,6 +100,7 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
     state,
     currentUser,
     lang,
+    can,
     setActiveModule,
     onlineUserIds,
     typingByThread,
@@ -123,7 +113,6 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
     markChatThreadRead,
     convertMessageToTask,
     downloadPrivateAttachment,
-    uploadDocument,
     pushToast,
   } = useOs();
 
@@ -135,7 +124,15 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
   const [threadRootId, setThreadRootId] = useState<string | null>(null);
   const [threadDraft, setThreadDraft] = useState('');
   const [attachedRef, setAttachedRef] = useState<ChatLinkedRef | undefined>(undefined);
-  const [stagedAttachments, setStagedAttachments] = useState<ChatAttachment[]>([]);
+  const fileDrafts = usePrivateChatFiles(activeThreadId);
+  const sendingFilesRef = useRef(false);
+  const stagedAttachments = fileDrafts.drafts;
+  const [vaultTarget, setVaultTarget] = useState<VaultCopyTarget | null>(null);
+  const downloadController = useRef<AbortController | null>(null);
+  useEffect(() => {
+    setVaultTarget(null);
+    return () => { downloadController.current?.abort(); };
+  }, [activeThreadId, currentUser.id, currentUser.status, currentUser.role, currentUser.departmentId, state.isAuthenticated]);
   const [isDragging, setIsDragging] = useState(false);
   const [pickerOpen, setPickerOpen] = useState(false);
   const [newChannelOpen, setNewChannelOpen] = useState(false);
@@ -405,62 +402,30 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
     setMentionTrigger(null);
   };
 
-  const stageFiles = async (fileList: FileList | null) => {
-    if (!fileList || fileList.length === 0) return;
-    const files = Array.from(fileList).slice(0, 4);
-    for (const file of files) {
-      const sizeKb = Math.max(1, Math.round(file.size / 1024));
-      const check = validateAttachmentUpload(file.name, file.type || 'application/octet-stream', sizeKb);
-      if (!check.valid) {
-        pushToast({ title: check.reason || 'File không hợp lệ', tone: 'error' });
-        continue;
-      }
-      try {
-        const base64 = await readFileAsBase64(file);
-        const category: DocumentCategory =
-          /bl|bill/i.test(file.name)
-            ? 'BILL_OF_LADING'
-            : /inv|hoa.?don/i.test(file.name)
-            ? 'COMMERCIAL_INVOICE'
-            : /pack/i.test(file.name)
-            ? 'PACKING_LIST'
-            : /co|origin/i.test(file.name)
-            ? 'CERT_OF_ORIGIN'
-            : 'QUOTATION_PDF';
-        setStagedAttachments((prev) => [
-          ...prev,
-          {
-            id: `att-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`,
-            fileName: file.name,
-            mimeType: file.type || 'application/octet-stream',
-            fileSizeKb: sizeKb,
-            category,
-            accessLevel: 'DEPARTMENT',
-            uploadStatus: 'UPLOADED',
-            localDataBase64: base64,
-          },
-        ]);
-      } catch {
-        pushToast({ title: lang === 'vi' ? 'Không đọc được tệp.' : 'Could not read file.', tone: 'error' });
-      }
-    }
+  const stageFiles = (fileList: FileList | null) => {
+    fileDrafts.stageFiles(Array.from(fileList || []), (file) => ({
+      category: /bl|bill/i.test(file.name) ? 'BILL_OF_LADING' : /inv|hoa.?don/i.test(file.name) ? 'COMMERCIAL_INVOICE'
+        : /pack/i.test(file.name) ? 'PACKING_LIST' : /co|origin/i.test(file.name) ? 'CERT_OF_ORIGIN' : 'QUOTATION_PDF',
+      accessLevel: 'DEPARTMENT',
+    }));
   };
 
-  const handleSend = (e?: React.FormEvent) => {
-    if (e) e.preventDefault();
-    if (!draft.trim() && stagedAttachments.length === 0) return;
-    sendChatMessage(activeThreadId, draft.trim(), {
-      replyToId: replyTo?.id,
-      linkedRef: attachedRef,
-      attachments: stagedAttachments.length > 0 ? stagedAttachments : undefined,
-    });
-    setDraft('');
-    setReplyTo(null);
-    setAttachedRef(undefined);
-    setStagedAttachments([]);
-    setPickerOpen(false);
-    setMentionTrigger(null);
-    sendTypingSignal(activeThreadId, false);
+  const handleSend = async (event?: React.FormEvent) => {
+    event?.preventDefault();
+    if (sendingFilesRef.current || fileDrafts.uploading || (!draft.trim() && stagedAttachments.length === 0)) return;
+    sendingFilesRef.current = true;
+    try {
+      const attachments = await fileDrafts.uploadAll();
+      sendChatMessage(activeThreadId, draft.trim(), {
+        replyToId: replyTo?.id, linkedRef: attachedRef, attachments: attachments.length ? attachments : undefined,
+      });
+      setDraft(''); setReplyTo(null); setAttachedRef(undefined); fileDrafts.clear();
+      setPickerOpen(false); setMentionTrigger(null); sendTypingSignal(activeThreadId, false);
+    } catch (error) {
+      if (!(error instanceof Error && 'code' in error && error.code === 'ABORTED')) {
+        pushToast({ title: privateFileErrorMessage(error, lang), tone: 'error' });
+      }
+    } finally { sendingFilesRef.current = false; }
   };
 
   const handleSendThreadReply = (e: React.FormEvent) => {
@@ -472,31 +437,31 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
     setThreadDraft('');
   };
 
-  const handleSaveAttachmentToVault = (att: ChatAttachment, msg: ChatMessage) => {
-    const linkedType: 'SHIPMENT' | 'QUOTATION' | 'CUSTOMER' | 'INTERNAL' =
-      msg.linkedRef?.type === 'SHIPMENT'
-        ? 'SHIPMENT'
-        : msg.linkedRef?.type === 'QUOTATION'
-        ? 'QUOTATION'
-        : msg.linkedRef?.type === 'CUSTOMER'
-        ? 'CUSTOMER'
-        : 'INTERNAL';
-    uploadDocument(
-      {
-        name: att.fileName,
-        category: att.category,
-        linkedType,
-        linkedRef: msg.linkedRef?.label.split(' ')[0] || activeThreadId,
-        accessLevel: att.accessLevel,
-        mimeType: att.mimeType || 'application/octet-stream',
-      },
-      att.fileSizeKb,
-      lang === 'vi' ? `Lưu từ Chat nội bộ (${activeMeta.title})` : `Saved from Team Chat (${activeMeta.title})`
-    );
-    pushToast({
-      title: lang === 'vi' ? `Đã lưu "${att.fileName}" vào Kho chứng từ` : `Saved "${att.fileName}" to Vault`,
-      tone: 'success',
+  const handleSaveAttachmentToVault = (attachment: ChatAttachment, message: ChatMessage) => {
+    if (!can('documents:write') || !hasPrivateFileReceipt(attachment)) {
+      pushToast({ title: lang === 'vi' ? 'Không đủ quyền hoặc chưa có tệp gốc để chia sẻ.' : 'Permission or original file is unavailable.', tone: 'error' });
+      return;
+    }
+    const linkedType = message.linkedRef?.type === 'SHIPMENT' ? 'SHIPMENT'
+      : message.linkedRef?.type === 'QUOTATION' ? 'QUOTATION' : message.linkedRef?.type === 'CUSTOMER' ? 'CUSTOMER' : 'INTERNAL';
+    setVaultTarget({ attachment, context: { threadId: message.channel, messageId: message.id },
+      document: { name: attachment.fileName, category: attachment.category, linkedType,
+        linkedRef: message.linkedRef?.label.split(' ')[0] || activeThreadId, accessLevel: attachment.accessLevel },
+      notes: `Copied from Team Chat (${activeMeta.title})`,
     });
+  };
+
+  const handleDownloadAttachment = async (attachment: ChatAttachment, message: ChatMessage) => {
+    downloadController.current?.abort();
+    const controller = new AbortController();
+    downloadController.current = controller;
+    const result = await downloadPrivateAttachment(attachment, { threadId: message.channel, messageId: message.id }, controller.signal);
+    if (controller.signal.aborted) { if (result.blobUrl) URL.revokeObjectURL(result.blobUrl); return; }
+    if (!result.ok || !result.blobUrl) {
+      pushToast({ title: result.error || (lang === 'vi' ? 'Chưa có tệp gốc.' : 'Original file unavailable.'), tone: 'error' });
+      return;
+    }
+    downloadBlobUrl(result.blobUrl, attachment.fileName);
   };
 
   const handleCreateQuickTask = (e: React.FormEvent) => {
@@ -606,6 +571,7 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
       }}
     >
       {/* Drag-Drop Upload Overlay */}
+      <LegacyFileCacheWarning />
       {isDragging && (
         <div className="pointer-events-none absolute inset-0 z-40 rounded-xl border-2 border-dashed border-blue-500 bg-blue-50/85 dark:bg-blue-950/75 backdrop-blur-xs flex flex-col items-center justify-center gap-1.5 text-blue-700 dark:text-blue-200">
           <Paperclip className="w-6 h-6" />
@@ -1333,38 +1299,31 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
                               )}
 
                               {/* Attachments with image preview + 1-click Vault save */}
-                              {m.attachments && m.attachments.length > 0 && !m.deletedAt && (
+                              {!m.deletedAt && m.attachments && m.attachments.length > 0 && (
                                 <div className="mt-1.5 space-y-1.5">
                                   {m.attachments.map((att) => {
                                     const isImg = att.mimeType.startsWith('image/');
+                                    const allowed = canUserAccessAttachment(currentUser, att);
+                                    const available = hasPrivateFileReceipt(att) && allowed;
                                     return (
                                       <div
                                         key={att.id}
                                         className="rounded-lg border border-slate-200/80 dark:border-slate-700/80 bg-white/90 dark:bg-slate-900/70 p-2 flex items-center gap-2 text-[11px]"
                                       >
-                                        {isImg && att.localDataBase64 ? (
-                                          <img
-                                            src={`data:${att.mimeType};base64,${att.localDataBase64}`}
-                                            alt={att.fileName}
-                                            className="w-10 h-10 rounded object-cover shrink-0 border border-slate-200 dark:border-slate-700"
-                                          />
-                                        ) : isImg ? (
-                                          <ImageIcon className="w-4 h-4 text-sky-600 shrink-0" />
-                                        ) : (
-                                          <FileText className="w-4 h-4 text-rose-600 shrink-0" />
-                                        )}
+                                        {isImg ? <ImageIcon className="w-4 h-4 text-sky-600 shrink-0" /> : <FileText className="w-4 h-4 text-rose-600 shrink-0" />}
                                         <div className="min-w-0 flex-1">
                                           <p className="font-semibold text-slate-800 dark:text-slate-100 truncate">
-                                            {att.fileName}
+                                            {allowed ? att.fileName : (lang === 'vi' ? 'Chứng từ giới hạn quyền xem' : 'Restricted attachment')}
                                           </p>
                                           <p className="text-[10px] font-mono tabular-nums text-slate-400">
-                                            {att.fileSizeKb} KB
+                                            {att.fileSizeKb} KB{!hasPrivateFileReceipt(att) && (lang === 'vi' ? ' · Chưa có tệp gốc' : ' · Original unavailable')}
                                           </p>
                                         </div>
                                         <div className="flex items-center gap-1 shrink-0">
                                           <button
                                             type="button"
                                             onClick={() => handleSaveAttachmentToVault(att, m)}
+                                            disabled={!available || !can('documents:write')}
                                             title={lang === 'vi' ? 'Lưu vào Kho chứng từ' : 'Save to Document Vault'}
                                             className="p-1 rounded hover:bg-emerald-500/12 text-emerald-600 dark:text-emerald-400 cursor-pointer"
                                           >
@@ -1372,8 +1331,9 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
                                           </button>
                                           <button
                                             type="button"
-                                            onClick={() => void downloadPrivateAttachment(att)}
-                                            title={lang === 'vi' ? 'Tải xuống' : 'Download'}
+                                            onClick={() => void handleDownloadAttachment(att, m)}
+                                            disabled={!allowed}
+                                            title={hasPrivateFileReceipt(att) ? (lang === 'vi' ? 'Tải xuống' : 'Download') : (lang === 'vi' ? 'Khôi phục/tải tệp cũ' : 'Recover/download legacy file')}
                                             className="p-1 rounded hover:bg-slate-100 dark:hover:bg-slate-800 text-slate-500 cursor-pointer"
                                           >
                                             <Download className="w-3.5 h-3.5" />
@@ -1499,22 +1459,7 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
                     )}
                     {stagedAttachments.length > 0 && (
                       <div className="flex flex-wrap gap-1.5">
-                        {stagedAttachments.map((att) => (
-                          <span
-                            key={att.id}
-                            className="inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-blue-50 dark:bg-blue-950/50 border border-blue-200/70 dark:border-blue-800 text-[10px] text-blue-700 dark:text-blue-200"
-                          >
-                            <CheckCircle2 className="w-2.5 h-2.5 shrink-0" />
-                            <span className="truncate max-w-[110px]">{att.fileName}</span>
-                            <button
-                              type="button"
-                              onClick={() => setStagedAttachments((p) => p.filter((x) => x.id !== att.id))}
-                              className="cursor-pointer"
-                            >
-                              <X className="w-2.5 h-2.5" />
-                            </button>
-                          </span>
-                        ))}
+                        <PrivateChatDraftList files={fileDrafts} />
                       </div>
                     )}
                   </div>
@@ -1543,6 +1488,7 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
                   ref={fileInputRef}
                   type="file"
                   multiple
+                  accept={PRIVATE_FILE_ACCEPT}
                   className="hidden"
                   onChange={(e) => {
                     void stageFiles(e.target.files);
@@ -1575,6 +1521,7 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
                   </button>
                   <input
                     value={draft}
+                    disabled={fileDrafts.uploading}
                     onChange={(e) => handleDraftChange(e.target.value)}
                     placeholder={
                       lang === 'vi'
@@ -1586,7 +1533,7 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
                   <button
                     type="submit"
                     aria-label="Send message"
-                    disabled={!draft.trim() && stagedAttachments.length === 0}
+                    disabled={fileDrafts.uploading || (!draft.trim() && stagedAttachments.length === 0)}
                     className="p-1.5 rounded-lg bg-[#111315] dark:bg-white text-white dark:text-[#111315] disabled:opacity-35 hover:opacity-90 transition cursor-pointer shrink-0"
                   >
                     <Send className="w-3.5 h-3.5" />
@@ -1597,6 +1544,8 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
           )}
         </div>
       </div>
+      {vaultTarget && state.chatMessages.some((message) => message.id === vaultTarget.context.messageId && message.channel === vaultTarget.context.threadId && !message.deletedAt)
+        && <VaultCopyDialog target={vaultTarget} onClose={() => setVaultTarget(null)} />}
     </div>
   );
 };

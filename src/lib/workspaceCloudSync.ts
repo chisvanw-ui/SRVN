@@ -47,7 +47,7 @@ export interface WorkspaceFlushResult {
   written: number;
   skipped: number;
   acknowledged: Array<{ key: string; payload: string; deleted: boolean; storage: WorkspaceStoredRecord }>;
-  failed: Array<{ key: string; reason: 'FORBIDDEN' | 'INVALID' | 'CONFLICT' | 'NETWORK' }>;
+  failed: Array<{ key: string; reason: 'FORBIDDEN' | 'INVALID' | 'CONFLICT' | 'NETWORK' | 'COMMAND_REQUIRED'; message?: string }>;
 }
 export const MAX_QUOTE_TEMPLATE_PAYLOAD_BYTES = 178000;
 // Five writes leave room for actor, owner, company policy and channel dependency rule reads.
@@ -81,8 +81,9 @@ export function serializeWorkspaceItem(kind: WorkspaceRecordKind, item: unknown)
   // signed discount cost lines. Do not inject defaults into historical records:
   // their missing overhead is interpreted as 0 only by the calculation engine.
   return JSON.stringify(item, (key, value) => {
-    if (key === 'localDataBase64' && typeof value === 'string' && value.length > 4096) return undefined;
-    if (kind === 'chat_message' && key === 'deliveryStatus' && value === 'SENDING') return 'SENT';
+    if (key === 'localDataBase64') return undefined;
+    // Delivery progress is local UI state, never a new cloud content revision.
+    if (kind === 'chat_message' && key === 'deliveryStatus' && (value === 'SENDING' || value === 'FAILED')) return 'SENT';
     return value;
   });
 }
@@ -93,6 +94,45 @@ export function requiresCustomerCommand(change: WorkspaceDiffEntry): boolean {
   if (!change.previous || change.previous.deleted || change.deleted) return true;
   const next = parseWorkspacePayload(change.payload);
   return ['ownerId', 'ownerName', 'taxCode', 'country'].some((field) => next[field] !== change.previous!.payload[field]);
+}
+
+function sameJsonValue(left: unknown, right: unknown): boolean {
+  if (left === right) return true;
+  if (Array.isArray(left)) return Array.isArray(right) && left.length === right.length && left.every((value, index) => sameJsonValue(value, right[index]));
+  if (!left || !right || typeof left !== 'object' || typeof right !== 'object' || Array.isArray(right)) return false;
+  const before = left as Record<string, unknown>; const after = right as Record<string, unknown>;
+  return Object.keys(before).length === Object.keys(after).length
+    && Object.keys(before).every((key) => Object.hasOwn(after, key) && sameJsonValue(before[key], after[key]));
+}
+
+/** New document/version receipts must be committed by the private-file backend. */
+export function requiresDocumentCommand(change: WorkspaceDiffEntry): boolean {
+  if (change.kind !== 'document') return false;
+  if (!change.previous) return true;
+  const next = parseWorkspacePayload(change.payload);
+  return ['versions', 'currentVersion'].some((field) =>
+    Object.hasOwn(next, field) !== Object.hasOwn(change.previous!.payload, field)
+    || !sameJsonValue(next[field], change.previous!.payload[field]));
+}
+
+export const DOCUMENT_COMMAND_REQUIRED_MESSAGE = 'Tài liệu mới và phiên bản mới phải được tải tệp qua máy chủ. Bản nháp chưa được lưu; hãy dùng chức năng tải tệp lên / New documents and versions require a server file upload. The draft has not been saved.';
+export const FILE_MIGRATION_REQUIRED_MESSAGE = 'FILE_MIGRATION_REQUIRED: Bản ghi còn chứa tệp cũ trên máy chủ. Cần sao lưu và chuyển đổi tệp trước khi lưu thay đổi; bản gốc chưa bị sửa / Back up and migrate this record’s legacy file before editing. The remote original is unchanged.';
+export const CHAT_ATTACHMENTS_IMMUTABLE_MESSAGE = 'CHAT_ATTACHMENTS_IMMUTABLE: Không thể thay hoặc gỡ tệp của tin nhắn đã gửi. Hãy gửi tệp bằng tin nhắn mới; bản gốc chưa bị sửa / Published attachments cannot be changed or removed. Send the file in a new message; the original is unchanged.';
+
+/** Published attachment lists can only change in an explicit authoritative import. */
+export function requiresChatAttachmentCommand(change: WorkspaceDiffEntry): boolean {
+  if (change.kind !== 'chat_message' || !change.previous) return false;
+  const next = parseWorkspacePayload(change.payload);
+  return Object.hasOwn(next, 'attachments') !== Object.hasOwn(change.previous.payload, 'attachments')
+    || !sameJsonValue(next.attachments, change.previous.payload.attachments);
+}
+
+/** A generic metadata rewrite must not erase the only surviving legacy file copy. */
+export function hasLegacyInlineFileData(value: unknown): boolean {
+  if (!value || typeof value !== 'object') return false;
+  if (Array.isArray(value)) return value.some(hasLegacyInlineFileData);
+  const data = value as Record<string, unknown>;
+  return Object.hasOwn(data, 'localDataBase64') || Object.values(data).some(hasLegacyInlineFileData);
 }
 
 export function decodeWorkspaceEnvelope(docId: string, data: Record<string, unknown>): WorkspaceRecordEnvelope | null {
@@ -213,14 +253,24 @@ export function subscribeWorkspaceRecords(
 export async function flushWorkspaceDiffs(changes: WorkspaceDiffEntry[], actor: WorkspaceSyncActor): Promise<WorkspaceFlushResult> {
   const result: WorkspaceFlushResult = { written: 0, skipped: 0, acknowledged: [], failed: [] };
   const valid: Array<{ item: WorkspaceDiffEntry; storage: WorkspaceStoredRecord }> = [];
-  for (const item of changes) {
-    const key = `${item.kind}::${item.entityId}`;
-    if (!canRoleWriteWorkspaceKind(actor.role, Boolean(actor.isAdmin), item.kind)) {
+  for (const change of changes) {
+    const key = `${change.kind}::${change.entityId}`;
+    if (!canRoleWriteWorkspaceKind(actor.role, Boolean(actor.isAdmin), change.kind)) {
       result.failed.push({ key, reason: 'FORBIDDEN' }); continue;
     }
     try {
+      if (hasLegacyInlineFileData(change.previous?.payload)) {
+        result.failed.push({ key, reason: 'COMMAND_REQUIRED', message: FILE_MIGRATION_REQUIRED_MESSAGE }); continue;
+      }
+      const item = { ...change, payload: serializeWorkspaceItem(change.kind, parseWorkspacePayload(change.payload)) };
       if (requiresCustomerCommand(item)) {
         result.failed.push({ key, reason: 'FORBIDDEN' }); continue;
+      }
+      if (requiresDocumentCommand(item)) {
+        result.failed.push({ key, reason: 'COMMAND_REQUIRED', message: DOCUMENT_COMMAND_REQUIRED_MESSAGE }); continue;
+      }
+      if (requiresChatAttachmentCommand(item)) {
+        result.failed.push({ key, reason: 'COMMAND_REQUIRED', message: CHAT_ATTACHMENTS_IMMUTABLE_MESSAGE }); continue;
       }
       valid.push({ item, storage: buildWorkspaceStoredRecord(item.kind, item.entityId, item.payload, actor, item.deleted, item.previous) });
     } catch {
@@ -264,8 +314,17 @@ export async function upsertSingleWorkspaceRecord(
       const snapshot = await transaction.get(ref);
       const previous = snapshot.exists() ? decodeWorkspaceEnvelope(docId, snapshot.data())?.storage : undefined;
       if (snapshot.exists() && !previous) throw new Error('Legacy record requires the approved v2 migration.');
+      if (hasLegacyInlineFileData(previous?.payload)) {
+        throw new Error(`COMMAND_REQUIRED: ${FILE_MIGRATION_REQUIRED_MESSAGE}`);
+      }
       if (requiresCustomerCommand({ kind, entityId, payload, deleted, previous })) {
         throw new Error('Customer creation, deletion, tax identity and ownership require a server CRM command.');
+      }
+      if (requiresDocumentCommand({ kind, entityId, payload, deleted, previous })) {
+        throw new Error(`COMMAND_REQUIRED: ${DOCUMENT_COMMAND_REQUIRED_MESSAGE}`);
+      }
+      if (requiresChatAttachmentCommand({ kind, entityId, payload, deleted, previous })) {
+        throw new Error(`COMMAND_REQUIRED: ${CHAT_ATTACHMENTS_IMMUTABLE_MESSAGE}`);
       }
       const record = buildWorkspaceStoredRecord(kind, entityId, payload, {
         ...actor, role: actor.role || 'sales_executive',

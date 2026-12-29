@@ -23,6 +23,8 @@ describe('Express route authentication gates (no external services)', () => {
     ['POST', '/api/crm/tax-check'], ['POST', '/api/crm/customers'], ['GET', '/api/crm/customers/test/summary'],
     ['PATCH', '/api/crm/customers/test/identity'], ['POST', '/api/crm/customers/test/reassign'],
     ['GET', '/api/crm/requests'], ['POST', '/api/crm/requests'], ['POST', '/api/crm/requests/test/respond'], ['POST', '/api/crm/requests/test/approve'],
+    ['POST', '/api/files/chat'], ['POST', '/api/files/documents'], ['POST', '/api/files/vault-copy'], ['POST', '/api/files/legacy-chat-import'],
+    ['GET', '/api/files/chat/general/messages/message1/attachments/attachment1'], ['GET', '/api/files/documents/doc1/versions/1'],
     ['GET', '/downloads/sunrise-business-os-full-source.zip'], ['HEAD', '/downloads/sunrise-business-os-code-only.zip'],
     ['GET', '/%64ownloads/CHATGPT_HANDOFF.md'],
   ])('%s %s rejects anonymous requests before provider work', async (method, path) => {
@@ -48,5 +50,11 @@ describe('Express route authentication gates (no external services)', () => {
     expect(missing.headers.get('cache-control')).toBe('no-store');
     const protectedResponse = await fetch(`${origin}/api/email/status`);
     expect(protectedResponse.headers.get('cache-control')).toBe('no-store');
+  });
+
+  it('authenticates file uploads before parsing malformed JSON or oversized binary bodies', async () => {
+    const response = await fetch(`${origin}/api/files/vault-copy`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{invalid' });
+    expect(response.status).toBe(401);
+    expect((await response.json()).code).toBe('AUTH_REQUIRED');
   });
 });

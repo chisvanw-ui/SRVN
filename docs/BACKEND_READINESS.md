@@ -2,6 +2,35 @@
 
 Mốc bàn giao: 29/12/2026. Tài liệu mô tả mã nguồn ứng viên trong repository; chưa triển khai dịch vụ thật, gửi email thật hoặc thay đổi Firebase production.
 
+## Cập nhật hiện hành — private files và rà soát độ tin cậy, 29/12/2026
+
+Candidate tiếp nối remote `b91834d44ed40c31ffc99193dfea47f313deaf77`, version `0.0.0`. **Lưu original bytes đã được triển khai; Windows/provider/production chưa được nghiệm thu.** Finding và gate mới ở [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md); lịch sử lưu tệp ở [PRIVATE_FILES_VERIFICATION.md](PRIVATE_FILES_VERIFICATION.md), hợp đồng và backup ở [PRIVATE_FILES_STORAGE.md](PRIVATE_FILES_STORAGE.md). Những kết quả kiểm chứng cũ cuối tài liệu không thay thế gate của candidate này.
+
+`SRVN_FILES_DIR` bắt buộc ở production: đường dẫn tuyệt đối, tồn tại, ngoài source/release/public/dist. Cấu hình PC dùng `C:\ProgramData\SunriseBusinessOS\files`; chỉ kho này cấp LOCAL SERVICE Modify, secrets ở vùng riêng chỉ đọc. ZIP ứng dụng không chứa originals. Server phục vụ bytes qua route có auth, không expose thư mục static hoặc URL public.
+
+| File API | Hợp đồng hiện hành |
+| --- | --- |
+| `POST /api/files/chat` | Raw binary, metadata header; receipt chỉ trả sau lưu bytes và metadata. Tệp upload trước khi message được publish. |
+| `POST /api/files/documents` | Tạo document hoặc thêm version với expectedRevision; trả canonical document/revision/receipt. Scoped snapshot là nguồn ghi projection phía client. |
+| `POST /api/files/vault-copy` | JSON source thread/message/attachment, operationId và `confirmShare: true`; người dùng chọn phạm vi của bản sao độc lập. |
+| `POST /api/files/legacy-chat-import` | Khôi phục exact inline bytes còn trên Firestore sau user click, có kiểm tra quyền và chống trùng ID; chỉ bỏ bytes cũ sau commit thành công. |
+| `GET /api/files/documents/:id/versions/:version` | Tải đúng bản gốc theo quyền hiện tại của document/version. |
+| `GET /api/files/chat/:threadId/messages/:messageId/attachments/:attachmentId` | Tải bằng context message thật; từ chối message đã xóa, sai binding hoặc mất quyền thread. |
+
+Mọi route nhận Firebase ID token và kiểm tra ACTIVE membership/quyền hiện tại. Upload dùng `Content-Type: application/octet-stream` và `X-Sunrise-File-Metadata` (JSON UTF-8 base64url, tối đa 8192 ký tự). Giới hạn 10 MiB/tệp, 4 receipt/tin; retry cùng operationId và nội dung trả cùng kết quả, nội dung khác trả conflict. Retry xác minh và flush object đã publish trước ACK; lỗi flush không được đổi thành thành công. Có 2 upload/6 download slots; deadline download 90 giây đóng response chậm, slot giữ đến khi cả backend work và response đã kết thúc. Download private/no-store, attachment disposition, nosniff và kiểm tra byte size/SHA-256; thiếu hoặc hỏng original là lỗi.
+
+Firestore `private_files` là server-only; `workspace_records` giữ metadata, scopes và revision. Browser không được tạo document/version trực tiếp hoặc sửa attachment đã publish; text/reactions/pinned/important/soft-delete giữ attachment metadata. Compatibility Connect RAM không nhận original upload mới ở production; QA yêu cầu bytes thật được cung cấp, không tạo file từ preview. Không purge originals tự động. Tệp chỉ còn metadata phải được tải lại từ bản gốc; cache legacy vẫn được bảo toàn tại key cũ.
+
+Nguồn: [privateFileStore.ts](../server/privateFileStore.ts), [privateFilesService.ts](../server/privateFilesService.ts), [privateFilesRoutes.ts](../server/privateFilesRoutes.ts), [privateFilesApi.ts](../src/lib/privateFilesApi.ts), [firestore.rules](../firestore.rules).
+
+### Tài khoản, cấu hình và shutdown sau rà soát
+
+Admin profile/marker được cập nhật trong một transaction, giữ provenance của marker hiện hữu. Directory Manager dùng một OR query để giữ Sale trực thuộc bị khóa trong owner scope; chỉ mở public profile đúng team, không mở PENDING/PII. Deploy index `users(managerId, role, status)` và Rules cùng client. CRUD nhân sự local không chạy ở cloud; phòng ban cloud chỉ đọc đến khi có shared catalog và inventory thật.
+
+Gán Manager và lưu company settings chỉ báo thành công/audit sau ACK; state cloud nhận từ snapshot xác nhận. Company settings dùng patch từng field, merge và kiểm tra số hữu hạn theo giới hạn Rules, không tự thêm tỷ giá mẫu. Không thay schema `settings/company` hoặc ghi cấu hình tự động khi đăng nhập.
+
+[httpLifecycle.ts](../server/httpLifecycle.ts) ngừng nhận request mới và trả 503/no-store cho request mới còn lọt vào socket đang drain, cleanup SSE rồi chờ HTTP tối đa 20 giây. Supervisor dùng IPC shutdown, force-stop sau thêm 5 giây; POSIX signal vẫn có handler. Không cam kết hoàn thành background work sau khi client đóng kết nối, Task Scheduler hard-stop hoặc reboot Windows.
+
 ## 1. Runtime và cấu hình
 
 `npm run dev` dùng `tsx server.ts`; `npm start` chạy preflight rồi `node server.ts` trên Node.js 24. `createApp()` được export để kiểm thử HTTP cục bộ mà không tự mở server. Docker phục vụ frontend đã build trong `dist/`; giữ nguyên các asset PWA và asset được copy bởi Vite.
@@ -9,6 +38,7 @@ Mốc bàn giao: 29/12/2026. Tài liệu mô tả mã nguồn ứng viên trong 
 | Biến | Hành vi hiện tại |
 | --- | --- |
 | `NODE_ENV`, `PORT` | Production tắt Vite middleware và QA. Cổng mặc định của server là 3000; Docker đặt 8080. |
+| `SRVN_FILES_DIR` | Bắt buộc production; kho original bytes đã tồn tại ngoài source/release/webroot. PC dùng thư mục `files` trong ConfigDirectory; không đưa vào ZIP. |
 | `APP_URL` | Origin HTTPS công khai ở production; dùng tạo link lời mời. Preflight từ chối URL có credentials, path, query hoặc fragment. |
 | `FIREBASE_PROJECT_ID` | Ưu tiên trước `GOOGLE_CLOUD_PROJECT`, sau đó `firebase-applet-config.json.projectId`. |
 | `FIRESTORE_DATABASE_ID` | Ưu tiên trước `firebase-applet-config.json.firestoreDatabaseId`. Production yêu cầu database ID được xác định trong env hoặc config. Phải khớp database frontend đang dùng. |
@@ -94,7 +124,9 @@ Gửi lời mời nhận body `{ lang: 'vi' | 'en' }` và cùng header idempoten
 
 Nguồn: [mailService.ts](../server/mailService.ts). Ledger chưa có quy trình TTL/xóa tự động; cần chính sách lưu giữ trước khi vận hành dài hạn, không xóa receipt đang cần để xử lý retry/UNKNOWN.
 
-## 5. Kiểm chứng và phần chưa kiểm tra
+## 5. Lịch sử kiểm chứng backend và phần chưa kiểm tra
+
+Bảng này lưu mốc backend cũ. Gate của source sau rà soát nằm trong [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md); không dùng tổng 39 emulator dưới đây làm tổng hiện hành.
 
 | Kiểm tra đã thực hiện | Kết quả và giới hạn |
 | --- | --- |

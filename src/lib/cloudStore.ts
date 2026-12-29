@@ -1,7 +1,7 @@
 import type { User } from 'firebase/auth';
 import {
+  and,
   collection,
-  deleteDoc,
   deleteField,
   doc,
   getDoc,
@@ -10,6 +10,7 @@ import {
   getCountFromServer,
   limit,
   onSnapshot,
+  or,
   orderBy,
   query,
   runTransaction,
@@ -85,6 +86,10 @@ export interface CloudCompanySettings {
   updatedAt?: Timestamp | string;
 }
 
+export type CloudCompanySettingsPatch = Partial<Omit<CloudCompanySettings, 'updatedAt' | 'updatedBy'>> & {
+  updatedBy: string;
+};
+
 export interface CloudAuditLog {
   id: string;
   actorUid: string;
@@ -137,15 +142,25 @@ export function subscribeUserProfile(
   }, onError);
 }
 
-/** Live directory only; private contact data is fetched separately for authorized Admin screens. */
+/** Public directory only. Managers retain suspended direct reports for customer handoff. */
 export function subscribeWorkspaceUsers(
   includePrivateForAdmin: boolean,
   onData: (users: CloudUserProfile[]) => void,
-  onError?: (error: unknown) => void
+  onError?: (error: unknown) => void,
+  managerUid?: string,
 ): Unsubscribe {
+  const profiles = collection(db, 'users');
+  const active = where('status', '==', 'ACTIVE');
+  // A single snapshot keeps an owner's records visible during ACTIVE → SUSPENDED.
   const directory = includePrivateForAdmin
-    ? query(collection(db, 'users'), limit(100))
-    : query(collection(db, 'users'), where('status', '==', 'ACTIVE'), limit(100));
+    ? query(profiles, limit(100))
+    : managerUid
+      ? query(profiles, or(active, and(
+        where('managerId', '==', managerUid),
+        where('role', '==', 'sales_executive'),
+        where('status', '==', 'SUSPENDED'),
+      )), limit(100))
+      : query(profiles, active, limit(100));
   return onSnapshot(directory, { includeMetadataChanges: true }, (snap) => {
     if (snap.metadata.hasPendingWrites) return;
     onData(snap.docs.map((item) => item.data() as CloudUserProfile));
@@ -364,7 +379,7 @@ export async function adminUpdateCloudUser(input: {
         : input.managerId.trim()
         ? { managerId: safeId(input.managerId) }
         : { managerId: deleteField() };
-    await updateDoc(userRef, {
+    const patch = {
       role: input.role,
       status: input.status,
       departmentId: safeId(input.departmentId, 'dept-sales').slice(0, 64),
@@ -374,18 +389,22 @@ export async function adminUpdateCloudUser(input: {
         : {}),
       ...(input.title !== undefined ? { title: clampStr(input.title, 120) } : {}),
       updatedAt: serverTimestamp(),
-    });
-
+    };
     const adminRef = doc(db, 'admins', targetUid);
-    if (input.role === 'super_admin' && input.status === 'ACTIVE') {
-      await setDoc(adminRef, {
-        uid: targetUid,
-        grantedBy: safeId(input.adminUid),
-        createdAt: serverTimestamp(),
-      });
-    } else if (targetUid !== input.adminUid) {
-      await deleteDoc(adminRef);
-    }
+    await runTransaction(db, async (transaction) => {
+      const marker = await transaction.get(adminRef);
+      transaction.update(userRef, patch);
+      if (input.role === 'super_admin' && input.status === 'ACTIVE') {
+        // Existing grants keep their original provenance and immutable creation time.
+        if (!marker.exists()) transaction.set(adminRef, {
+          uid: targetUid,
+          grantedBy: safeId(input.adminUid),
+          createdAt: serverTimestamp(),
+        });
+      } else if (targetUid !== input.adminUid && marker.exists()) {
+        transaction.delete(adminRef);
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -418,24 +437,72 @@ export async function loadCompanySettingsFromCloud(): Promise<CloudCompanySettin
   }
 }
 
+/** Confirmed snapshots only: cached or locally pending settings never become company policy. */
+export function subscribeCompanySettings(
+  onData: (settings: CloudCompanySettings | null) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  return onSnapshot(doc(db, 'settings', 'company'), { includeMetadataChanges: true }, (snap) => {
+    if (snap.metadata.hasPendingWrites || snap.metadata.fromCache) return;
+    onData(snap.exists() ? (snap.data() as CloudCompanySettings) : null);
+  }, onError);
+}
+
+/** Reject invalid inputs rather than coercing them or substituting sample exchange rates. */
+export function validateCompanySettingsPatch(payload: CloudCompanySettingsPatch): CloudCompanySettingsPatch {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Company settings must be an object.');
+  }
+  const allowed = new Set([
+    'companyName', 'minMarginApprovalPct', 'maxDiscountNoApprovalPct', 'enforceMakerCheckerProfit',
+    'usdToVnd', 'usdToEur', 'usdToCny', 'usdToSgd', 'usdToJpy', 'updatedBy',
+  ]);
+  for (const key of Object.keys(payload)) {
+    if (!allowed.has(key)) throw new Error(`Unsupported company setting: ${key}.`);
+  }
+  if (typeof payload.updatedBy !== 'string' || payload.updatedBy.length < 1 || payload.updatedBy.length > 128) {
+    throw new Error('updatedBy must contain the current account UID (1–128 characters).');
+  }
+  const validated: CloudCompanySettingsPatch = { ...payload };
+  if ('companyName' in payload) {
+    if (typeof payload.companyName !== 'string' || !payload.companyName.trim() || payload.companyName.trim().length > 160) {
+      throw new Error('companyName must contain 1–160 characters.');
+    }
+    validated.companyName = payload.companyName.trim();
+  }
+  for (const field of ['minMarginApprovalPct', 'maxDiscountNoApprovalPct'] as const) {
+    if (field in payload) {
+      const value = payload[field];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
+        throw new Error(`${field} must be a finite number from 0 to 100.`);
+      }
+    }
+  }
+  if ('enforceMakerCheckerProfit' in payload && typeof payload.enforceMakerCheckerProfit !== 'boolean') {
+    throw new Error('enforceMakerCheckerProfit must be a boolean.');
+  }
+  const ceilings = { usdToVnd: 1_000_000, usdToEur: 1_000, usdToCny: 1_000, usdToSgd: 1_000, usdToJpy: 100_000 } as const;
+  for (const field of Object.keys(ceilings) as Array<keyof typeof ceilings>) {
+    if (field in payload) {
+      const value = payload[field];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > ceilings[field]) {
+        throw new Error(`${field} must be a finite number greater than 0 and at most ${ceilings[field]}.`);
+      }
+    }
+  }
+  return validated;
+}
+
 export async function saveCompanySettingsToCloud(
-  payload: Omit<CloudCompanySettings, 'updatedAt'>
+  payload: CloudCompanySettingsPatch,
 ): Promise<void> {
   const path = 'settings/company';
+  const validated = validateCompanySettingsPatch(payload);
   try {
     await setDoc(doc(db, 'settings', 'company'), {
-      companyName: clampStr(payload.companyName, 160, 'Sunrise Logistics'),
-      minMarginApprovalPct: Math.min(100, Math.max(0, Number(payload.minMarginApprovalPct) || 0)),
-      maxDiscountNoApprovalPct: Math.min(100, Math.max(0, Number(payload.maxDiscountNoApprovalPct) || 0)),
-      enforceMakerCheckerProfit: Boolean(payload.enforceMakerCheckerProfit),
-      usdToVnd: Math.max(1, Number(payload.usdToVnd) || 25450),
-      usdToEur: Math.max(0.01, Number(payload.usdToEur) || 0.92),
-      usdToCny: Math.max(0.01, Number(payload.usdToCny) || 7.25),
-      usdToSgd: Math.max(0.01, Number(payload.usdToSgd) || 1.34),
-      usdToJpy: Math.max(1, Number(payload.usdToJpy) || 152),
-      updatedBy: safeId(payload.updatedBy),
+      ...validated,
       updatedAt: serverTimestamp(),
-    });
+    }, { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }

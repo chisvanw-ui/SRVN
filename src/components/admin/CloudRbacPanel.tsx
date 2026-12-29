@@ -14,7 +14,6 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
-  UploadCloud,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -37,7 +36,6 @@ import {
   listWorkspaceUsers,
   revokeAdminInvite,
   renewAdminInvite,
-  saveCompanySettingsToCloud,
   writeCloudAuditLog,
   type CloudAccountStatus,
   type CloudAuditLog,
@@ -65,7 +63,7 @@ import {
   StatusText,
 } from '../ui/GlassPrimitives';
 
-export const CloudRbacPanel: React.FC = () => {
+export const CloudRbacPanel: React.FC<{ onOpenCompanySettings?: () => void }> = ({ onOpenCompanySettings }) => {
   const { state, currentUser, lang, pushToast, openEmailComposer, beginSync } = useOs();
   const { firebaseUser, profile, authStatus, isCloudAdmin, signInWithGoogle, sendPasswordReset } = useFirebaseAuth();
   const mailPrefs = loadPersonalEmailPrefs(currentUser.id, currentUser);
@@ -94,7 +92,6 @@ export const CloudRbacPanel: React.FC = () => {
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyUid, setBusyUid] = useState<string | null>(null);
-  const [syncingSettings, setSyncingSettings] = useState(false);
 
   // Admin invite form state
   const [inviteEmail, setInviteEmail] = useState('');
@@ -271,54 +268,6 @@ export const CloudRbacPanel: React.FC = () => {
     } finally {
       setBusyUid(null);
       doneSync();
-    }
-  };
-
-  const handleSaveSettingsToCloud = async () => {
-    if (!firebaseUser || !isCloudAdmin) return;
-    setSyncingSettings(true);
-    try {
-      await saveCompanySettingsToCloud({
-        companyName: state.company.companyName,
-        minMarginApprovalPct: state.company.minMarginApprovalPct,
-        maxDiscountNoApprovalPct: state.company.maxDiscountNoApprovalPct,
-        enforceMakerCheckerProfit: state.company.enforceMakerCheckerProfit,
-        usdToVnd: state.company.usdToCurrency.VND,
-        usdToEur: state.company.usdToCurrency.EUR,
-        usdToCny: state.company.usdToCurrency.CNY,
-        usdToSgd: state.company.usdToCurrency.SGD,
-        usdToJpy: state.company.usdToCurrency.JPY,
-        updatedBy: firebaseUser.uid,
-      });
-
-      await writeCloudAuditLog({
-        actorUid: firebaseUser.uid,
-        actorName: profile?.displayName || 'Admin',
-        actorRole: 'super_admin',
-        module: 'admin',
-        action: 'COMPANY_SETTINGS_SAVED',
-        summary: 'Saved company settings and exchange rates to Firestore.',
-        severity: 'INFO',
-      }).catch(() => {
-        pushToast({ title: lang === 'vi' ? 'Cấu hình đã lưu; chưa ghi được nhật ký Cloud.' : 'Settings were saved; the Cloud audit entry could not be recorded.', tone: 'warning' });
-      });
-
-      pushToast({
-        title:
-          lang === 'vi'
-            ? 'Đã lưu cấu hình công ty và tỷ giá lên Cloud'
-            : 'Saved company settings and exchange rates to Cloud',
-        tone: 'success',
-      });
-      await loadCloudData();
-    } catch (err) {
-      pushToast({
-        title: lang === 'vi' ? 'Đồng bộ thất bại' : 'Cloud sync failed',
-        description: err instanceof Error ? err.message : undefined,
-        tone: 'error',
-      });
-    } finally {
-      setSyncingSettings(false);
     }
   };
 
@@ -797,10 +746,10 @@ export const CloudRbacPanel: React.FC = () => {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {isCloudAdmin && (
-              <SecondaryButton size="sm" type="button" disabled={syncingSettings} onClick={handleSaveSettingsToCloud}>
-                {syncingSettings ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
-                {lang === 'vi' ? 'Lưu cấu hình công ty' : 'Save Company Settings'}
+            {isCloudAdmin && onOpenCompanySettings && (
+              <SecondaryButton size="sm" type="button" onClick={onOpenCompanySettings}>
+                <Pencil className="w-3.5 h-3.5" />
+                {lang === 'vi' ? 'Mở cấu hình công ty' : 'Open Company Settings'}
               </SecondaryButton>
             )}
             <SecondaryButton size="sm" type="button" disabled={loading} onClick={() => void loadCloudData()}>

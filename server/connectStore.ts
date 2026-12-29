@@ -43,6 +43,7 @@ export class SunriseConnectStore {
   private typingMap = new Map<string, Map<string, number>>(); // threadId -> (userId -> expiresAt)
   private rateLimitMap = new Map<string, number[]>(); // userId -> timestamps ms
   private onlineUserIds = new Set<string>();
+  private qaFilesEnabled: boolean;
 
   constructor(options: { qaSeed?: boolean } = {}) {
     // Cloud chat remains backed by the existing Firestore workspace sync. This
@@ -50,6 +51,7 @@ export class SunriseConnectStore {
     const qaSeed = process.env.NODE_ENV !== 'production'
       && (options.qaSeed === true || (process.env.ENABLE_QA_LOGIN === 'true' && Boolean(process.env.QA_DEMO_PASSWORD)));
     const seed = qaSeed ? createInitialSeedState() : null;
+    this.qaFilesEnabled = qaSeed;
     this.users = seed?.users || [];
     this.threads = seed?.chatThreads || [];
     this.messages = seed?.chatMessages || [];
@@ -348,37 +350,52 @@ export class SunriseConnectStore {
 
     const cleanText = sanitizeChatText(input.text || '');
     const rawAttachments = input.attachments || [];
+    if (rawAttachments.length && !this.qaFilesEnabled) {
+      return { ok: false, status: 409, error: 'Upload originals through /api/files and use the confirmed Firestore message. The compatibility chat store cannot persist files.' };
+    }
+    if (rawAttachments.length > 4) return { ok: false, status: 400, error: 'Up to four attachments per message.' };
     if (!cleanText && rawAttachments.length === 0) {
       return { ok: false, status: 400, error: 'Message text or valid attachment is required.' };
     }
 
     const storedAttachments: ChatAttachment[] = [];
+    const pendingFiles: StoredPrivateFile[] = [];
     for (const att of rawAttachments) {
-      const check = validateAttachmentUpload(att.fileName, att.mimeType, att.fileSizeKb * 1024);
+      const encoded = att.localDataBase64;
+      if (typeof encoded !== 'string' || !encoded || encoded.length > 14 * 1024 * 1024) {
+        return { ok: false, status: 400, error: 'Original bytes are required. Preview metadata is not a file.' };
+      }
+      const bytes = Buffer.from(encoded, 'base64');
+      if (bytes.toString('base64') !== encoded) return { ok: false, status: 400, error: 'Invalid original file encoding.' };
+      const check = validateAttachmentUpload(att.fileName, att.mimeType, bytes.length);
       if (!check.valid) {
         return { ok: false, status: 400, error: check.reason || 'Invalid attachment.' };
       }
       const attId = att.id || `att-${Date.now().toString(36)}-${crypto.randomBytes(2).toString('hex')}`;
+      if (this.privateFiles.has(attId) || storedAttachments.some((entry) => entry.id === attId)) {
+        return { ok: false, status: 409, error: 'Attachment ID already exists. Use a new attachment ID.' };
+      }
       const cleanAtt: ChatAttachment = {
         id: attId,
         fileName: sanitizeChatText(att.fileName),
         mimeType: att.mimeType,
-        fileSizeKb: Math.max(1, Math.round(att.fileSizeKb)),
+        fileSizeKb: Math.ceil(bytes.length / 1024),
         category: att.category || 'COMMERCIAL_INVOICE',
         accessLevel: att.accessLevel || 'DEPARTMENT',
         uploadStatus: 'UPLOADED',
         retentionPolicyDays: 365,
         previewSnippet: att.previewSnippet ? sanitizeChatText(att.previewSnippet) : undefined,
       };
-      this.privateFiles.set(attId, {
+      pendingFiles.push({
         attachment: cleanAtt,
         channelId: thread.id,
         uploaderId: user.id,
-        contentBase64: att.localDataBase64 || Buffer.from(cleanAtt.previewSnippet || cleanAtt.fileName, 'utf8').toString('base64'),
+        contentBase64: encoded,
         createdAt: new Date().toISOString(),
       });
       storedAttachments.push(cleanAtt);
     }
+    for (const file of pendingFiles) this.privateFiles.set(file.attachment.id, file);
 
     const parent = input.replyToId ? this.messages.find((m) => m.id === input.replyToId && m.channel === thread.id) : undefined;
     const timestamp = new Date().toISOString();
@@ -576,16 +593,7 @@ export class SunriseConnectStore {
             this.appendSecurityAudit(user, 'CONNECT_FORBIDDEN_FILE_DOWNLOAD', `Chặn tải tệp trái phép ${attachmentId}`, attachmentId, 'WARNING');
             return { ok: false, status: 403, error: 'Access denied to private document attachment.' };
           }
-          return {
-            ok: true,
-            file: {
-              attachment: found,
-              channelId: m.channel,
-              uploaderId: m.senderId,
-              contentBase64: Buffer.from(found.previewSnippet || found.fileName, 'utf8').toString('base64'),
-              createdAt: m.timestamp,
-            },
-          };
+          return { ok: false, status: 404, error: 'The original file is unavailable. Preview metadata cannot be downloaded as the original.' };
         }
       }
       return { ok: false, status: 404, error: 'Attachment not found.' };

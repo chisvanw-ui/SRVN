@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Public internal directory profile and 5-tier RBAC status (PII excluded and stored in private subcollection).",
+      "description": "Public internal directory profile and 5-tier RBAC status (PII excluded and stored in private subcollection). Active staff read ACTIVE profiles; Sales Managers also read SUSPENDED sales_executive profiles whose managerId is their UID, preserving commercial-record handoff. PENDING and other teams' inactive profiles remain Admin/owner-only.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -246,9 +246,126 @@
       },
       "required": ["id", "name", "payload", "updatedBy", "updatedAt"]
     },
+    "PrivateFileChatBinding": {
+      "title": "PrivateFileChatBinding",
+      "description": "Immutable upload destination. A download additionally requires current thread access and a canonical message attachment with this fileId/attachmentId, whose sender is the uploader.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "chat" },
+        "threadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "attachmentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "category": { "type": "string", "enum": ["BILL_OF_LADING", "AIR_WAYBILL", "COMMERCIAL_INVOICE", "PACKING_LIST", "CERT_OF_ORIGIN", "CUSTOMS_DECLARATION", "QUOTATION_PDF", "CONTRACT"] },
+        "accessLevel": { "type": "string", "enum": ["PUBLIC_TEAM", "DEPARTMENT", "FINANCE_ONLY", "CONFIDENTIAL"] }
+      },
+      "required": ["kind", "threadId", "attachmentId", "category", "accessLevel"]
+    },
+    "PrivateFileDocumentBinding": {
+      "title": "PrivateFileDocumentBinding",
+      "description": "Immutable binding to a canonical workspace document/version, created in the same backend transaction as its version receipt.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "document" },
+        "documentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "version": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["kind", "documentId", "version"]
+    },
+    "PrivateFileMetadata": {
+      "title": "PrivateFileMetadata",
+      "description": "Server-only metadata for bytes stored in the configured private durable file directory. Contains no file bytes, credentials, signed download URL or client-selectable path. The backend always reauthorizes the binding and current resource before download; possession of fileId grants no access.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "fileId": { "type": "string", "pattern": "^fil_[a-f0-9]{64}$" },
+        "storageKey": { "type": "string", "pattern": "^fil_[a-f0-9]{64}$", "description": "Exactly equals fileId; the backend supplies the private storage root. Never a caller path." },
+        "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 10485760 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "checksumSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "uploadedAt": { "type": "string", "format": "date-time", "description": "Server-generated UTC ISO timestamp." },
+        "uploadedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "departmentId": { "type": "string", "maxLength": 64 },
+        "fingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Backend idempotency fingerprint for the upload/copy intent." },
+        "binding": { "oneOf": [{ "$ref": "#/entities/PrivateFileChatBinding" }, { "$ref": "#/entities/PrivateFileDocumentBinding" }] },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Canonical source provenance for an explicit chat-to-vault copy or explicit legacy chat import. The backend verifies source access; attaching or recovering a chat file never automatically publishes it into the vault.",
+          "properties": {
+            "threadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "messageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "attachmentId": { "type": "string", "minLength": 1, "maxLength": 128 }
+          },
+          "required": ["threadId", "messageId", "attachmentId"]
+        }
+      },
+      "required": ["schemaVersion", "fileId", "storageKey", "sizeBytes", "mimeType", "fileName", "checksumSha256", "uploadedAt", "uploadedBy", "departmentId", "fingerprint", "binding"]
+    },
+    "ChatAttachmentReceipt": {
+      "title": "ChatAttachmentReceipt",
+      "description": "Metadata-only durable upload receipt in a chat message. New messages contain at most four receipts with exactly the API fields below; documentId, retentionPolicyDays and previewSnippet are legacy display fields, accepted only on unchanged historical attachments. After publication, browsers cannot add, replace, reorder or remove attachment metadata, including on soft-delete; text/reaction/pin edits keep the original attachment list. Rules validate receipt shape at creation; the private-file API validates immutable binding, actual upload evidence and current thread access before serving bytes. Generic sync refuses records that still contain inline legacy bytes. Export and back up the original server JSON before conversion. Explicit authenticated POST /api/files/legacy-chat-import persists canonical legacy bytes and atomically replaces only that attachment with a durable receipt plus audit, preserving other legacy originals; no automatic live migration.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fileId": { "type": "string", "pattern": "^fil_[a-f0-9]{64}$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "fileSizeKb": { "type": "number", "minimum": 0, "maximum": 10240 },
+        "category": { "type": "string", "enum": ["BILL_OF_LADING", "AIR_WAYBILL", "COMMERCIAL_INVOICE", "PACKING_LIST", "CERT_OF_ORIGIN", "CUSTOMS_DECLARATION", "QUOTATION_PDF", "CONTRACT"] },
+        "accessLevel": { "type": "string", "enum": ["PUBLIC_TEAM", "DEPARTMENT", "FINANCE_ONLY", "CONFIDENTIAL"] },
+        "uploadStatus": { "const": "UPLOADED" },
+        "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 10485760 },
+        "checksumSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "uploadedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "fileId", "fileName", "mimeType", "fileSizeKb", "category", "accessLevel", "uploadStatus", "sizeBytes", "checksumSha256", "uploadedAt"]
+    },
+    "DocumentVersion": {
+      "title": "DocumentVersion",
+      "description": "Version metadata preserved inside a workspace document. New versions are server-created after durable byte storage and include fileId/fileName/mimeType/sizeBytes. Legacy entries may omit these fields and remain metadata only; downloads must not synthesize a placeholder file. Client additions, removals and edits of versions/currentVersion are denied.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": { "type": "integer", "minimum": 1 },
+        "uploadedAt": { "type": "string", "format": "date-time" },
+        "uploadedBy": { "type": "string" },
+        "fileSizeKb": { "type": "number", "minimum": 0 },
+        "checksumSha256": { "type": "string", "description": "New versions use the actual SHA-256 of stored bytes. Historical metadata is retained without asserting its checksum is verified." },
+        "notes": { "type": "string" },
+        "fileId": { "type": "string", "pattern": "^fil_[a-f0-9]{64}$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 10485760 }
+      },
+      "required": ["version", "uploadedAt", "uploadedBy", "fileSizeKb", "checksumSha256", "notes"]
+    },
+    "VaultDocumentRecord": {
+      "title": "VaultDocumentRecord",
+      "description": "Payload of a document workspace v2 envelope. Creation and version changes are server-only. Existing scoped metadata updates and owner/Director/Admin access-level changes retain their authorization; owner, department and other access-envelope fields remain fixed. Legacy version metadata is kept without fabricating stored bytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string" },
+        "category": { "type": "string", "enum": ["BILL_OF_LADING", "AIR_WAYBILL", "COMMERCIAL_INVOICE", "PACKING_LIST", "CERT_OF_ORIGIN", "CUSTOMS_DECLARATION", "QUOTATION_PDF", "CONTRACT"] },
+        "linkedType": { "type": "string", "enum": ["SHIPMENT", "QUOTATION", "CUSTOMER", "INTERNAL"] },
+        "linkedRef": { "type": "string" },
+        "accessLevel": { "type": "string", "enum": ["PUBLIC_TEAM", "DEPARTMENT", "FINANCE_ONLY", "CONFIDENTIAL"] },
+        "mimeType": { "type": "string" },
+        "currentVersion": { "type": "integer", "minimum": 1 },
+        "versions": { "type": "array", "items": { "$ref": "#/entities/DocumentVersion" } },
+        "contentPreview": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "category", "linkedType", "linkedRef", "accessLevel", "mimeType", "currentVersion", "versions", "createdAt"]
+    },
     "WorkspaceRecord": {
       "title": "WorkspaceRecord",
-      "description": "Version 2 operational envelope. Payload is a structured map so Security Rules validate canonical ownership, approval transitions and channel membership. Customer creates, taxCode/country/owner changes and lifecycle changes require the authenticated CRM backend; normal customer edits retain owner/team scope and revision checks. Legacy string payloads require reviewed offline migration.",
+      "description": "Version 2 operational envelope. Payload is a structured map so Security Rules validate canonical ownership, approval transitions and channel membership. Customer creates, taxCode/country/owner changes and lifecycle changes require the authenticated CRM backend; normal customer edits retain owner/team scope and revision checks. Document creation/version changes use the private-file backend. New chat attachments are metadata-only durable receipts, bounded to four; published attachment lists are immutable to browser writes, including soft-delete. Legacy string payloads require reviewed offline migration.",
       "type": "object",
       "properties": {
         "kind": {
@@ -282,7 +399,7 @@
         "payload": {
           "type": "object",
           "maxProperties": 80,
-          "description": "Full business object; id (or code for port) matches entityId. Client serializes at most 118000 UTF-8 bytes. Shipment payloads may carry overheadUsd (non-negative USD, default 0 when absent on historical records); net profit subtracts it after commission, it is excluded from vendor AP, and changes reopen profit approval. Conversion records an agreed quotation discount as a separate negative USD sell cost line. Unconfirmed shipment booking/B-L/vessel/voyage/dates/container identifiers remain empty.",
+          "description": "Full business object; id (or code for port) matches entityId. Client serializes at most 118000 UTF-8 bytes and never serializes localDataBase64. Document payloads follow VaultDocumentRecord; durable chat attachment entries follow ChatAttachmentReceipt, with legacy metadata retained for reading. Shipment payloads may carry overheadUsd (non-negative USD, default 0 when absent on historical records); net profit subtracts it after commission, it is excluded from vendor AP, and changes reopen profit approval. Conversion records an agreed quotation discount as a separate negative USD sell cost line. Unconfirmed shipment booking/B-L/vessel/voyage/dates/container identifiers remain empty.",
           "properties": {
             "overheadUsd": {
               "type": "number",
@@ -570,7 +687,7 @@
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Workspace user directory profiles with RBAC role and approval status (no PII)."
+      "description": "Workspace user directory profiles with RBAC role and approval status (no PII). Manager subscription uses one OR query: status==ACTIVE OR (managerId==actor.uid AND role==sales_executive AND status==SUSPENDED). The single snapshot preserves team ownership through suspension and removes records after team reassignment. Deploy the users composite index and matching Rules with this client; no data migration. This read-only extension does not change account administration, workspace writes or private-info access."
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
@@ -616,7 +733,11 @@
       "schema": {
         "$ref": "#/entities/WorkspaceRecord"
       },
-      "description": "Version 2 structured ERP records with owner/team authorization and revisioned writes. Customer identity/ownership/lifecycle commands go through the authenticated backend; normal customer edits retain scoped client sync."
+      "description": "Version 2 structured ERP records with owner/team authorization and revisioned writes. Customer identity/ownership/lifecycle and document creation/version commands go through authenticated backends. Chat attachments synchronize receipt metadata only; file bytes are fetched from an authenticated private endpoint after current ACL checks."
+    },
+    "/private_files/{fileId}": {
+      "schema": { "$ref": "#/entities/PrivateFileMetadata" },
+      "description": "Trusted backend only. All client reads, listings, creates, updates and deletes are denied, including Admin. Contains immutable upload binding and metadata; never contains bytes or secrets and never enters a shared client workspace snapshot."
     },
     "/settings/workspace_sync": {
       "schema": {

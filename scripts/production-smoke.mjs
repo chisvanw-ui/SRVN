@@ -1,5 +1,8 @@
 import assert from 'node:assert/strict';
 import { randomBytes } from 'node:crypto';
+import { mkdtempSync, realpathSync, rmSync } from 'node:fs';
+import os from 'node:os';
+import path from 'node:path';
 import { validateProductionEnvironment } from './check-production-env.mjs';
 
 // Local HTTP smoke only. No Firebase writes, SMTP or paid AI requests are made.
@@ -8,6 +11,9 @@ process.env.ENABLE_QA_LOGIN = 'false';
 delete process.env.QA_DEMO_PASSWORD;
 process.env.SESSION_SECRET = randomBytes(32).toString('base64url');
 process.env.APP_URL = 'https://srvn.example.test';
+const privateFilesFixture = mkdtempSync(path.join(realpathSync(os.tmpdir()), 'srvn-production-files-'));
+process.env.SRVN_FILES_DIR = privateFilesFixture;
+process.once('exit', () => rmSync(privateFilesFixture, { recursive: true, force: true }));
 const problems = validateProductionEnvironment(process.env, { projectId: 'demo-srvn-smoke', firestoreDatabaseId: '(default)' });
 assert.deepEqual(problems, []);
 const { createApp } = await import('../server.ts');

@@ -72,10 +72,38 @@ PRIVATE_KEY_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".p8", ".der", ".jks", "
 CREDENTIAL_CONFIG_SUFFIXES = {"", ".json", ".yaml", ".yml", ".toml", ".ini", ".conf", ".txt", ".xml", ".db", ".sqlite", ".sqlite3"}
 PRIVATE_KEY_MARKER = re.compile(rb"-----BEGIN (?:(?:[A-Z0-9 ]+ )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
 CREDENTIAL_TYPES = {"service_account", "authorized_user", "external_account", "external_account_authorized_user", "impersonated_service_account"}
+PRIVATE_ORIGINAL_NAME = re.compile(r"^fil_[a-f0-9]{64}(?:\.blob|\.[a-f0-9-]{36}\.part)$", re.IGNORECASE)
 ARCHIVES = (
     ("sunrise-business-os-code-only.zip", True),
     ("sunrise-business-os-full-source.zip", False),
 )
+
+def assert_private_storage_outside(root: Path) -> None:
+    """Builds never need data; reject an explicitly configured overlapping store."""
+    configured = os.environ.get("SRVN_FILES_DIR")
+    if not configured:
+        return
+    directory = Path(configured)
+    if not directory.is_absolute():
+        raise ValueError("SRVN_FILES_DIR must be absolute and outside the source/release tree before packaging")
+    source = root.resolve()
+    for candidate in (Path(os.path.abspath(directory)), directory.resolve()):
+        if candidate == source or candidate.is_relative_to(source) or source.is_relative_to(candidate):
+            raise ValueError("Refusing to package a source/release tree overlapping SRVN_FILES_DIR")
+
+
+def is_private_original_path(rel_posix: str) -> bool:
+    return bool(PRIVATE_ORIGINAL_NAME.fullmatch(Path(rel_posix).name))
+
+
+def is_private_installation_metadata(rel_posix: str, data: bytes) -> bool:
+    if Path(rel_posix).name.lower() != "installation.json":
+        return False
+    try:
+        value = json.loads(data)
+        return isinstance(value, dict) and {"ConfigDirectory", "RuntimeEnvPath", "FirebaseCredentialPath"}.issubset(value)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return False
 
 
 def is_secret_env(rel_posix: str) -> bool:
@@ -169,6 +197,7 @@ def atomic_write(destination: Path, data: bytes) -> None:
 
 
 def build_zip(root: Path, out_dir: Path, filename: str, code_only: bool) -> tuple[Path, int, float]:
+    assert_private_storage_outside(root)
     out_path = out_dir / filename
     if out_path.is_symlink():
         raise ValueError(f"Refusing a symlink output: {filename}")
@@ -192,9 +221,13 @@ def build_zip(root: Path, out_dir: Path, filename: str, code_only: bool) -> tupl
                     rel_posix = full_path.relative_to(root).as_posix()
                     if not should_include(rel_posix, code_only) or full_path.is_symlink():
                         continue
+                    if is_private_original_path(rel_posix):
+                        raise ValueError("A private original/partial file is inside the source tree; move the data outside before packaging")
                     if not stat.S_ISREG(full_path.lstat().st_mode):
                         continue
                     data, info = read_regular_file(full_path)
+                    if is_private_installation_metadata(rel_posix, data):
+                        raise ValueError("Private installation metadata is inside the source tree; do not package a host configuration backup")
                     if contains_credentials(rel_posix, data):
                         continue
                     stamp = time.localtime(info.st_mtime)[:6]
@@ -223,6 +256,7 @@ def build_archives(root: Path) -> list[tuple[Path, int, float]]:
     root = root.absolute()
     if root.is_symlink() or not root.is_dir():
         raise ValueError("Source root must be a real directory.")
+    assert_private_storage_outside(root)
     for relative in ("package.json", "package-lock.json", "CHATGPT_HANDOFF.md"):
         read_regular_file(root / relative)
     out_dir = root / "public" / "downloads"

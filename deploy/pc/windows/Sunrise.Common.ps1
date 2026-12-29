@@ -222,7 +222,7 @@ function Get-SunriseConfigDirectory {
         throw 'ConfigDirectory must be a separate dedicated directory outside the release, not a drive root or its parent.'
     }
     if (Test-Path -LiteralPath $config) {
-        $allowed = @('runtime.env', 'firebase-admin-credentials.json', 'cloudflared.token', 'logs', 'installation.json')
+        $allowed = @('runtime.env', 'firebase-admin-credentials.json', 'cloudflared.token', 'logs', 'files', 'installation.json')
         foreach ($item in Get-ChildItem -LiteralPath $config -Force) {
             if ($item.Name -notin $allowed) { throw 'ConfigDirectory contains unrelated files. Choose a dedicated private directory.' }
         }
@@ -232,7 +232,7 @@ function Get-SunriseConfigDirectory {
 }
 
 function Set-SunrisePrivateAcl {
-    param([string]$Path, [switch]$LogDirectory)
+    param([string]$Path, [switch]$LogDirectory, [switch]$ServiceWrite)
     $item = Get-Item -LiteralPath $Path -Force
     if ($item.Attributes -band [IO.FileAttributes]::ReparsePoint) { throw 'Refusing to change ACLs on a reparse point.' }
     $administrators = New-Object Security.Principal.SecurityIdentifier('S-1-5-32-544')
@@ -247,7 +247,7 @@ function Set-SunrisePrivateAcl {
         $inherit = [Security.AccessControl.InheritanceFlags]::None
         $read = [Security.AccessControl.FileSystemRights]::Read
     }
-    if ($LogDirectory) { $read = [Security.AccessControl.FileSystemRights]::Modify }
+    if ($LogDirectory -or $ServiceWrite) { $read = [Security.AccessControl.FileSystemRights]::Modify }
     $acl.SetOwner($administrators)
     $acl.SetAccessRuleProtection($true, $false)
     foreach ($sid in @($administrators, $system)) {
@@ -261,6 +261,30 @@ function Set-SunrisePrivateAcl {
         [Security.AccessControl.AccessControlType]::Allow)
     $acl.AddAccessRule($rule)
     Set-Acl -LiteralPath $Path -AclObject $acl
+}
+
+function Assert-SunriseFilesVolume {
+    param([Parameter(Mandatory)][string]$Directory)
+    $full = Resolve-SunrisePath $Directory -Kind Directory -AllowMissing
+    # The disk store publishes files with NTFS hard links; mapped/network drives
+    # and non-NTFS filesystems are not supported for this Windows deployment.
+    $volume = Get-Volume -DriveLetter ($full.Substring(0, 1)) -ErrorAction Stop
+    if ($null -eq $volume -or $volume.FileSystem -ne 'NTFS') {
+        throw 'The private originals directory must be on a local NTFS volume supporting hard links.'
+    }
+}
+
+function Set-SunriseOriginalsAcl {
+    param([Parameter(Mandatory)][string]$Directory)
+    $full = Resolve-SunrisePath $Directory -Kind Directory
+    Assert-SunriseFilesVolume $full
+    Assert-SunriseOrdinaryTree $full
+    Set-SunrisePrivateAcl $full -ServiceWrite
+    # Remove broad explicit ACLs from restored/existing files as well as applying
+    # private inheritance for future uploads. No contents are read or deleted.
+    foreach ($item in Get-ChildItem -LiteralPath $full -Force -Recurse) {
+        Set-SunrisePrivateAcl $item.FullName -ServiceWrite
+    }
 }
 
 function Write-SunrisePrivateTextNew {
@@ -369,6 +393,7 @@ try {
   if (e.FIREBASE_PROJECT_ID !== m.ProjectId) bad.push('FIREBASE_PROJECT_ID');
   if (e.FIRESTORE_DATABASE_ID !== m.DatabaseId) bad.push('FIRESTORE_DATABASE_ID');
   if (!e.GOOGLE_APPLICATION_CREDENTIALS || path.resolve(e.GOOGLE_APPLICATION_CREDENTIALS).toLowerCase() !== m.FirebaseCredentialPath.toLowerCase()) bad.push('GOOGLE_APPLICATION_CREDENTIALS');
+  if (!e.SRVN_FILES_DIR || !m.FilesDirectory || path.resolve(e.SRVN_FILES_DIR).toLowerCase() !== m.FilesDirectory.toLowerCase()) bad.push('SRVN_FILES_DIR');
   const port = Number(e.PORT);
   if (!Number.isInteger(port) || port < 1024 || port > 65535) bad.push('PORT');
   for (const key of Object.keys(e)) {
@@ -377,7 +402,7 @@ try {
   }
   const { validateProductionEnvironment } = await import(pathToFileURL(path.join(m.AppDirectory, 'scripts/check-production-env.mjs')));
   const firebase = JSON.parse(readFileSync(path.join(m.AppDirectory, 'firebase-applet-config.json'), 'utf8'));
-  if (validateProductionEnvironment(e, firebase).length) bad.push('PRODUCTION_ENVIRONMENT');
+  if (validateProductionEnvironment(e, firebase, m.AppDirectory).length) bad.push('PRODUCTION_ENVIRONMENT');
   if (bad.length) { console.log([...new Set(bad)].join(', ')); process.exitCode = 1; }
   else console.log(JSON.stringify({ Port: port, PublicUrl: e.APP_URL }));
 } catch { console.log('CONFIG_READ_FAILED'); process.exitCode = 1; }

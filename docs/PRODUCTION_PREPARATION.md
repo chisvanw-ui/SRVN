@@ -76,6 +76,8 @@ Cấu hình maintenance chỉ trỏ tới deny rules hiện hữu, dùng trong c
 
 ## 4. Cloud Run
 
+**Điều kiện mới của kho bản gốc:** candidate hiện tại dùng `SRVN_FILES_DIR` trên ổ lưu bền vững, ngoài cây ứng dụng. Production sẽ từ chối khởi động nếu thiếu thư mục này. PC Windows/NTFS là hướng đã chuẩn bị. Không triển khai candidate lên filesystem tạm của container rồi coi đó là kho chứng từ bền vững; phương án cloud cần thiết kế và kiểm tra persistent storage riêng trước khi chuyển lưu lượng. Xem [PRIVATE_FILES_STORAGE.md](PRIVATE_FILES_STORAGE.md).
+
 Build image từ commit đã được duyệt, ghi lại image digest và commit SHA. Container nhận PORT từ Cloud Run và lắng nghe 0.0.0.0. Dùng `/api/health` làm kiểm tra HTTP; endpoint này không chứng minh ADC, Firestore, SMTP hoặc Gemini đã hoạt động.
 
 Gắn service account, secret bindings và APP_URL trước khi chuyển lưu lượng. Frontend có trang đăng nhập công khai; các API nghiệp vụ vẫn kiểm tra Firebase token và hồ sơ ACTIVE. Chính sách cho phép truy cập service ở lớp Cloud Run cần được chủ hệ thống duyệt phù hợp cách truy cập này.
