@@ -1,0 +1,54 @@
+import assert from 'node:assert/strict';
+import { randomBytes } from 'node:crypto';
+import { validateProductionEnvironment } from './check-production-env.mjs';
+
+// Local HTTP smoke only. No Firebase writes, SMTP or paid AI requests are made.
+process.env.NODE_ENV = 'production';
+process.env.ENABLE_QA_LOGIN = 'false';
+delete process.env.QA_DEMO_PASSWORD;
+process.env.SESSION_SECRET = randomBytes(32).toString('base64url');
+process.env.APP_URL = 'https://srvn.example.test';
+const problems = validateProductionEnvironment(process.env, { projectId: 'demo-srvn-smoke', firestoreDatabaseId: '(default)' });
+assert.deepEqual(problems, []);
+const { createApp } = await import('../server.ts');
+const app = await createApp();
+const server = app.listen(0, '127.0.0.1');
+await new Promise((resolve) => server.once('listening', resolve));
+const origin = `http://127.0.0.1:${server.address().port}`;
+let checked = 0;
+try {
+  const health = await fetch(`${origin}/api/health`);
+  assert.equal(health.status, 200); checked += 1;
+  for (const [method, path] of [
+    ['POST', '/api/ai/assist'], ['POST', '/api/ai/parse-pricing-message'],
+    ['POST', '/api/ai/parse-quote-file'], ['GET', '/api/schedules/status'],
+    ['POST', '/api/schedules/search'], ['POST', '/api/tracking/vessel'],
+    ['POST', '/api/tracking/cargo'], ['GET', '/api/email/status'],
+    ['POST', '/api/email/send'], ['GET', '/api/connect/state'],
+    ['POST', '/api/invites/nonexistent/send'],
+  ]) {
+    const response = await fetch(`${origin}${path}`, { method, ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: '{}' } : {}) });
+    assert.equal(response.status, 401, `${method} ${path} must authenticate before acting`);
+    assert.match(response.headers.get('content-type') || '', /json/); checked += 1;
+  }
+  for (const path of ['/api/auth/login', '/api/auth/preview-token']) {
+    const response = await fetch(`${origin}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    assert.equal(response.status, 403, `${path} is disabled in production`); checked += 1;
+  }
+  const missing = await fetch(`${origin}/api/nonexistent`);
+  assert.equal(missing.status, 404);
+  assert.match(missing.headers.get('content-type') || '', /json/); checked += 1;
+  for (const [path, type] of [
+    ['/', /html/], ['/manifest.webmanifest', /manifest\+json|json/], ['/sw.js', /javascript/],
+    ['/pwa-192x192.png', /image\/png/],
+    ['/src/assets/images/auth_hero_spring_1797578821435.jpg', /image\/jpeg/],
+  ]) {
+    const response = await fetch(`${origin}${path}`);
+    assert.equal(response.status, 200, `Static asset ${path}`);
+    assert.match(response.headers.get('content-type') || '', type, path); checked += 1;
+  }
+  console.log(`PASS: ${checked} production HTTP and PWA checks; no provider calls or live writes.`);
+} finally {
+  server.closeAllConnections();
+  await new Promise((resolve) => server.close(resolve));
+}

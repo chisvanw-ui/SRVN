@@ -1,329 +1,294 @@
 import {
-  collection,
-  deleteDoc,
-  doc,
-  limit,
-  onSnapshot,
-  query,
-  serverTimestamp,
-  setDoc,
-  where,
-  writeBatch,
-  type Unsubscribe,
+  collection, deleteDoc, doc, getDoc, limit, onSnapshot, query, runTransaction,
+  serverTimestamp, setDoc, where, writeBatch,
+  type QueryConstraint, type Unsubscribe,
 } from 'firebase/firestore';
 import { db, handleFirestoreError, OperationType } from './firebase';
 import type { LocalScheduleEntry } from '../domain/localScheduleBank';
 import type { TemplateLayoutProfile } from '../domain/pdfTemplateEngine';
-import type { RoleId } from '../domain/types';
+import type { RoleId, UserAccount } from '../domain/types';
+import {
+  buildWorkspaceReadPlans, buildWorkspaceStoredRecord, isWorkspaceKind, parseWorkspacePayload,
+  workspaceDocId, WORKSPACE_SCHEMA_VERSION,
+  MAX_WORKSPACE_PAYLOAD_BYTES, MAX_OWNER_QUERY_IDS,
+  type WorkspaceAccessActor, type WorkspaceStoredRecord, type WorkspaceReadPlan,
+  type WorkspaceRecordKind,
+} from '../domain/workspaceAccess';
 
-export type WorkspaceRecordKind =
-  | 'customer'
-  | 'carrier'
-  | 'rate'
-  | 'rfq'
-  | 'quotation'
-  | 'shipment'
-  | 'invoice'
-  | 'task'
-  | 'chat_thread'
-  | 'chat_message'
-  | 'calendar_event'
-  | 'document'
-  | 'port'
-  | 'kpi_target'
-  | 'email'
-  | 'email_log'
-  | 'notification'
-  | 'notice';
+export { MAX_WORKSPACE_PAYLOAD_BYTES } from '../domain/workspaceAccess';
+export type { WorkspaceRecordKind } from '../domain/workspaceAccess';
+export const computeRecordDocId = workspaceDocId;
 
-export const WORKSPACE_COLLECTION_TO_KIND = {
-  customers: 'customer',
-  carriers: 'carrier',
-  rates: 'rate',
-  rfqs: 'rfq',
-  quotations: 'quotation',
-  shipments: 'shipment',
-  invoices: 'invoice',
-  tasks: 'task',
-  chatThreads: 'chat_thread',
-  chatMessages: 'chat_message',
-  calendarEvents: 'calendar_event',
-  documents: 'document',
-  ports: 'port',
-  kpiTargets: 'kpi_target',
-  emails: 'email',
-  notifications: 'notification',
-} as const satisfies Record<string, WorkspaceRecordKind>;
-
-export type SyncedStateKey = keyof typeof WORKSPACE_COLLECTION_TO_KIND;
+export { WORKSPACE_COLLECTION_TO_KIND } from '../domain/workspaceAccess';
+export type { SyncedStateKey } from '../domain/workspaceAccess';
 
 export interface WorkspaceRecordEnvelope {
   docId: string;
   kind: WorkspaceRecordKind;
   entityId: string;
+  /** Adapter keeps the existing state comparison API while Firestore stores an inspectable map. */
   payload: string;
   deleted: boolean;
   updatedBy: string;
   updatedByName?: string;
+  storage: WorkspaceStoredRecord;
 }
-
-export interface WorkspaceSyncActor {
-  uid: string;
-  name: string;
-  role: RoleId;
-  isAdmin?: boolean;
-}
-
+export interface WorkspaceSyncActor extends WorkspaceAccessActor {}
 export interface WorkspaceDiffEntry {
   kind: WorkspaceRecordKind;
   entityId: string;
   payload: string;
   deleted: boolean;
+  previous?: WorkspaceStoredRecord;
 }
-
-export const MAX_WORKSPACE_PAYLOAD_BYTES = 118000;
+export type WorkspaceSyncStatus = 'CONNECTED' | 'ERROR' | 'MIGRATION_REQUIRED';
+export interface WorkspaceSnapshotMeta { fromCache: boolean }
+export interface WorkspaceFlushResult {
+  written: number;
+  skipped: number;
+  acknowledged: Array<{ key: string; payload: string; deleted: boolean; storage: WorkspaceStoredRecord }>;
+  failed: Array<{ key: string; reason: 'FORBIDDEN' | 'INVALID' | 'CONFLICT' | 'NETWORK' }>;
+}
 export const MAX_QUOTE_TEMPLATE_PAYLOAD_BYTES = 178000;
-const MAX_BATCH_OPS = 300;
+// Five writes leave room for actor, owner, company policy and channel dependency rule reads.
+const MAX_BATCH_OPS = 5;
 
 function clampStr(val: string | undefined, max: number, fallback = ''): string {
-  const clean = (val ?? fallback).trim();
-  return clean.slice(0, max);
+  return (val ?? fallback).trim().slice(0, max);
 }
-
 function safeId(val: string, fallback = 'id_default'): string {
-  const cleaned = (val || '').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128);
-  return cleaned || fallback;
+  return (val || '').replace(/[^a-zA-Z0-9_\-]/g, '_').slice(0, 128) || fallback;
 }
-
-function shortHash(input: string): string {
-  let h = 2166136261;
-  for (let i = 0; i < input.length; i += 1) {
-    h ^= input.charCodeAt(i);
-    h = Math.imul(h, 16777619);
-  }
-  return (h >>> 0).toString(36).slice(0, 7);
-}
-
-export function computeRecordDocId(kind: WorkspaceRecordKind, entityId: string): string {
-  const raw = `${kind}__${(entityId || '').replace(/[^a-zA-Z0-9_\-]/g, '_')}`;
-  if (raw.length <= 128) return raw;
-  const hash = shortHash(`${kind}:${entityId}`);
-  return `${raw.slice(0, 120)}_${hash}`;
-}
-
 export function getEntityId(kind: WorkspaceRecordKind, item: unknown): string | null {
   if (!item || typeof item !== 'object') return null;
-  const obj = item as Record<string, unknown>;
-  if (kind === 'port') {
-    return typeof obj.code === 'string' && obj.code.trim() ? obj.code.trim() : null;
-  }
-  return typeof obj.id === 'string' && obj.id.trim() ? obj.id.trim() : null;
+  const value = (item as Record<string, unknown>)[kind === 'port' ? 'code' : 'id'];
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
 }
 
-/**
- * Mirrors firestore.rules `canWriteWorkspaceKind(k)` so client only submits writes allowed for caller's RBAC tier.
- */
-export function canRoleWriteWorkspaceKind(
-  role: RoleId | undefined,
-  isAdminFlag: boolean,
-  kind: WorkspaceRecordKind
-): boolean {
+export function canRoleWriteWorkspaceKind(role: RoleId | undefined, isAdminFlag: boolean, kind: WorkspaceRecordKind): boolean {
   if (isAdminFlag || role === 'super_admin') return true;
   if (!role) return false;
-  if (kind === 'rate' || kind === 'carrier' || kind === 'port') {
-    return role === 'pricing_ops';
-  }
-  if (kind === 'invoice') {
-    return role === 'executive_director' || role === 'finance_controller';
-  }
-  if (kind === 'kpi_target') {
-    return role === 'executive_director' || role === 'sales_manager' || role === 'finance_controller';
-  }
-  if (kind === 'customer' || kind === 'quotation') {
-    return role === 'executive_director' || role === 'sales_manager' || role === 'sales_executive';
-  }
+  if (['rate', 'carrier', 'port'].includes(kind)) return role === 'pricing_ops';
+  if (kind === 'invoice') return role === 'finance_controller';
+  if (kind === 'kpi_target') return ['executive_director', 'sales_manager', 'finance_controller'].includes(role);
+  if (kind === 'customer' || kind === 'quotation') return ['executive_director', 'sales_manager', 'sales_executive'].includes(role);
+  // Shipment creates (from an owned quote) and finance approval are further checked by Rules.
   return true;
 }
 
-/**
- * Serializes an operational record cleanly while stripping oversized base64 attachment blobs
- * so Firestore document limits and quota caps are never violated.
- */
 export function serializeWorkspaceItem(kind: WorkspaceRecordKind, item: unknown): string {
-  try {
-    return JSON.stringify(item, (key, value) => {
-      if (key === 'localDataBase64' && typeof value === 'string' && value.length > 4096) {
-        return undefined;
-      }
-      if (kind === 'chat_message' && key === 'deliveryStatus' && value === 'SENDING') {
-        return 'SENT';
-      }
-      return value;
-    });
-  } catch {
-    return '{}';
-  }
+  return JSON.stringify(item, (key, value) => {
+    if (key === 'localDataBase64' && typeof value === 'string' && value.length > 4096) return undefined;
+    if (kind === 'chat_message' && key === 'deliveryStatus' && value === 'SENDING') return 'SENT';
+    return value;
+  });
+}
+
+export function decodeWorkspaceEnvelope(docId: string, data: Record<string, unknown>): WorkspaceRecordEnvelope | null {
+  if (data.schemaVersion !== WORKSPACE_SCHEMA_VERSION || !isWorkspaceKind(data.kind)
+    || typeof data.entityId !== 'string' || !data.payload || typeof data.payload !== 'object'
+    || Array.isArray(data.payload) || !Number.isInteger(data.revision) || Number(data.revision) < 1) return null;
+  const payload = serializeWorkspaceItem(data.kind, data.payload);
+  if (getEntityId(data.kind, data.payload) !== data.entityId) return null;
+  return {
+    docId, kind: data.kind, entityId: data.entityId, payload, deleted: data.deleted === true,
+    updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
+    updatedByName: typeof data.updatedByName === 'string' ? data.updatedByName : undefined,
+    storage: data as unknown as WorkspaceStoredRecord,
+  };
+}
+
+function constraintsForPlan(plan: WorkspaceReadPlan): QueryConstraint[] {
+  const constraints: QueryConstraint[] = [where('schemaVersion', '==', WORKSPACE_SCHEMA_VERSION)];
+  const values = (field: string, list: string[]) => constraints.push(where(field, list.length === 1 ? '==' : 'in', list.length === 1 ? list[0] : list));
+  values('kind', plan.kinds);
+  if (plan.kinds.length === 1 && plan.kinds[0] === 'chat_thread') constraints.push(where('deleted', '==', false));
+  if (plan.ownerIds) values('ownerId', plan.ownerIds);
+  if (plan.visibility) values('visibility', plan.visibility);
+  if (plan.readerId) constraints.push(where('readerIds', 'array-contains', plan.readerId));
+  if (plan.departmentId) constraints.push(where('departmentId', '==', plan.departmentId));
+  if (plan.financeOnly !== undefined) constraints.push(where('financeOnly', '==', plan.financeOnly));
+  if (plan.channelIds) values('channelId', plan.channelIds);
+  return constraints;
 }
 
 export function subscribeWorkspaceRecords(
-  onData: (records: WorkspaceRecordEnvelope[]) => void,
-  onStatusChange?: (status: 'CONNECTED' | 'ERROR') => void
+  onData: (records: WorkspaceRecordEnvelope[], meta: WorkspaceSnapshotMeta) => void,
+  onStatusChange?: (status: WorkspaceSyncStatus) => void,
+  actor?: WorkspaceSyncActor,
+  users: UserAccount[] = [],
 ): Unsubscribe {
-  const path = 'workspace_records';
-  const q = query(collection(db, path), limit(800));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const rows: WorkspaceRecordEnvelope[] = [];
-      snap.forEach((d) => {
-        const data = d.data() as Record<string, unknown>;
-        if (
-          typeof data.kind === 'string' &&
-          typeof data.entityId === 'string' &&
-          typeof data.payload === 'string'
-        ) {
-          rows.push({
-            docId: d.id,
-            kind: data.kind as WorkspaceRecordKind,
-            entityId: data.entityId,
-            payload: data.payload,
-            deleted: Boolean(data.deleted),
-            updatedBy: typeof data.updatedBy === 'string' ? data.updatedBy : '',
-            updatedByName: typeof data.updatedByName === 'string' ? data.updatedByName : undefined,
-          });
-        }
-      });
-      onStatusChange?.('CONNECTED');
-      onData(rows);
-    },
-    (error) => {
-      onStatusChange?.('ERROR');
-      console.error('Firestore Error (workspace_records listen):', error);
-    }
-  );
-}
-
-export async function flushWorkspaceDiffs(
-  changes: WorkspaceDiffEntry[],
-  actor: WorkspaceSyncActor
-): Promise<{ written: number; skipped: number }> {
-  const allowed = changes.filter((c) => {
-    if (!canRoleWriteWorkspaceKind(actor.role, Boolean(actor.isAdmin), c.kind)) {
-      return false;
-    }
-    if (!c.entityId || c.entityId.length > 128) return false;
-    if (c.payload.length < 2 || c.payload.length > MAX_WORKSPACE_PAYLOAD_BYTES) {
-      console.warn(
-        `[workspaceCloudSync] Skipped oversized ${c.kind}:${c.entityId} (${c.payload.length} bytes)`
-      );
-      return false;
-    }
-    return true;
-  });
-
-  if (allowed.length === 0) {
-    return { written: 0, skipped: changes.length };
-  }
-
-  let written = 0;
-  for (let i = 0; i < allowed.length; i += MAX_BATCH_OPS) {
-    const chunk = allowed.slice(i, i + MAX_BATCH_OPS);
-    const batch = writeBatch(db);
-    for (const item of chunk) {
-      const docId = computeRecordDocId(item.kind, item.entityId);
-      const ref = doc(db, 'workspace_records', docId);
-      batch.set(ref, {
-        kind: item.kind,
-        entityId: clampStr(item.entityId, 128, docId),
-        payload: item.payload,
-        deleted: Boolean(item.deleted),
-        updatedBy: safeId(actor.uid),
-        updatedByName: clampStr(actor.name, 120, 'Staff'),
-        updatedAt: serverTimestamp(),
-      });
-    }
-    try {
-      await batch.commit();
-      written += chunk.length;
-    } catch (error) {
-      console.error('[workspaceCloudSync] Batch commit failed:', error);
-      // Fallback: write individually so one bad record doesn't block all others
-      for (const item of chunk) {
-        const docId = computeRecordDocId(item.kind, item.entityId);
-        try {
-          await setDoc(doc(db, 'workspace_records', docId), {
-            kind: item.kind,
-            entityId: clampStr(item.entityId, 128, docId),
-            payload: item.payload,
-            deleted: Boolean(item.deleted),
-            updatedBy: safeId(actor.uid),
-            updatedByName: clampStr(actor.name, 120, 'Staff'),
-            updatedAt: serverTimestamp(),
-          });
-          written += 1;
-        } catch (innerErr) {
-          console.warn(`[workspaceCloudSync] Skipped ${docId}:`, innerErr);
-        }
+  let stopped = false;
+  let failed = false;
+  const listeners = new Map<string, Unsubscribe>();
+  const rows = new Map<string, Map<string, WorkspaceRecordEnvelope>>();
+  const ready = new Map<string, boolean>();
+  const basePlans = actor ? buildWorkspaceReadPlans(actor, users) : [];
+  let messageKeys = new Set<string>();
+  let messageScope = '';
+  const allRecords = () => {
+    const result = new Map<string, WorkspaceRecordEnvelope>();
+    for (const group of rows.values()) for (const [id, row] of group) result.set(id, row);
+    return [...result.values()];
+  };
+  const emit = () => {
+    if (stopped || failed || basePlans.some((plan) => !ready.has(plan.key))) return;
+    const records = allRecords();
+    const threadIds = records.filter((row) => row.kind === 'chat_thread' && !row.deleted).map((row) => row.docId).sort();
+    const nextScope = threadIds.join('|');
+    if (nextScope !== messageScope) {
+      messageScope = nextScope;
+      for (const key of messageKeys) { listeners.get(key)?.(); listeners.delete(key); rows.delete(key); ready.delete(key); }
+      messageKeys = new Set();
+      for (let index = 0; index < threadIds.length; index += MAX_OWNER_QUERY_IDS) {
+        const ids = threadIds.slice(index, index + MAX_OWNER_QUERY_IDS);
+        const key = `messages:${ids.join(',')}`;
+        messageKeys.add(key);
+        attach({ key, kinds: ['chat_message'], channelIds: ids });
       }
     }
-  }
+    if ([...messageKeys].some((key) => !ready.has(key))) return;
+    const fromCache = [...ready.values()].some((confirmed) => !confirmed);
+    onData(allRecords(), { fromCache });
+    if (!fromCache) onStatusChange?.('CONNECTED');
+  };
+  const attach = (plan: WorkspaceReadPlan) => {
+    rows.set(plan.key, new Map());
+    const unsubscribe = onSnapshot(
+      query(collection(db, 'workspace_records'), ...constraintsForPlan(plan)),
+      { includeMetadataChanges: true },
+      (snapshot) => {
+        if (stopped || snapshot.metadata.hasPendingWrites) return;
+        const bucket = rows.get(plan.key);
+        if (!bucket) return;
+        // A previous snapshot may have been skipped while a local write was pending.
+        // Rebuild from the complete accepted snapshot so unchanged cached documents are not omitted.
+        bucket.clear();
+        snapshot.forEach((document) => {
+          const row = decodeWorkspaceEnvelope(document.id, document.data());
+          if (row) bucket.set(row.docId, row);
+        });
+        ready.set(plan.key, !snapshot.metadata.fromCache);
+        emit();
+      },
+      (error) => {
+        if (stopped) return;
+        failed = true;
+        onStatusChange?.('ERROR');
+        console.error('[workspaceCloudSync] Scoped listener failed:', error);
+      },
+    );
+    listeners.set(plan.key, unsubscribe);
+  };
+  void (async () => {
+    if (!actor) { onStatusChange?.('ERROR'); return; }
+    try {
+      const gate = await getDoc(doc(db, 'settings', 'workspace_sync'));
+      if (stopped) return;
+      if (!gate.exists() || gate.data().schemaVersion !== WORKSPACE_SCHEMA_VERSION || gate.data().migrationCompleted !== true) {
+        onStatusChange?.('MIGRATION_REQUIRED');
+        return;
+      }
+      // Complete scoped snapshots: no global limit(800) that silently drops older business records.
+      for (const plan of basePlans) attach(plan);
+    } catch (error) {
+      if (!stopped) onStatusChange?.('ERROR');
+      console.error('[workspaceCloudSync] Readiness check failed:', error);
+    }
+  })();
+  return () => { stopped = true; for (const unsubscribe of listeners.values()) unsubscribe(); };
+}
 
-  return { written, skipped: changes.length - written };
+export async function flushWorkspaceDiffs(changes: WorkspaceDiffEntry[], actor: WorkspaceSyncActor): Promise<WorkspaceFlushResult> {
+  const result: WorkspaceFlushResult = { written: 0, skipped: 0, acknowledged: [], failed: [] };
+  const valid: Array<{ item: WorkspaceDiffEntry; storage: WorkspaceStoredRecord }> = [];
+  for (const item of changes) {
+    const key = `${item.kind}::${item.entityId}`;
+    if (!canRoleWriteWorkspaceKind(actor.role, Boolean(actor.isAdmin), item.kind)) {
+      result.failed.push({ key, reason: 'FORBIDDEN' }); continue;
+    }
+    try {
+      valid.push({ item, storage: buildWorkspaceStoredRecord(item.kind, item.entityId, item.payload, actor, item.deleted, item.previous) });
+    } catch {
+      result.failed.push({ key, reason: 'INVALID' });
+    }
+  }
+  for (let offset = 0; offset < valid.length; offset += MAX_BATCH_OPS) {
+    const chunk = valid.slice(offset, offset + MAX_BATCH_OPS);
+    try {
+      const batch = writeBatch(db);
+      for (const { item, storage } of chunk) {
+        batch.set(doc(db, 'workspace_records', computeRecordDocId(item.kind, item.entityId)), { ...storage, updatedAt: serverTimestamp() });
+      }
+      await batch.commit();
+      for (const { item, storage } of chunk) {
+        result.acknowledged.push({ key: `${item.kind}::${item.entityId}`, payload: item.payload, deleted: item.deleted, storage });
+      }
+      result.written += chunk.length;
+    } catch (error) {
+      // Keep the batch atomic. A failed write is never marked synced or retried as partial individual writes.
+      const code = (error as { code?: string })?.code || '';
+      const reason = code.includes('permission-denied') ? 'FORBIDDEN' : code.includes('failed-precondition') ? 'CONFLICT' : 'NETWORK';
+      for (const { item } of chunk) result.failed.push({ key: `${item.kind}::${item.entityId}`, reason });
+      console.error('[workspaceCloudSync] Batch not acknowledged:', error);
+    }
+  }
+  result.skipped = changes.length - result.written;
+  return result;
 }
 
 export async function upsertSingleWorkspaceRecord(
-  kind: WorkspaceRecordKind,
-  entityId: string,
-  data: unknown,
-  actor: { uid: string; name: string },
-  deleted = false
+  kind: WorkspaceRecordKind, entityId: string, data: unknown,
+  actor: { uid: string; name: string; role?: RoleId; departmentId?: string }, deleted = false,
 ): Promise<void> {
   const docId = computeRecordDocId(kind, entityId);
   const payload = serializeWorkspaceItem(kind, data);
-  if (payload.length > MAX_WORKSPACE_PAYLOAD_BYTES) {
-    throw new Error('Dữ liệu quá lớn để lưu lên máy chủ (vượt quá 118KB).');
-  }
-  const path = `workspace_records/${docId}`;
+  parseWorkspacePayload(payload);
   try {
-    await setDoc(doc(db, 'workspace_records', docId), {
-      kind,
-      entityId: clampStr(entityId, 128, docId),
-      payload,
-      deleted,
-      updatedBy: safeId(actor.uid),
-      updatedByName: clampStr(actor.name, 120, 'Staff'),
-      updatedAt: serverTimestamp(),
+    await runTransaction(db, async (transaction) => {
+      const ref = doc(db, 'workspace_records', docId);
+      const snapshot = await transaction.get(ref);
+      const previous = snapshot.exists() ? decodeWorkspaceEnvelope(docId, snapshot.data())?.storage : undefined;
+      if (snapshot.exists() && !previous) throw new Error('Legacy record requires the approved v2 migration.');
+      const record = buildWorkspaceStoredRecord(kind, entityId, payload, {
+        ...actor, role: actor.role || 'sales_executive',
+      }, deleted, previous);
+      transaction.set(ref, { ...record, updatedAt: serverTimestamp() });
     });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+  } catch (error) { handleFirestoreError(error, OperationType.WRITE, `workspace_records/${docId}`); }
 }
 
 export function subscribeWorkspaceKind<T>(
-  kind: WorkspaceRecordKind,
-  onData: (items: T[]) => void,
-  maxDocs = 200
+  kind: WorkspaceRecordKind, onData: (items: T[]) => void, _maxDocs = 200,
+  actor?: WorkspaceAccessActor,
 ): Unsubscribe {
-  const q = query(collection(db, 'workspace_records'), where('kind', '==', kind), limit(maxDocs));
-  return onSnapshot(
-    q,
-    (snap) => {
-      const items: T[] = [];
-      snap.forEach((d) => {
-        const data = d.data() as Record<string, unknown>;
-        if (data.deleted === true || typeof data.payload !== 'string') return;
-        try {
-          items.push(JSON.parse(data.payload) as T);
-        } catch {
-          // ignore malformed payload
-        }
-      });
-      onData(items);
-    },
-    (error) => {
-      console.error(`Firestore Error (workspace_records:${kind}):`, error);
-    }
-  );
+  if (!actor) { console.error('[workspaceCloudSync] An authenticated actor is required for a scoped subscription.'); return () => {}; }
+  let stopped = false;
+  const unsubscribers: Unsubscribe[] = [];
+  const groups = new Map<string, Map<string, T>>();
+  const plans = buildWorkspaceReadPlans(actor, []).filter((plan) => plan.kinds.includes(kind)).map((plan) => ({ ...plan, kinds: [kind] }));
+  void (async () => {
+    try {
+      const gate = await getDoc(doc(db, 'settings', 'workspace_sync'));
+      if (stopped || !gate.exists() || gate.data().schemaVersion !== WORKSPACE_SCHEMA_VERSION || gate.data().migrationCompleted !== true) return;
+      for (const plan of plans) {
+        unsubscribers.push(onSnapshot(query(collection(db, 'workspace_records'), ...constraintsForPlan(plan)), (snapshot) => {
+          if (stopped || snapshot.metadata.hasPendingWrites) return;
+          const rows = new Map<string, T>();
+          snapshot.forEach((document) => {
+            const row = decodeWorkspaceEnvelope(document.id, document.data());
+            if (row && !row.deleted) rows.set(row.docId, JSON.parse(row.payload) as T);
+          });
+          groups.set(plan.key, rows);
+          if (groups.size !== plans.length) return;
+          const merged = new Map<string, T>();
+          for (const group of groups.values()) for (const [id, item] of group) merged.set(id, item);
+          onData([...merged.values()]);
+        }, (error) => console.error(`[workspaceCloudSync] ${kind} scoped subscription failed:`, error)));
+      }
+    } catch (error) { console.error(`[workspaceCloudSync] ${kind} readiness check failed:`, error); }
+  })();
+  return () => { stopped = true; unsubscribers.forEach((unsubscribe) => unsubscribe()); };
 }
 
 // --- /sailing_schedules (Shared Internal Sailing Schedule Bank) ---

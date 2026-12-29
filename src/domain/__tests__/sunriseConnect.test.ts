@@ -100,7 +100,7 @@ describe('Sunrise Connect — RBAC, Security, Deduplication & Workflow Guards', 
   });
 
   it('enforces server-side idempotency deduplication, policy delete, edit history, private attachment RBAC, and rate limiting', () => {
-    const store = new SunriseConnectStore();
+    const store = new SunriseConnectStore({ qaSeed: true });
 
     // Unauthorized post to private #finance-approvals must return 403
     const deniedPost = store.sendMessage(salesExec, {

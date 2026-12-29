@@ -44,15 +44,22 @@ export class SunriseConnectStore {
   private rateLimitMap = new Map<string, number[]>(); // userId -> timestamps ms
   private onlineUserIds = new Set<string>();
 
-  constructor() {
-    const seed = createInitialSeedState();
-    this.users = seed.users;
-    this.threads = seed.chatThreads || [];
-    this.messages = seed.chatMessages || [];
-    this.auditLogs = seed.auditLogs || [];
-    // Mark first seeded executive/ops accounts active initially until real heartbeats update
-    this.onlineUserIds.add('usr-ceo');
-    this.onlineUserIds.add('usr-ops');
+  constructor(options: { qaSeed?: boolean } = {}) {
+    // Cloud chat remains backed by the existing Firestore workspace sync. This
+    // optional SSE store is ephemeral; never load demo records in production.
+    const qaSeed = process.env.NODE_ENV !== 'production'
+      && (options.qaSeed === true || (process.env.ENABLE_QA_LOGIN === 'true' && Boolean(process.env.QA_DEMO_PASSWORD)));
+    const seed = qaSeed ? createInitialSeedState() : null;
+    this.users = seed?.users || [];
+    this.threads = seed?.chatThreads || [];
+    this.messages = seed?.chatMessages || [];
+    this.auditLogs = seed?.auditLogs || [];
+  }
+
+  upsertUser(user: UserAccount): void {
+    const index = this.users.findIndex((entry) => entry.id === user.id);
+    if (index < 0) this.users.push(user);
+    else this.users[index] = user;
   }
 
   getUsers(): UserAccount[] {
@@ -133,7 +140,7 @@ export class SunriseConnectStore {
       entityId,
       summary,
       severity,
-      ipAddress: '10.24.18.92',
+      ipAddress: 'not-recorded',
     });
     if (this.auditLogs.length > 250) {
       this.auditLogs = this.auditLogs.slice(0, 250);

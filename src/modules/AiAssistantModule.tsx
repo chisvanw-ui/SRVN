@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../lib/apiClient';
 import React, { useMemo, useState } from 'react';
 import { Sparkles, Send, ShieldAlert, Loader2, RefreshCw } from 'lucide-react';
 import { useOs } from '../store/OsContext';
@@ -140,7 +141,7 @@ export const AiAssistantModule: React.FC = () => {
     setLoading(true);
 
     try {
-      const res = await fetch('/api/ai/assist', {
+      const res = await authenticatedFetch('/api/ai/assist', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         body: JSON.stringify({ prompt: clean, context: groundedContext }),

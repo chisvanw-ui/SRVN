@@ -11,18 +11,23 @@ Produces:
      Full runnable source including src/assets/images/ and referenced files in
      public/assets/aistudio/.
 
-Never includes node_modules, dist, .git, .aistudio, real .env secrets,
-public/downloads (recursive), or unreferenced media recordings.
+Never includes build/test/emulator outputs, known credential/private-key files,
+real .env files, symlinks, public/downloads recursively, or unreferenced media.
+The public Firebase web config and package-lock.json remain in both archives.
 """
 
 from __future__ import annotations
 
+import json
 import os
+import re
+import stat
+import tempfile
+import time
 import zipfile
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parent.parent
-OUT_DIR = ROOT / "public" / "downloads"
 
 EXCLUDE_DIRS = {
     "node_modules",
@@ -31,7 +36,24 @@ EXCLUDE_DIRS = {
     "coverage",
     ".git",
     ".aistudio",
+    ".firebase",
+    ".cache",
+    "test-results",
+    "playwright-report",
     "__pycache__",
+    ".venv",
+    "venv",
+    ".ssh",
+    ".aws",
+    ".azure",
+    ".docker",
+    ".gnupg",
+    ".gcloud",
+    ".kube",
+    ".secrets",
+    "secrets",
+    ".credentials",
+    "credentials",
 }
 
 REFERENCED_AISTUDIO_FILES = {
@@ -40,22 +62,69 @@ REFERENCED_AISTUDIO_FILES = {
 }
 
 EXCLUDE_FILE_NAMES = {
-    ".DS_Store",
+    ".ds_store", ".envrc", ".npmrc", ".netrc", ".pypirc",
+    ".yarnrc", ".yarnrc.yml", ".git-credentials", ".htpasswd",
+    "id_rsa", "id_dsa", "id_ecdsa", "id_ed25519",
 }
+
+PRIVATE_KEY_SUFFIXES = {".pem", ".key", ".p12", ".pfx", ".p8", ".der", ".jks", ".keystore", ".pkcs8", ".ppk", ".gpg", ".pgp"}
+CREDENTIAL_CONFIG_SUFFIXES = {"", ".json", ".yaml", ".yml", ".toml", ".ini", ".conf", ".txt", ".xml", ".db", ".sqlite", ".sqlite3"}
+PRIVATE_KEY_MARKER = re.compile(rb"-----BEGIN (?:(?:[A-Z0-9 ]+ )?PRIVATE KEY|PGP PRIVATE KEY BLOCK)-----")
+CREDENTIAL_TYPES = {"service_account", "authorized_user", "external_account", "external_account_authorized_user", "impersonated_service_account"}
+ARCHIVES = (
+    ("sunrise-business-os-code-only.zip", True),
+    ("sunrise-business-os-full-source.zip", False),
+)
 
 
 def is_secret_env(rel_posix: str) -> bool:
-    name = os.path.basename(rel_posix)
+    name = os.path.basename(rel_posix).lower()
     if name == ".env.example":
         return False
-    return name == ".env" or name.startswith(".env.")
+    return name == ".env" or name.startswith(".env.") or name.endswith(".env")
+
+
+def is_credential_path(rel_posix: str) -> bool:
+    path = Path(rel_posix)
+    name = path.name.lower()
+    if name in EXCLUDE_FILE_NAMES or path.suffix.lower() in PRIVATE_KEY_SUFFIXES:
+        return True
+    compact_name = re.sub(r"[^a-z0-9]", "", path.stem.lower())
+    if path.suffix.lower() in CREDENTIAL_CONFIG_SUFFIXES:
+        return any(word in compact_name for word in ("serviceaccount", "credential", "privatekey", "secret"))
+    return False
+
+
+def contains_credentials(rel_posix: str, data: bytes) -> bool:
+    # Detect recognizable credentials even if the file has been renamed.
+    # This is a packaging safeguard, not a claim that arbitrary source is secret-free.
+    if PRIVATE_KEY_MARKER.search(data):
+        return True
+    if not rel_posix.lower().endswith(".json"):
+        return False
+    try:
+        value = json.loads(data)
+    except (ValueError, UnicodeDecodeError, RecursionError):
+        return False
+    pending = [value]
+    while pending:
+        item = pending.pop()
+        if isinstance(item, dict):
+            if isinstance(item.get("type"), str) and item["type"] in CREDENTIAL_TYPES:
+                return True
+            if any(item.get(key) for key in ("private_key", "refresh_token", "client_secret")):
+                return True
+            pending.extend(item.values())
+        elif isinstance(item, list):
+            pending.extend(item)
+    return False
 
 
 def should_include(rel_posix: str, code_only: bool) -> bool:
     parts = rel_posix.split("/")
-    if any(p in EXCLUDE_DIRS for p in parts):
+    if any(p.lower() in EXCLUDE_DIRS for p in parts):
         return False
-    if parts[-1] in EXCLUDE_FILE_NAMES or parts[-1].endswith(".log"):
+    if is_credential_path(rel_posix) or parts[-1].lower().endswith(".log"):
         return False
     if is_secret_env(rel_posix):
         return False
@@ -71,35 +140,104 @@ def should_include(rel_posix: str, code_only: bool) -> bool:
     return True
 
 
-def build_zip(filename: str, code_only: bool) -> tuple[Path, int, float]:
-    out_path = OUT_DIR / filename
+def read_regular_file(path: Path) -> tuple[bytes, os.stat_result]:
+    # os.walk does not follow directory symlinks; O_NOFOLLOW also protects the
+    # final component while reading a file on platforms that provide it.
+    if path.is_symlink() or not stat.S_ISREG(path.lstat().st_mode):
+        raise ValueError(f"Expected a regular, non-symlink file: {path.name}")
+    descriptor = os.open(path, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+    with os.fdopen(descriptor, "rb") as source:
+        info = os.fstat(source.fileno())
+        if not stat.S_ISREG(info.st_mode):
+            raise ValueError(f"Expected a regular file: {path.name}")
+        return source.read(), info
+
+
+def atomic_write(destination: Path, data: bytes) -> None:
+    if destination.is_symlink():
+        raise ValueError(f"Refusing a symlink output: {destination.name}")
+    descriptor, temporary_name = tempfile.mkstemp(prefix=".handoff-", suffix=".tmp", dir=destination.parent)
+    temporary = Path(temporary_name)
+    try:
+        with os.fdopen(descriptor, "wb") as output:
+            output.write(data)
+        temporary.chmod(0o644)
+        os.replace(temporary, destination)
+    finally:
+        temporary.unlink(missing_ok=True)
+
+
+def build_zip(root: Path, out_dir: Path, filename: str, code_only: bool) -> tuple[Path, int, float]:
+    out_path = out_dir / filename
+    if out_path.is_symlink():
+        raise ValueError(f"Refusing a symlink output: {filename}")
+    descriptor, temporary_name = tempfile.mkstemp(prefix=".handoff-", suffix=".tmp", dir=out_dir)
+    os.close(descriptor)
+    temporary = Path(temporary_name)
     count = 0
-    with zipfile.ZipFile(out_path, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
-        for dirpath, dirnames, filenames in os.walk(ROOT):
-            dirnames[:] = [d for d in sorted(dirnames) if d not in EXCLUDE_DIRS]
-            for fname in sorted(filenames):
-                full_path = Path(dirpath) / fname
-                rel_posix = full_path.relative_to(ROOT).as_posix()
-                if not should_include(rel_posix, code_only=code_only):
-                    continue
-                zf.write(full_path, arcname=f"sunrise-business-os/{rel_posix}")
-                count += 1
+    included: set[str] = set()
+    try:
+        with zipfile.ZipFile(temporary, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+            for dirpath, dirnames, filenames in os.walk(root, followlinks=False):
+                directory = Path(dirpath)
+                dirnames[:] = [
+                    name for name in sorted(dirnames)
+                    if name.lower() not in EXCLUDE_DIRS
+                    and not (directory / name).is_symlink()
+                    and (directory / name).relative_to(root).as_posix() != "public/downloads"
+                ]
+                for fname in sorted(filenames):
+                    full_path = directory / fname
+                    rel_posix = full_path.relative_to(root).as_posix()
+                    if not should_include(rel_posix, code_only) or full_path.is_symlink():
+                        continue
+                    if not stat.S_ISREG(full_path.lstat().st_mode):
+                        continue
+                    data, info = read_regular_file(full_path)
+                    if contains_credentials(rel_posix, data):
+                        continue
+                    stamp = time.localtime(info.st_mtime)[:6]
+                    if stamp[0] < 1980:
+                        stamp = (1980, 1, 1, 0, 0, 0)
+                    elif stamp[0] > 2107:
+                        stamp = (2107, 12, 31, 23, 59, 58)
+                    entry = zipfile.ZipInfo(f"sunrise-business-os/{rel_posix}", date_time=stamp)
+                    entry.create_system = 3
+                    entry.external_attr = (info.st_mode & 0xFFFF) << 16
+                    entry.compress_type = zipfile.ZIP_DEFLATED
+                    zf.writestr(entry, data)
+                    count += 1
+                    included.add(rel_posix)
+        if not {"package.json", "package-lock.json", "CHATGPT_HANDOFF.md"}.issubset(included):
+            raise ValueError("The source archive must include package.json, package-lock.json and CHATGPT_HANDOFF.md.")
+        temporary.chmod(0o644)
+        os.replace(temporary, out_path)
+    finally:
+        temporary.unlink(missing_ok=True)
     size_mb = out_path.stat().st_size / (1024 * 1024)
     return out_path, count, size_mb
 
 
-def main() -> None:
-    OUT_DIR.mkdir(parents=True, exist_ok=True)
-    # Also copy CHATGPT_HANDOFF.md into public/downloads for 1-click download
-    handoff_src = ROOT / "CHATGPT_HANDOFF.md"
-    if handoff_src.exists():
-        (OUT_DIR / "CHATGPT_HANDOFF.md").write_bytes(handoff_src.read_bytes())
+def build_archives(root: Path) -> list[tuple[Path, int, float]]:
+    root = root.absolute()
+    if root.is_symlink() or not root.is_dir():
+        raise ValueError("Source root must be a real directory.")
+    for relative in ("package.json", "package-lock.json", "CHATGPT_HANDOFF.md"):
+        read_regular_file(root / relative)
+    out_dir = root / "public" / "downloads"
+    if (root / "public").is_symlink() or out_dir.is_symlink():
+        raise ValueError("public/downloads must not resolve through a symlink.")
+    out_dir.mkdir(parents=True, exist_ok=True)
+    archives = [build_zip(root, out_dir, filename, code_only) for filename, code_only in ARCHIVES]
+    handoff, _ = read_regular_file(root / "CHATGPT_HANDOFF.md")
+    if contains_credentials("CHATGPT_HANDOFF.md", handoff):
+        raise ValueError("Refusing to publish credential material in CHATGPT_HANDOFF.md.")
+    atomic_write(out_dir / "CHATGPT_HANDOFF.md", handoff)
+    return archives
 
-    for fname, code_only in [
-        ("sunrise-business-os-code-only.zip", True),
-        ("sunrise-business-os-full-source.zip", False),
-    ]:
-        out_path, count, size_mb = build_zip(fname, code_only=code_only)
+
+def main() -> None:
+    for out_path, count, size_mb in build_archives(ROOT):
         print(f"Created {out_path.relative_to(ROOT)} | files={count} | size={size_mb:.2f} MB")
 
 

@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../lib/apiClient';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ArrowLeft,
@@ -521,7 +522,7 @@ export const WorkspaceChatPanel: React.FC<WorkspaceChatPanelProps> = ({
     setAiError(null);
     setAiSummary(null);
     try {
-      const res = await fetch('/api/connect/ai', {
+      const res = await authenticatedFetch('/api/connect/ai', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

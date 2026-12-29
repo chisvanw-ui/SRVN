@@ -1,3 +1,5 @@
+import { authenticatedFetch, getStoredDeliveryAttempt, clearStoredDeliveryAttempt, isCompleteEmailDelivery, type EmailDeliveryReceipt } from '../../lib/apiClient';
+import { auth } from '../../lib/firebase';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Check,
@@ -26,13 +28,16 @@ export interface QuoteEmailLogEntry {
   subject: string;
   sentAt: string;
   lang: EmailLang;
+  ownerId?: string;
+  deliveryMode?: 'SMTP' | 'MANUAL';
+  messageId?: string;
 }
 
 const EMAIL_LOG_STORAGE_KEY = 'sunrise_os_quote_emails_v1';
 
-function loadEmailLog(): QuoteEmailLogEntry[] {
+function loadEmailLog(userId: string): QuoteEmailLogEntry[] {
   try {
-    const raw = window.localStorage.getItem(EMAIL_LOG_STORAGE_KEY);
+    const raw = window.localStorage.getItem(`${EMAIL_LOG_STORAGE_KEY}:${userId}`);
     if (raw) {
       const parsed = JSON.parse(raw) as QuoteEmailLogEntry[];
       if (Array.isArray(parsed)) return parsed;
@@ -43,9 +48,9 @@ function loadEmailLog(): QuoteEmailLogEntry[] {
   return [];
 }
 
-function saveEmailLog(entries: QuoteEmailLogEntry[]) {
+function saveEmailLog(entries: QuoteEmailLogEntry[], userId: string) {
   try {
-    window.localStorage.setItem(EMAIL_LOG_STORAGE_KEY, JSON.stringify(entries.slice(0, 100)));
+    window.localStorage.setItem(`${EMAIL_LOG_STORAGE_KEY}:${userId}`, JSON.stringify(entries.slice(0, 100)));
   } catch {
     // ignore quota errors
   }
@@ -89,7 +94,7 @@ ${company.companyName} trân trọng gửi đến Quý khách báo giá dịch v
 • Tuyến vận chuyển: ${opt.pol} → ${opt.pod} (${quote.mode} · ${quote.incoterm})
 • Hãng tàu / Hãng bay: ${opt.carrierName} (${opt.transitDays} ngày)
 • Free time: ${opt.freeTime}
-• Chi tiết giá bán (chưa bao gồm giá vốn nội bộ):
+• Chi tiết cước và phụ phí:
 ${chargeLinesText}
 
 • Tổng giá trị (Net Selling): $${fin.netSellUsd.toLocaleString()} USD
@@ -118,7 +123,7 @@ ${chargeLinesText}
 • Total Net Selling: $${fin.netSellUsd.toLocaleString()} USD
 • Valid Until: ${quote.validUntil}${quote.validityNote ? `\n• Validity Note: ${quote.validityNote}` : ''}${quote.paymentTerms ? `\n• Payment Terms: ${quote.paymentTerms}` : ''}${quote.notes ? `\n\nNotes:\n${quote.notes}` : ''}
 
-(Attachment: ${pdfFile})
+(Suggested PDF to attach: ${pdfFile})
 
 Best regards,
 ${sigLines}`,
@@ -140,7 +145,7 @@ ${chargeLinesText}
 • Total Net Selling / Tổng giá bán: $${fin.netSellUsd.toLocaleString()} USD
 • Valid Until / Hiệu lực: ${quote.validUntil}${quote.validityNote ? `\n• Validity Note: ${quote.validityNote}` : ''}${quote.paymentTerms ? `\n• Payment Terms / Thanh toán: ${quote.paymentTerms}` : ''}${quote.notes ? `\n\nNotes / Ghi chú:\n${quote.notes}` : ''}
 
-(Attachment / File PDF đính kèm: ${pdfFile})
+(Suggested PDF / PDF cần chọn đính kèm: ${pdfFile})
 
 Trân trọng / Best regards,
 ${sigLines}`,
@@ -176,8 +181,31 @@ export const QuoteEmailModal: React.FC<QuoteEmailModalProps> = ({
   const [subject, setSubject] = useState('');
   const [body, setBody] = useState('');
   const [copied, setCopied] = useState(false);
+  const [sending, setSending] = useState(false);
+  const [attachment, setAttachment] = useState<{ quoteId: string; filename: string; contentBase64: string; contentType: string } | null>(null);
+  const [attachmentLoading, setAttachmentLoading] = useState(false);
+  const attachmentLoadingRef = useRef(false);
+  const sendingRef = useRef(false);
+  const mountedRef = useRef(false);
+  const actorIdentityRef = useRef(currentUser.id);
+  actorIdentityRef.current = currentUser.id;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
+  const attachmentGenerationRef = useRef(0);
+  const quoteIdentityRef = useRef(quote.id);
+  quoteIdentityRef.current = quote.id;
+  useEffect(() => {
+    attachmentGenerationRef.current += 1;
+    attachmentLoadingRef.current = false;
+    setAttachmentLoading(false);
+    setAttachment(null);
+    setBccEmail('');
+  }, [quote.id]);
+  useEffect(() => () => { attachmentGenerationRef.current += 1; }, []);
   const [logEntries, setLogEntries] = useState<QuoteEmailLogEntry[]>(() =>
-    typeof window !== 'undefined' ? loadEmailLog() : []
+    typeof window !== 'undefined' ? loadEmailLog(currentUser.id) : []
   );
 
   // Sync quote email logs across all 15 staff devices via Firestore
@@ -187,23 +215,13 @@ export const QuoteEmailModal: React.FC<QuoteEmailModalProps> = ({
     const unsubscribe = subscribeWorkspaceKind<QuoteEmailLogEntry>(
       'email_log',
       (cloudLogs) => {
-        if (cloudLogs.length === 0 && !migratedLogsRef.current) {
-          migratedLogsRef.current = true;
-          const localSeed = loadEmailLog().slice(0, 30);
-          localSeed.forEach((entry) => {
-            void upsertSingleWorkspaceRecord('email_log', entry.id, entry, {
-              uid: currentUser.id,
-              name: currentUser.name,
-            }).catch(() => {});
-          });
-          return;
-        }
         migratedLogsRef.current = true;
         const sorted = [...cloudLogs].sort((a, b) => (b.sentAt || '').localeCompare(a.sentAt || ''));
         setLogEntries(sorted);
-        saveEmailLog(sorted);
+        saveEmailLog(sorted, currentUser.id);
       },
-      150
+      150,
+      { uid: currentUser.id, name: currentUser.name, role: currentUser.role, departmentId: currentUser.departmentId }
     );
     return () => unsubscribe();
   }, [cloudAuthActive, currentUser?.id, currentUser?.name]);
@@ -233,9 +251,12 @@ export const QuoteEmailModal: React.FC<QuoteEmailModalProps> = ({
     return `mailto:${encodeURIComponent(toEmail.trim())}?${queryStr}`;
   }, [bccEmail, body, ccEmail, subject, toEmail]);
 
-  const recordLog = () => {
+  const recordLog = (deliveryMode: 'SMTP' | 'MANUAL' = 'MANUAL', messageId?: string) => {
     const entry: QuoteEmailLogEntry = {
-      id: `mail-${Date.now()}`,
+      id: `mail-${crypto.randomUUID()}`,
+      ownerId: currentUser.id,
+      deliveryMode,
+      ...(messageId ? { messageId } : {}),
       quoteId: quote.id,
       to: toEmail.trim() || quote.customerName,
       cc: ccEmail.trim() || undefined,
@@ -246,11 +267,13 @@ export const QuoteEmailModal: React.FC<QuoteEmailModalProps> = ({
     };
     const next = [entry, ...logEntries].slice(0, 100);
     setLogEntries(next);
-    saveEmailLog(next);
+    saveEmailLog(next, currentUser.id);
     if (cloudAuthActive && currentUser?.id) {
       void upsertSingleWorkspaceRecord('email_log', entry.id, entry, {
         uid: currentUser.id,
         name: currentUser.name,
+        role: currentUser.role,
+        departmentId: currentUser.departmentId,
       }).catch((err) => console.error('Failed to sync quote email log:', err));
     }
   };
@@ -264,6 +287,101 @@ export const QuoteEmailModal: React.FC<QuoteEmailModalProps> = ({
       window.setTimeout(() => setCopied(false), 1800);
     } catch {
       onNotify(lang === 'vi' ? 'Không thể sao chép tự động — hãy chọn văn bản và Ctrl+C' : 'Copy unavailable — please select text manually', 'warning');
+    }
+  };
+
+  const handleAttachment = async (event: React.ChangeEvent<HTMLInputElement>) => {
+    const file = event.target.files?.[0];
+    event.target.value = '';
+    if (!file) return;
+    const generation = ++attachmentGenerationRef.current;
+    const sourceQuoteId = quote.id;
+    const isCurrentAttachment = () => mountedRef.current && attachmentGenerationRef.current === generation && quoteIdentityRef.current === sourceQuoteId;
+    attachmentLoadingRef.current = true;
+    setAttachmentLoading(true);
+    setAttachment(null);
+    try {
+      if (!file.name.toLowerCase().endsWith('.pdf') || file.size > 8 * 1024 * 1024) {
+        throw new Error(lang === 'vi' ? 'Chọn file PDF tối đa 8 MB.' : 'Choose a PDF up to 8 MB.');
+      }
+      const signature = new TextDecoder().decode(await file.slice(0, 5).arrayBuffer());
+      if (!isCurrentAttachment()) return;
+      if (!signature.startsWith('%PDF-')) {
+        throw new Error(lang === 'vi' ? 'Tệp không có định dạng PDF hợp lệ.' : 'This file is not a valid PDF.');
+      }
+      const contentBase64 = await new Promise<string>((resolve, reject) => {
+        const reader = new FileReader();
+        reader.onerror = () => reject(new Error(lang === 'vi' ? 'Không đọc được file PDF.' : 'Unable to read the PDF.'));
+        reader.onload = () => resolve(String(reader.result).split(',')[1]);
+        reader.readAsDataURL(file);
+      });
+      if (!isCurrentAttachment()) return;
+      setAttachment({ quoteId: sourceQuoteId, filename: file.name, contentBase64, contentType: 'application/pdf' });
+    } catch (error) {
+      if (isCurrentAttachment()) onNotify(error instanceof Error ? error.message : 'Unable to read the PDF.', 'error');
+    } finally {
+      if (isCurrentAttachment()) {
+        attachmentLoadingRef.current = false;
+        setAttachmentLoading(false);
+      }
+    }
+  };
+
+  const handleSendSmtp = async () => {
+    if (sendingRef.current || attachmentLoadingRef.current) return;
+    if (!toEmail.trim() || !subject.trim() || !body.trim()) {
+      onNotify(lang === 'vi' ? 'Nhập người nhận, tiêu đề và nội dung trước khi gửi.' : 'Complete recipients, subject and message first.', 'warning');
+      return;
+    }
+    const sessionUser = auth.currentUser;
+    const actorId = currentUser.id;
+    const sourceQuoteId = quote.id;
+    const isCurrentRequest = () => mountedRef.current && actorIdentityRef.current === actorId &&
+      quoteIdentityRef.current === sourceQuoteId && sessionUser !== null && auth.currentUser === sessionUser && sessionUser.uid === actorId;
+    if (!isCurrentRequest()) return;
+    const attached = attachment?.quoteId === sourceQuoteId ? attachment : null;
+    const payload = {
+      to: toEmail.split(/[,;\s]+/).filter(Boolean), cc: ccEmail.split(/[,;\s]+/).filter(Boolean),
+      bcc: bccEmail.split(/[,;\s]+/).filter(Boolean), replyTo: currentUser.email,
+      subject: subject.trim(), body: body.trim(), confirmed: true,
+      attachments: attached ? [{ filename: attached.filename, contentBase64: attached.contentBase64, contentType: attached.contentType }] : [],
+    };
+    const deliveryStorageKey = `sunrise_quote_delivery:${actorId}:${sourceQuoteId}`;
+    sendingRef.current = true;
+    setSending(true);
+    try {
+      const attempt = await getStoredDeliveryAttempt(deliveryStorageKey, payload);
+      if (!isCurrentRequest()) return;
+      const response = await authenticatedFetch('/api/email/send', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': attempt.key },
+        body: JSON.stringify(payload),
+      });
+      const result = await response.json() as EmailDeliveryReceipt;
+      if (!isCurrentRequest()) return;
+      if (!response.ok || !result.ok) throw new Error(result.error || 'SMTP has not confirmed delivery.');
+      if (!result.messageId || !logEntries.some((entry) => entry.messageId === result.messageId)) recordLog('SMTP', result.messageId);
+      const rejected = result.rejected || [];
+      const complete = isCompleteEmailDelivery(result, [...payload.to, ...payload.cc, ...payload.bcc]);
+      if (complete) {
+        onMarkSent();
+        clearStoredDeliveryAttempt(deliveryStorageKey, attempt);
+        onNotify(lang === 'vi' ? 'Máy chủ SMTP đã nhận email báo giá.' : 'SMTP server accepted the quotation email.', 'success');
+        onClose();
+      } else {
+        // Keep the key: repeating this unchanged form reads the same receipt.
+        onNotify(lang === 'vi'
+          ? `SMTP chưa chấp nhận đầy đủ người nhận${rejected.length ? `: ${rejected.join(', ')}` : ''}. Chỉ sửa người nhận để gửi mới tới các địa chỉ chưa nhận.`
+          : `SMTP did not accept every recipient${rejected.length ? `: ${rejected.join(', ')}` : ''}. Change recipients to send a new message only to those not accepted.`, 'warning');
+      }
+    } catch (error) {
+      if (!isCurrentRequest()) return;
+      onNotify(lang === 'vi'
+        ? `Chưa xác nhận gửi. Nội dung được giữ lại; thử lại tại đây để kiểm tra cùng yêu cầu. ${error instanceof Error ? error.message : ''}`
+        : `Delivery unconfirmed. Keep this draft and retry here with the same request. ${error instanceof Error ? error.message : ''}`, 'warning');
+    } finally {
+      sendingRef.current = false;
+      if (mountedRef.current) setSending(false);
     }
   };
 
@@ -420,9 +538,6 @@ export const QuoteEmailModal: React.FC<QuoteEmailModalProps> = ({
             </SecondaryButton>
             <a
               href={mailtoHref}
-              onClick={() => {
-                if (toEmail.trim()) recordLog();
-              }}
               className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-300 dark:border-slate-700 bg-white dark:bg-slate-900 px-3 py-1.5 text-xs font-semibold text-slate-700 dark:text-slate-200 hover:bg-slate-100 dark:hover:bg-slate-800 transition"
             >
               <ExternalLink className="w-3.5 h-3.5" />
@@ -435,9 +550,22 @@ export const QuoteEmailModal: React.FC<QuoteEmailModalProps> = ({
             </SecondaryButton>
             <PrimaryButton size="sm" onClick={handleConfirmSent}>
               <Send className="w-3.5 h-3.5" />
-              {lang === 'vi' ? 'Đánh dấu đã gửi' : 'Log & Mark Sent'}
+              {lang === 'vi' ? 'Xác nhận đã gửi bằng Mail' : 'Confirm sent in Mail app'}
             </PrimaryButton>
           </div>
+        </div>
+
+        <div className="flex flex-wrap items-center gap-3 rounded-xl border border-slate-200 p-3 dark:border-slate-700">
+          <label className="cursor-pointer text-xs font-semibold">
+            {lang === 'vi' ? 'Đính kèm PDF (tối đa 8 MB)' : 'Attach PDF (up to 8 MB)'}
+            <input type="file" accept="application/pdf,.pdf" onChange={handleAttachment} disabled={sending || attachmentLoading} className="block mt-1 max-w-full" />
+          </label>
+          {attachment?.quoteId === quote.id && <button type="button" disabled={sending} onClick={() => { attachmentGenerationRef.current += 1; setAttachment(null); }} className="text-xs text-rose-600">{attachment.filename} ×</button>}
+          <PrimaryButton size="sm" disabled={sending || attachmentLoading} onClick={handleSendSmtp}>
+            <Send className="w-3.5 h-3.5" />
+            {attachmentLoading ? (lang === 'vi' ? 'Đang đọc PDF…' : 'Reading PDF…') : sending ? (lang === 'vi' ? 'Đang gửi…' : 'Sending…') : (lang === 'vi' ? 'Gửi qua SMTP' : 'Send via SMTP')}
+          </PrimaryButton>
+          <span className="text-xs text-slate-500">{lang === 'vi' ? 'PDF chỉ được đính kèm khi đã chọn tệp ở trên.' : 'Only the PDF selected above will be attached.'}</span>
         </div>
 
         {/* Per-quotation email history */}
@@ -459,7 +587,7 @@ export const QuoteEmailModal: React.FC<QuoteEmailModalProps> = ({
                     <span className="truncate">· {entry.subject}</span>
                   </span>
                   <span className="font-mono shrink-0 text-[10px]">
-                    {entry.sentAt.slice(0, 16).replace('T', ' ')}
+                    {entry.deliveryMode === 'SMTP' ? 'SMTP · ' : (lang === 'vi' ? 'Thủ công · ' : 'Manual · ')}{entry.sentAt.slice(0, 16).replace('T', ' ')}
                   </span>
                 </div>
               ))}

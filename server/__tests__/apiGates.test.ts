@@ -1,0 +1,47 @@
+import { afterAll, beforeAll, describe, expect, it } from 'vitest';
+import type { Server } from 'node:http';
+import { createApp } from '../../server.ts';
+
+let server: Server;
+let origin = '';
+beforeAll(async () => {
+  const app = await createApp({ serveFrontend: false });
+  server = app.listen(0, '127.0.0.1');
+  await new Promise<void>((resolve) => server.once('listening', resolve));
+  const address = server.address();
+  if (!address || typeof address === 'string') throw new Error('No test server address');
+  origin = `http://127.0.0.1:${address.port}`;
+});
+afterAll(async () => { if (server) await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve())); });
+
+describe('Express route authentication gates (no external services)', () => {
+  it.each([
+    ['POST', '/api/ai/assist'], ['POST', '/api/ai/parse-pricing-message'], ['POST', '/api/ai/parse-quote-file'],
+    ['GET', '/api/schedules/status'], ['POST', '/api/schedules/search'], ['POST', '/api/tracking/vessel'], ['POST', '/api/tracking/cargo'],
+    ['GET', '/api/email/status'], ['POST', '/api/email/send'], ['GET', '/api/email/deliveries/test-key-12345678'],
+    ['POST', '/api/invites/inv_test/send'], ['GET', '/api/connect/state'], ['GET', '/api/connect/stream'], ['POST', '/api/connect/ai'],
+  ])('%s %s rejects anonymous requests before provider work', async (method, path) => {
+    const response = await fetch(`${origin}${path}`, { method, ...(method === 'POST' ? { headers: { 'Content-Type': 'application/json' }, body: '{}' } : {}) });
+    expect(response.status).toBe(401);
+  });
+
+  it.each(['/api/auth/login', '/api/auth/preview-token'])('disables implicit QA access: %s', async (path) => {
+    const response = await fetch(`${origin}${path}`, { method: 'POST', headers: { 'Content-Type': 'application/json' }, body: '{}' });
+    expect(response.status).toBe(403);
+  });
+
+  it('keeps health checks available without returning environment values', async () => {
+    const response = await fetch(`${origin}/api/health`);
+    expect(response.status).toBe(200);
+    expect(await response.json()).toMatchObject({ status: 'ok', service: 'sunrise-business-os' });
+  });
+
+  it('returns JSON 404 for unknown APIs and prevents caching API responses', async () => {
+    const missing = await fetch(`${origin}/api/unknown-endpoint`);
+    expect(missing.status).toBe(404);
+    expect(await missing.json()).toEqual({ error: 'API endpoint not found.' });
+    expect(missing.headers.get('cache-control')).toBe('no-store');
+    const protectedResponse = await fetch(`${origin}/api/email/status`);
+    expect(protectedResponse.headers.get('cache-control')).toBe('no-store');
+  });
+});

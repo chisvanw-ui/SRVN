@@ -1,0 +1,52 @@
+name: Sunrise quality gates
+
+on:
+  pull_request:
+  push:
+    branches: [main, 'work/**']
+
+permissions:
+  contents: read
+
+concurrency:
+  group: sunrise-quality-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    env:
+      CI: 'true'
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-node@v7
+        with:
+          node-version: '24'
+          cache: npm
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '25'
+      - run: npm ci
+      - run: npm run lint
+      - run: npm test
+      - run: npm run lint:rules
+      - run: npm run test:rules
+      - run: npx playwright install --with-deps chromium
+      - run: npm run test:browser
+      - run: python3 scripts/package-handoff.py
+      - run: npm run build
+      - run: npm run test:production
+
+  container:
+    needs: verify
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - run: docker build --tag sunrise-os:ci .

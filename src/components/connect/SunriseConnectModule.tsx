@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../lib/apiClient';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -705,15 +706,7 @@ export const SunriseConnectModule: React.FC<SunriseConnectModuleProps> = ({ embe
     setAiLoading(true);
     setAiError(null);
     try {
-      if (!state.sessionToken || !state.sessionToken.includes('.')) {
-        setAiError(
-          lang === 'vi'
-            ? 'Phiên xác thực máy chủ chưa sẵn sàng. Vui lòng đợi giây lát hoặc đăng nhập lại.'
-            : 'Authenticated server session token is not ready yet.'
-        );
-        return;
-      }
-      const res = await fetch('/api/connect/ai', {
+      const res = await authenticatedFetch('/api/connect/ai', {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',

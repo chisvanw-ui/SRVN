@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../lib/apiClient';
 import React, { useEffect, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -474,7 +475,7 @@ export const AiPricingParserPanel: React.FC<AiPricingParserPanelProps> = ({
     const clientStart = Date.now();
     try {
       const payload = await readFilePayload(selectedFile);
-      const res = await fetch('/api/ai/parse-quote-file', {
+      const res = await authenticatedFetch('/api/ai/parse-quote-file', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -550,7 +551,7 @@ export const AiPricingParserPanel: React.FC<AiPricingParserPanelProps> = ({
 
     const clientStart = Date.now();
     try {
-      const res = await fetch('/api/ai/parse-pricing-message', {
+      const res = await authenticatedFetch('/api/ai/parse-pricing-message', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,

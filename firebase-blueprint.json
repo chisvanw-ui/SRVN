@@ -184,6 +184,7 @@
         "invitedByName": { "type": "string", "maxLength": 120 },
         "note": { "type": "string", "maxLength": 400 },
         "acceptedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "acceptedAt": { "type": "string", "format": "date-time" },
         "expiresAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -247,7 +248,7 @@
     },
     "WorkspaceRecord": {
       "title": "WorkspaceRecord",
-      "description": "Unified real-time operational record envelope synced across all 15 staff devices with role-based write checks and soft-delete tombstones.",
+      "description": "Version 2 operational envelope. Payload is a structured map so Security Rules validate canonical ownership, approval transitions and channel membership. Legacy string payloads require reviewed offline migration.",
       "type": "object",
       "properties": {
         "kind": {
@@ -273,14 +274,191 @@
             "notice"
           ]
         },
-        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "payload": { "type": "string", "minLength": 2, "maxLength": 120000 },
-        "deleted": { "type": "boolean" },
-        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "updatedByName": { "type": "string", "maxLength": 120 },
-        "updatedAt": { "type": "string", "format": "date-time" }
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "payload": {
+          "type": "object",
+          "maxProperties": 80,
+          "description": "Full business object; id (or code for port) matches entityId. Client serializes at most 118000 UTF-8 bytes."
+        },
+        "deleted": {
+          "type": "boolean"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "const": 2
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Create at 1; every update increments exactly once, rejecting stale writes."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "departmentId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "readerIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "maxItems": 50
+        },
+        "channelId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "visibility": {
+          "type": "string",
+          "enum": [
+            "COMPANY",
+            "COMMERCIAL",
+            "PERSONAL",
+            "FINANCE",
+            "DM",
+            "PRIVATE",
+            "CHANNEL",
+            "PUBLIC_TEAM",
+            "DEPARTMENT",
+            "FINANCE_ONLY",
+            "CONFIDENTIAL"
+          ]
+        },
+        "financeOnly": {
+          "type": "boolean"
+        }
       },
-      "required": ["kind", "entityId", "payload", "deleted", "updatedBy", "updatedAt"]
+      "required": [
+        "schemaVersion",
+        "kind",
+        "entityId",
+        "payload",
+        "deleted",
+        "revision",
+        "ownerId",
+        "departmentId",
+        "readerIds",
+        "channelId",
+        "visibility",
+        "financeOnly",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceSyncReadiness": {
+      "title": "WorkspaceSyncReadiness",
+      "description": "Admin-controlled readiness marker, enabled only after the reviewed v2 migration. Clients never auto-initialize it.",
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "type": "integer",
+          "const": 2
+        },
+        "migrationCompleted": {
+          "type": "boolean"
+        },
+        "updatedBy": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "migrationCompleted",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "EmailDelivery": {
+      "title": "EmailDelivery",
+      "description": "Server-only SMTP idempotency/delivery ledger. Client reads and writes denied.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "WORKSPACE",
+            "INVITE"
+          ]
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "PENDING",
+            "SENT",
+            "FAILED",
+            "UNKNOWN"
+          ]
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "accepted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rejected": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "errorCode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ownerId",
+        "kind",
+        "fingerprint",
+        "status",
+        "attempts",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
@@ -329,8 +507,22 @@
       "description": "Shared custom quotation PDF layout templates."
     },
     "/workspace_records/{recordId}": {
-      "schema": { "$ref": "#/entities/WorkspaceRecord" },
-      "description": "Unified real-time ERP operational records synced across all active staff devices."
+      "schema": {
+        "$ref": "#/entities/WorkspaceRecord"
+      },
+      "description": "Version 2 structured ERP records with owner/team authorization and revisioned writes."
+    },
+    "/settings/workspace_sync": {
+      "schema": {
+        "$ref": "#/entities/WorkspaceSyncReadiness"
+      },
+      "description": "Explicit readiness gate for workspace_records v2. Missing/false keeps application sync closed."
+    },
+    "/email_deliveries/{deliveryId}": {
+      "schema": {
+        "$ref": "#/entities/EmailDelivery"
+      },
+      "description": "Trusted backend only. Never synchronized into the client workspace."
     }
   }
 }

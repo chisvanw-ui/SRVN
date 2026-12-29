@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../lib/apiClient';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -411,7 +412,7 @@ export const TrackingHubPanel: React.FC<TrackingHubPanelProps> = ({
     setShowVesselSources(false);
 
     try {
-      const res = await fetch('/api/tracking/vessel', {
+      const res = await authenticatedFetch('/api/tracking/vessel', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -456,7 +457,7 @@ export const TrackingHubPanel: React.FC<TrackingHubPanelProps> = ({
     setShowCargoSources(false);
 
     try {
-      const res = await fetch('/api/tracking/cargo', {
+      const res = await authenticatedFetch('/api/tracking/cargo', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,

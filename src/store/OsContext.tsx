@@ -41,6 +41,8 @@ import {
   canAssignManager,
   canReassignCustomerOwner,
   hasPermission,
+  getManagedSalesTeamIds,
+  isValidManagerRole,
 } from '../domain/rbac';
 import {
   buildShipmentFromQuotation,
@@ -58,7 +60,7 @@ import {
 } from '../domain/connectEngine';
 import {
   assignUserManagerInCloud,
-  listWorkspaceUsers,
+  subscribeWorkspaceUsers,
   loadCompanySettingsFromCloud,
   saveCompanySettingsToCloud,
 } from '../lib/cloudStore';
@@ -74,6 +76,8 @@ import {
   type WorkspaceRecordEnvelope,
   type WorkspaceRecordKind,
 } from '../lib/workspaceCloudSync';
+import { clearCloudProjection, prepareCloudSession, reconcileWorkspaceItems, type ProjectionRecord } from '../domain/workspaceProjection';
+import { preserveCloudRecovery, getCloudRecovery, cloudRecoveryWarning } from '../domain/cloudRecovery';
 
 const STORAGE_KEY = 'sunrise_business_os_state_v19_clean';
 const UI_PREF_KEY = 'sunrise_business_os_ui_prefs';
@@ -149,6 +153,7 @@ interface OsContextValue {
   syncPendingCount: number;
   beginSync: () => () => void;
   cloudAuthActive: boolean;
+  cloudSyncIssue: string | null;
   // Auth & Workspace actions
   switchUserById: (userId: string) => void;
   signOut: () => void;
@@ -420,6 +425,26 @@ function loadUiPrefs(): UiPrefs {
   return { lang: 'vi', theme: 'light', season: 'default', highContrast: false, reducedMotion: false };
 }
 
+
+function collectPendingCloudDrafts(state: BusinessOsState, confirmed: Map<string, WorkspaceRecordEnvelope>): WorkspaceDiffEntry[] {
+  const drafts: WorkspaceDiffEntry[] = [];
+  const seen = new Set<string>();
+  for (const [key, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [SyncedStateKey, WorkspaceRecordKind][]) {
+    for (const item of (Array.isArray(state[key]) ? state[key] : []) as unknown[]) {
+      const id = getEntityId(kind, item);
+      if (!id) continue;
+      const identity = `${kind}::${id}`; seen.add(identity);
+      const payload = serializeWorkspaceItem(kind, item);
+      const old = confirmed.get(identity);
+      if (!old || old.payload !== payload || old.deleted) drafts.push({ kind, entityId: id, payload, deleted: false, previous: old?.storage });
+    }
+  }
+  for (const [identity, old] of confirmed) if (!old.deleted && !seen.has(identity)) {
+    drafts.push({ kind: old.kind, entityId: old.entityId, payload: old.payload, deleted: true, previous: old.storage });
+  }
+  return drafts;
+}
+
 export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, setState] = useState<BusinessOsState>(loadInitialState);
   const [activeModule, setActiveModule] = useState<ModuleId>('dashboard');
@@ -442,6 +467,15 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
   const [typingByThread, setTypingByThread] = useState<Record<string, string[]>>({});
   const [cloudAuthActive, setCloudAuthActive] = useState(false);
+  const [cloudSyncIssue, setCloudSyncIssue] = useState<string | null>(null);
+  const [cloudSyncRetry, setCloudSyncRetry] = useState(0);
+  const [cloudReadRetry, setCloudReadRetry] = useState(0);
+  const cloudReadRetryCountRef = useRef(0);
+  const cloudConfirmedRef = useRef<Map<string, WorkspaceRecordEnvelope>>(new Map());
+  const cloudUploadInFlightRef = useRef(false);
+  const cloudGenerationRef = useRef(0);
+  const cloudRetryCountRef = useRef(0);
+  const cloudRetryTimerRef = useRef<number | null>(null);
   const tokenRef = useRef<string | null>(null);
   tokenRef.current = cloudAuthActive ? null : state.sessionToken;
   const cloudAuthActiveRef = useRef(false);
@@ -468,18 +502,20 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   // Persist business data (excluding sensitive in-memory sessionToken and raw attachment blobs)
   useEffect(() => {
+    if (!state.isAuthenticated) return;
     try {
       const { sessionToken: _omitted, ...persistable } = state;
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...persistable, sessionToken: null }));
+      const key = cloudAuthActive ? `${STORAGE_KEY}:cloud:${state.currentUserId}` : STORAGE_KEY;
+      localStorage.setItem(key, JSON.stringify({ ...persistable, sessionToken: null }));
     } catch {
       // ignore quota errors
     }
-  }, [state]);
+  }, [state, cloudAuthActive]);
 
   // Track browser online/offline transitions
   useEffect(() => {
     const handleOffline = () => setConnectConnectionStatus('OFFLINE');
-    const handleOnline = () => setConnectConnectionStatus('RECONNECTING');
+    const handleOnline = () => { setConnectConnectionStatus('RECONNECTING'); cloudRetryCountRef.current = 0; setCloudSyncRetry((value) => value + 1); cloudReadRetryCountRef.current = 0; setCloudReadRetry((value) => value + 1); };
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
     return () => {
@@ -751,222 +787,171 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         // Non-fatal: keep cached company settings
       }
 
-      try {
-        const actor = latestStateRef.current.users.find((u) => u.id === latestStateRef.current.currentUserId);
-        const includePrivate = actor?.role === 'super_admin';
-        const cloudUsers = await listWorkspaceUsers(includePrivate);
-        if (!cancelled && cloudUsers.length > 0) {
-          setState((prev) => {
-            const byId = new Map<string, UserAccount>();
-            prev.users
-              .filter((u) => !isDemoTestUser(u) || u.id === prev.currentUserId)
-              .forEach((u) => byId.set(u.id, u));
-            for (const cu of cloudUsers) {
-              const prevU = byId.get(cu.uid);
-              byId.set(cu.uid, {
-                id: cu.uid,
-                name: cu.displayName || prevU?.name || 'Sunrise Staff',
-                email: cu.email || prevU?.email || '',
-                role: cu.role,
-                departmentId: cu.departmentId || prevU?.departmentId || 'dept-sales',
-                managerId: cu.managerId || undefined,
-                title: cu.title || prevU?.title || 'Staff',
-                avatarUrl:
-                  cu.photoUrl ||
-                  prevU?.avatarUrl ||
-                  `https://ui-avatars.com/api/?name=${encodeURIComponent(cu.displayName || 'SR')}&background=0b6fa4&color=fff`,
-                phone: cu.phone || prevU?.phone || '',
-                mfaEnabled: true,
-                status: cu.status === 'ACTIVE' ? 'ACTIVE' : cu.status === 'PENDING' ? 'INVITED' : 'LOCKED',
-                lastLoginAt: prevU?.lastLoginAt || new Date().toISOString(),
-                commissionRate: prevU?.commissionRate ?? 0.08,
-              });
-            }
-            const nextUsers = Array.from(byId.values());
-            return { ...prev, users: nextUsers };
-          });
-          setOnlineUserIds((prev) => {
-            const merged = new Set([latestStateRef.current.currentUserId, ...cloudUsers.filter((u) => u.status === 'ACTIVE').map((u) => u.uid)]);
-            const next = Array.from(merged);
-            return prev.length === next.length && prev.every((id) => merged.has(id)) ? prev : next;
-          });
-        }
-      } catch {
-        // Non-fatal: directory listener fallback
-      }
     };
-
     void loadDirectoryAndSettings();
-    return () => {
-      cancelled = true;
-    };
-  }, [cloudAuthActive, state.isAuthenticated, state.currentUserId]);
-
-  // 2) Real-time workspace_records listener (single bounded query, zero echo writes)
-  useEffect(() => {
-    if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId) {
-      cloudHydratedRef.current = false;
-      return;
-    }
-
-    const unsubscribe = subscribeWorkspaceRecords(
-      (envelopes: WorkspaceRecordEnvelope[]) => {
-        const byKindActive = new Map<WorkspaceRecordKind, Map<string, unknown>>();
-        const byKindDeleted = new Map<WorkspaceRecordKind, Set<string>>();
-
-        for (const env of envelopes) {
-          const sigKey = `${env.kind}::${env.entityId}`;
-          if (env.deleted) {
-            lastSyncedSigRef.current.set(sigKey, '__DELETED__');
-            if (!byKindDeleted.has(env.kind)) byKindDeleted.set(env.kind, new Set());
-            byKindDeleted.get(env.kind)!.add(env.entityId);
-            continue;
-          }
-          try {
-            const parsed = JSON.parse(env.payload) as unknown;
-            const normalizedSig = serializeWorkspaceItem(env.kind, parsed);
-            lastSyncedSigRef.current.set(sigKey, normalizedSig);
-            if (!byKindActive.has(env.kind)) byKindActive.set(env.kind, new Map());
-            byKindActive.get(env.kind)!.set(env.entityId, parsed);
-          } catch {
-            // Skip malformed record
-          }
-        }
-
-        cloudHydratedRef.current = true;
-
-        setState((prev) => {
-          let changed = false;
-          const nextState: BusinessOsState = { ...prev };
-
-          for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [
-            SyncedStateKey,
-            WorkspaceRecordKind,
-          ][]) {
-            const activeMap = byKindActive.get(kind);
-            const deletedSet = byKindDeleted.get(kind);
-            if (!activeMap && !deletedSet) continue;
-
-            const currentList = (Array.isArray(prev[stateKey]) ? prev[stateKey] : []) as unknown[];
-            const merged = new Map<string, unknown>();
-
-            for (const item of currentList) {
-              const id = getEntityId(kind, item);
-              if (!id) continue;
-              if (deletedSet?.has(id)) {
-                changed = true;
-                continue;
-              }
-              merged.set(id, item);
-            }
-
-            if (activeMap) {
-              for (const [id, remoteItem] of activeMap.entries()) {
-                const localItem = merged.get(id);
-                if (!localItem) {
-                  merged.set(id, remoteItem);
-                  changed = true;
-                } else {
-                  const localSig = serializeWorkspaceItem(kind, localItem);
-                  const remoteSig = serializeWorkspaceItem(kind, remoteItem);
-                  if (localSig !== remoteSig) {
-                    merged.set(id, remoteItem);
-                    changed = true;
-                  }
-                }
-              }
-            }
-
-            const nextArr = Array.from(merged.values());
-            if (kind === 'chat_message') {
-              (nextArr as ChatMessage[]).sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
-            }
-            (nextState as unknown as Record<string, unknown>)[stateKey] = nextArr;
-          }
-
-          return changed ? nextState : prev;
+    const actor = latestStateRef.current.users.find((user) => user.id === latestStateRef.current.currentUserId);
+    const unsubscribeDirectory = subscribeWorkspaceUsers(actor?.role === 'super_admin', (cloudUsers) => {
+      if (cancelled) return;
+      setState((prev) => {
+        const users = cloudUsers.map((cu): UserAccount => {
+          const old = prev.users.find((user) => user.id === cu.uid);
+          return {
+            id: cu.uid, name: cu.displayName || 'Sunrise Staff', email: cu.uid === prev.currentUserId ? old?.email || '' : '',
+            role: cu.role, departmentId: cu.departmentId, managerId: cu.managerId || undefined,
+            title: cu.title || 'Staff', avatarUrl: cu.photoUrl, phone: cu.uid === prev.currentUserId ? old?.phone || '' : '',
+            mfaEnabled: old?.mfaEnabled ?? false, status: cu.status === 'ACTIVE' ? 'ACTIVE' : cu.status === 'PENDING' ? 'INVITED' : 'LOCKED',
+            lastLoginAt: old?.lastLoginAt || '', commissionRate: old?.commissionRate ?? 0.08,
+          };
         });
-      },
-      (status) => {
-        if (status === 'CONNECTED') {
-          setConnectConnectionStatus(navigator.onLine ? 'CONNECTED' : 'OFFLINE');
-        } else {
-          setConnectConnectionStatus(navigator.onLine ? 'RECONNECTING' : 'OFFLINE');
-        }
-      }
-    );
+        const me = prev.users.find((user) => user.id === prev.currentUserId);
+        if (me && !users.some((user) => user.id === me.id)) users.unshift(me);
+        return { ...prev, users };
+      });
+      // Directory ACTIVE status is not presence evidence for colleagues.
+      setOnlineUserIds(navigator.onLine ? [latestStateRef.current.currentUserId] : []);
+    }, () => setCloudSyncIssue('Không tải được danh bạ phân quyền. Đồng bộ sẽ giữ giới hạn hiện tại.'));
+    return () => { cancelled = true; unsubscribeDirectory(); };
+  }, [cloudAuthActive, state.isAuthenticated, state.currentUserId, currentUser.role]);
 
-    return () => {
-      unsubscribe();
-      cloudHydratedRef.current = false;
-    };
-  }, [cloudAuthActive, state.isAuthenticated, state.currentUserId]);
+  const cloudScopeKey = useMemo(() => JSON.stringify({
+    uid: state.currentUserId, role: currentUser.role, departmentId: currentUser.departmentId,
+    owners: getManagedSalesTeamIds(currentUser, state.users),
+  }), [state.currentUserId, currentUser, state.users]);
 
-  // 3) Debounced diff uploader (pushes only changed/deleted records allowed for caller's role)
+  // 2) Complete, scoped snapshots. Account/team changes clear the old projection before new reads.
   useEffect(() => {
-    if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId || !cloudHydratedRef.current) {
-      return;
-    }
+    const generation = ++cloudGenerationRef.current;
+    cloudHydratedRef.current = false;
+    cloudUploadInFlightRef.current = false;
+    if (cloudRetryTimerRef.current !== null) window.clearTimeout(cloudRetryTimerRef.current);
+    if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId) return;
+    const snap = latestStateRef.current;
+    const actor = snap.users.find((user) => user.id === snap.currentUserId);
+    if (!actor) return;
+    const drafts = collectPendingCloudDrafts(snap, cloudConfirmedRef.current);
+    if (drafts.length) preserveCloudRecovery(actor.id, 'SCOPE_REFRESH', drafts);
+    cloudConfirmedRef.current = new Map();
+    lastSyncedSigRef.current = new Map();
+    setState((previous) => clearCloudProjection(previous));
+    setCloudSyncIssue(drafts.length
+      ? 'Phạm vi truy cập vừa thay đổi. Bản nháp chưa xác nhận đã được giữ trong phần recoveryDrafts của tệp sao lưu để rà soát.' + cloudRecoveryWarning(actor.id)
+      : cloudRecoveryWarning(actor.id) || null);
+    const unsubscribe = subscribeWorkspaceRecords((envelopes, meta) => {
+      if (generation !== cloudGenerationRef.current || meta.fromCache) return;
+      const previousConfirmed = cloudConfirmedRef.current;
+      const nextConfirmed = new Map(envelopes.map((row) => [`${row.kind}::${row.entityId}`, row]));
+      setState((previous) => {
+        const next = { ...previous };
+        let changed = false;
+        for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [SyncedStateKey, WorkspaceRecordKind][]) {
+          const oldRows = new Map<string, ProjectionRecord>();
+          for (const row of previousConfirmed.values()) if (row.kind === kind) {
+            oldRows.set(row.entityId, { id: row.entityId, value: JSON.parse(row.payload), signature: row.payload, deleted: row.deleted });
+          }
+          const remoteRows = envelopes.filter((row) => row.kind === kind).map((row) => ({
+            id: row.entityId, value: JSON.parse(row.payload), signature: row.payload, deleted: row.deleted,
+          }));
+          const currentList = (Array.isArray(previous[stateKey]) ? previous[stateKey] : []) as unknown[];
+          const projection = reconcileWorkspaceItems(currentList, remoteRows, oldRows,
+            (value) => getEntityId(kind, value), (value) => serializeWorkspaceItem(kind, value));
+          if (projection.conflicts.length) {
+            preserveCloudRecovery(actor.id, 'CONCURRENT_OR_SCOPE_CHANGE', projection.conflicts.map((conflict) => ({ kind, ...conflict })));
+            setCloudSyncIssue('Dữ liệu đã đổi trên máy khác hoặc quyền truy cập đã thay đổi. Bản nháp được giữ trong tệp sao lưu; hãy rà soát trước khi ghi lại.' + cloudRecoveryWarning(actor.id));
+          }
+          if (kind === 'chat_message') (projection.items as ChatMessage[]).sort((left, right) => (left.timestamp || '').localeCompare(right.timestamp || ''));
+          if (JSON.stringify(currentList) !== JSON.stringify(projection.items)) changed = true;
+          (next as unknown as Record<string, unknown>)[stateKey] = projection.items;
+        }
+        return changed ? next : previous;
+      });
+      cloudConfirmedRef.current = nextConfirmed;
+      lastSyncedSigRef.current = new Map(envelopes.map((row) => [`${row.kind}::${row.entityId}`, row.deleted ? '__DELETED__' : row.payload]));
+      cloudHydratedRef.current = true;
+    }, (status) => {
+      if (generation !== cloudGenerationRef.current) return;
+      if (status === 'CONNECTED') { cloudReadRetryCountRef.current = 0; setConnectConnectionStatus(navigator.onLine ? 'CONNECTED' : 'OFFLINE'); }
+      else {
+        cloudHydratedRef.current = false;
+        const drafts = collectPendingCloudDrafts(latestStateRef.current, cloudConfirmedRef.current);
+        if (drafts.length) preserveCloudRecovery(actor.id, 'READ_ACCESS_FAILED', drafts);
+        cloudConfirmedRef.current.clear();
+        lastSyncedSigRef.current.clear();
+        setState((previous) => clearCloudProjection(previous));
+        if (status === 'ERROR' && cloudReadRetryCountRef.current < 3) {
+          const delay = [2000, 5000, 15000][cloudReadRetryCountRef.current++];
+          cloudRetryTimerRef.current = window.setTimeout(() => setCloudReadRetry((value) => value + 1), delay);
+        }
+        setConnectConnectionStatus(navigator.onLine ? 'RECONNECTING' : 'OFFLINE');
+        setCloudSyncIssue((status === 'MIGRATION_REQUIRED'
+          ? 'Dữ liệu đám mây chưa hoàn tất chuyển đổi schema v2. Chưa gửi thay đổi từ máy này; cần hoàn tất kế hoạch chuyển đổi đã kiểm tra.'
+          : 'Không thể đồng bộ phạm vi được cấp quyền. Chưa xác nhận lưu; bản nháp vẫn được giữ trên máy này.') + cloudRecoveryWarning(actor.id));
+      }
+    }, { uid: actor.id, name: actor.name, role: actor.role, departmentId: actor.departmentId }, snap.users);
+    return () => { unsubscribe(); cloudHydratedRef.current = false; ++cloudGenerationRef.current; };
+  }, [cloudAuthActive, state.isAuthenticated, cloudScopeKey, cloudReadRetry]);
 
+  // 3) Only acknowledge server-confirmed writes. Stale revisions fail atomically and remain recoverable.
+  useEffect(() => {
+    if (!cloudAuthActive || !state.isAuthenticated || !cloudHydratedRef.current) return;
     const timer = window.setTimeout(() => {
+      if (cloudUploadInFlightRef.current || !cloudHydratedRef.current) return;
       const snap = latestStateRef.current;
-      const actor = snap.users.find((u) => u.id === snap.currentUserId);
+      const actor = snap.users.find((user) => user.id === snap.currentUserId);
       if (!actor) return;
-
+      const generation = cloudGenerationRef.current;
       const diffs: WorkspaceDiffEntry[] = [];
-      const seenKeys = new Set<string>();
-
-      for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [
-        SyncedStateKey,
-        WorkspaceRecordKind,
-      ][]) {
+      const seen = new Set<string>();
+      for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [SyncedStateKey, WorkspaceRecordKind][]) {
         const list = (Array.isArray(snap[stateKey]) ? snap[stateKey] : []) as unknown[];
-        const canWrite = canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', kind);
-
         for (const item of list) {
           const id = getEntityId(kind, item);
           if (!id) continue;
-          const sigKey = `${kind}::${id}`;
-          seenKeys.add(sigKey);
-          if (!canWrite) continue;
+          const key = `${kind}::${id}`;
+          seen.add(key);
+          if (!canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', kind)) continue;
           const payload = serializeWorkspaceItem(kind, item);
-          const prevSig = lastSyncedSigRef.current.get(sigKey);
-          if (prevSig !== payload) {
-            lastSyncedSigRef.current.set(sigKey, payload);
-            diffs.push({ kind, entityId: id, payload, deleted: false });
-          }
+          const old = cloudConfirmedRef.current.get(key);
+          if (old?.payload !== payload || old.deleted) diffs.push({ kind, entityId: id, payload, deleted: false, previous: old?.storage });
         }
       }
-
-      // Detect deletions against previously synced keys (write tombstones)
-      for (const [sigKey, prevSig] of Array.from(lastSyncedSigRef.current.entries())) {
-        if (prevSig === '__DELETED__' || seenKeys.has(sigKey)) continue;
-        const sepIdx = sigKey.indexOf('::');
-        if (sepIdx <= 0) continue;
-        const kind = sigKey.slice(0, sepIdx) as WorkspaceRecordKind;
-        const entityId = sigKey.slice(sepIdx + 2);
-        if (!canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', kind)) continue;
-        lastSyncedSigRef.current.set(sigKey, '__DELETED__');
-        diffs.push({ kind, entityId, payload: '{}', deleted: true });
+      for (const [key, old] of cloudConfirmedRef.current) {
+        if (old.deleted || seen.has(key) || !canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', old.kind)) continue;
+        // Keep the complete old payload in tombstones so ownership and audit data remain verifiable.
+        diffs.push({ kind: old.kind, entityId: old.entityId, payload: old.payload, deleted: true, previous: old.storage });
       }
-
-      if (diffs.length > 0) {
-        const endSync = beginSync();
-        void flushWorkspaceDiffs(diffs, {
-          uid: actor.id,
-          name: actor.name,
-          role: actor.role,
-          isAdmin: actor.role === 'super_admin',
-        }).finally(endSync);
-      }
+      if (!diffs.length) return;
+      cloudUploadInFlightRef.current = true;
+      const endSync = beginSync();
+      void flushWorkspaceDiffs(diffs, { uid: actor.id, name: actor.name, role: actor.role, departmentId: actor.departmentId }).then((result) => {
+        if (generation !== cloudGenerationRef.current) return;
+        for (const ack of result.acknowledged) {
+          const current = cloudConfirmedRef.current.get(ack.key);
+          if (current && current.storage.revision > ack.storage.revision) continue;
+          cloudConfirmedRef.current.set(ack.key, {
+            docId: current?.docId || '', kind: ack.storage.kind, entityId: ack.storage.entityId,
+            payload: ack.payload, deleted: ack.deleted, updatedBy: actor.id, updatedByName: actor.name, storage: ack.storage,
+          });
+          lastSyncedSigRef.current.set(ack.key, ack.deleted ? '__DELETED__' : ack.payload);
+        }
+        if (result.failed.length) {
+          preserveCloudRecovery(actor.id, 'UNACKNOWLEDGED_BATCH', diffs.filter((item) => result.failed.some((failure) => failure.key === `${item.kind}::${item.entityId}`)));
+          setCloudSyncIssue(`${result.failed.length} bản ghi chưa được máy chủ xác nhận. Bản nháp đã giữ để kiểm tra quyền hoặc xung đột; chưa tính là đồng bộ thành công.` + cloudRecoveryWarning(actor.id));
+          if (result.failed.every((failure) => failure.reason === 'NETWORK') && cloudRetryCountRef.current < 3) {
+            const delay = [2000, 5000, 15000][cloudRetryCountRef.current++];
+            cloudRetryTimerRef.current = window.setTimeout(() => setCloudSyncRetry((value) => value + 1), delay);
+          }
+        } else { cloudRetryCountRef.current = 0; setCloudSyncIssue(cloudRecoveryWarning(actor.id) || null); }
+      }).finally(() => {
+        if (generation === cloudGenerationRef.current) cloudUploadInFlightRef.current = false;
+        endSync();
+      });
     }, 1200);
-
     return () => window.clearTimeout(timer);
-  }, [cloudAuthActive, state, beginSync]);
+  }, [cloudAuthActive, state, beginSync, cloudSyncRetry]);
 
   // Local cross-tab BroadcastChannel sync for workspace messages
   useEffect(() => {
-    if (typeof BroadcastChannel === 'undefined') return;
+    if (cloudAuthActive || typeof BroadcastChannel === 'undefined') return;
     const bc = new BroadcastChannel('sunrise_os_local_chat');
     bc.onmessage = (ev: MessageEvent) => {
       const payload = ev.data;
@@ -1000,7 +985,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       }
     };
     return () => bc.close();
-  }, []);
+  }, [cloudAuthActive]);
 
   const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1065,6 +1050,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   const switchUserById = useCallback(
     (userId: string) => {
+      if (cloudAuthActiveRef.current) return;
       setState((prev) => {
         const target = prev.users.find((u) => u.id === userId);
         if (!target) return prev;
@@ -1093,6 +1079,17 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   );
 
   const signOut = useCallback(() => {
+    const wasCloud = cloudAuthActiveRef.current;
+    setPendingEmailDraft(null);
+    if (wasCloud) {
+      const drafts = collectPendingCloudDrafts(latestStateRef.current, cloudConfirmedRef.current);
+      if (drafts.length) preserveCloudRecovery(latestStateRef.current.currentUserId, 'SIGNED_OUT_DRAFTS', drafts);
+    }
+    ++cloudGenerationRef.current;
+    cloudHydratedRef.current = false;
+    cloudConfirmedRef.current.clear();
+    lastSyncedSigRef.current.clear();
+    setCloudSyncIssue(null);
     cloudAuthActiveRef.current = false;
     setCloudAuthActive(false);
     try {
@@ -1101,10 +1098,10 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       // ignore
     }
     setState((prev) => ({
-      ...prev,
+      ...(wasCloud ? clearCloudProjection(prev) : prev),
       isAuthenticated: false,
       sessionToken: null,
-      auditLogs: appendAudit(prev, 'auth', 'SIGN_OUT', 'Đăng xuất phiên làm việc hiện tại'),
+      auditLogs: wasCloud ? [] : appendAudit(prev, 'auth', 'SIGN_OUT', 'Đăng xuất phiên làm việc hiện tại'),
     }));
   }, [appendAudit]);
 
@@ -1164,6 +1161,15 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       title?: string;
       photoUrl?: string;
     }) => {
+      const enteringCloud = !cloudAuthActiveRef.current || latestStateRef.current.currentUserId !== cloudUser.uid;
+      if (enteringCloud) {
+        setPendingEmailDraft(null);
+        const previous = latestStateRef.current;
+        preserveCloudRecovery(previous.currentUserId, 'BEFORE_CLOUD_SIGN_IN', cloudAuthActiveRef.current ? collectPendingCloudDrafts(previous, cloudConfirmedRef.current) : previous);
+        ++cloudGenerationRef.current;
+        cloudHydratedRef.current = false;
+        cloudConfirmedRef.current.clear();
+      }
       cloudAuthActiveRef.current = true;
       setCloudAuthActive(true);
       setState((prev) => {
@@ -1176,7 +1182,8 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                 email: cloudUser.email,
                 role: cloudUser.role,
                 departmentId: cloudUser.departmentId,
-                managerId: cloudUser.managerId !== undefined ? cloudUser.managerId || undefined : prev.users[existingIdx].managerId,
+                managerId: cloudUser.managerId || undefined,
+                status: 'ACTIVE',
                 title: cloudUser.title || prev.users[existingIdx].title,
                 avatarUrl: cloudUser.photoUrl || prev.users[existingIdx].avatarUrl,
               }
@@ -1232,9 +1239,10 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         else baseUsers.unshift(mappedAccount);
 
         return {
-          ...prev,
-          users: baseUsers,
+          ...(enteringCloud ? prepareCloudSession(prev, mappedAccount) : prev.users[existingIdx]?.role !== cloudUser.role || prev.users[existingIdx]?.managerId !== mappedAccount.managerId ? clearCloudProjection(prev) : prev),
+          users: enteringCloud ? [mappedAccount] : baseUsers,
           currentUserId: cloudUser.uid,
+          sessionToken: null,
           isAuthenticated: true,
         };
       });
@@ -1539,7 +1547,9 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           ...quote,
           version: nextVersion,
           updatedAt: today,
-          status: quote.status === 'PENDING_APPROVAL' ? 'SENT' : quote.status,
+          status: ['PENDING_APPROVAL', 'APPROVED', 'REJECTED'].includes(quote.status) ? 'DRAFT' : quote.status,
+          approvedBy: undefined, approvedAt: undefined, approvalNote: undefined,
+          managerReviewedBy: undefined, managerReviewedAt: undefined, managerWatchNote: undefined,
           versions: [
             ...quote.versions,
             {
@@ -1768,6 +1778,8 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               ? {
                   ...s,
                   profitApproved: false, // Re-open profit approval when actuals change!
+                  profitApprovedBy: undefined,
+                  profitApprovedAt: undefined,
                   costLines: s.costLines.map((cl) =>
                     cl.id === costLineId ? { ...cl, actualBuy, actualSell } : cl
                   ),
@@ -2011,8 +2023,18 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
       setState((prev) => {
         const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
-        const thread = (prev.chatThreads || []).find((t) => t.id === channel);
-        if (thread && !canUserAccessThread(actor, thread)) {
+        let threads = prev.chatThreads || [];
+        let thread = threads.find((item) => item.id === channel);
+        if (!thread && cloudAuthActiveRef.current && channel.startsWith('dm:')) {
+          const participantIds = Array.from(new Set(channel.slice(3).split(':')));
+          if (participantIds.length === 2 && participantIds.includes(actor.id)
+            && participantIds.every((id) => prev.users.some((user) => user.id === id && user.status === 'ACTIVE'))) {
+            thread = { id: channel, type: 'DM', channelKind: 'DM', name: 'Direct message', visibility: 'PRIVATE',
+              participantIds, adminIds: [], createdBy: actor.id, createdAt: now, companyId: 'sunrise-vn' };
+            threads = [...threads, thread];
+          }
+        }
+        if ((cloudAuthActiveRef.current && !thread) || (thread && !canUserAccessThread(actor, thread))) {
           accessDenied = true;
           return prev;
         }
@@ -2073,6 +2095,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
         return {
           ...prev,
+          chatThreads: threads,
           chatMessages: [...prev.chatMessages, msg],
           chatReadAt: { ...(prev.chatReadAt || {}), [channel]: now },
           notifications: nextNotifications,
@@ -2091,7 +2114,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       const sentLocalMsg: ChatMessage = optimisticMsg;
 
       // Broadcast across local tabs immediately
-      if (typeof BroadcastChannel !== 'undefined') {
+      if (!cloudAuthActiveRef.current && typeof BroadcastChannel !== 'undefined') {
         try {
           const bc = new BroadcastChannel('sunrise_os_local_chat');
           bc.postMessage({ type: 'CHAT_MESSAGE', message: sentLocalMsg });
@@ -2902,7 +2925,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               return {
                 ...u,
                 role,
-                ...(role !== 'sales_executive' ? { managerId: undefined } : {}),
+                ...(!['sales_executive', 'sales_manager'].includes(role) ? { managerId: undefined } : {}),
               };
             }
             // Clear dangling pointer if a sales_manager moves to another role
@@ -2942,10 +2965,15 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       }
       const target = snap.users.find((u) => u.id === userId);
       if (!target) return;
+      if (!['sales_executive', 'sales_manager'].includes(target.role)) return;
       const cleanManagerId = managerId?.trim() || undefined;
       const validManager = cleanManagerId
-        ? snap.users.find((u) => u.id === cleanManagerId && u.role === 'sales_manager' && u.id !== userId)
+        ? snap.users.find((u) => u.id === cleanManagerId && u.status === 'ACTIVE' && isValidManagerRole(target.role, u.role) && u.id !== userId)
         : undefined;
+      if (cleanManagerId && !validManager) {
+        pushToast({ title: prefs.lang === 'vi' ? 'Người quản lý không hợp lệ hoặc đã bị khóa' : 'Manager is invalid or suspended', tone: 'error' });
+        return;
+      }
       const finalManagerId = validManager ? validManager.id : undefined;
       const prevManagerId = target.managerId;
 
@@ -3048,7 +3076,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           email: cleanEmail,
           title: input.title.trim() || 'Nhân viên',
           departmentId: input.departmentId || prev.departments[0]?.id || 'dept-sales',
-          ...(input.role === 'sales_executive' && input.managerId ? { managerId: input.managerId } : {}),
+          ...(['sales_executive', 'sales_manager'].includes(input.role) && input.managerId ? { managerId: input.managerId } : {}),
           role: input.role,
           phone: input.phone?.trim() || '',
           status: 'ACTIVE',
@@ -3268,7 +3296,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   const exportBackupJson = useCallback(() => {
     const { sessionToken: _token, ...clean } = state;
     return JSON.stringify(
-      { exportedAt: new Date().toISOString(), schemaVersion: 'sunrise-rebuild-1.0', data: clean },
+      { exportedAt: new Date().toISOString(), schemaVersion: 'sunrise-rebuild-1.0', data: clean, recoveryDrafts: getCloudRecovery(state.currentUserId) },
       null,
       2
     );
@@ -3350,6 +3378,10 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   }, []);
 
   const clearAllBusinessData = useCallback(() => {
+    if (cloudAuthActiveRef.current) {
+      pushToast({ title: 'Dữ liệu Firestore không phải dữ liệu thử nghiệm. Chức năng này chỉ dành cho QA cục bộ.', tone: 'error' });
+      return;
+    }
     setState((prev) => ({
       ...prev,
       customers: [],
@@ -3392,6 +3424,10 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   }, [prefs.lang, pushToast]);
 
   const resetDemoWorkspace = useCallback(() => {
+    if (cloudAuthActiveRef.current) {
+      pushToast({ title: 'Không nạp dữ liệu mẫu vào workspace Firestore đang dùng.', tone: 'error' });
+      return;
+    }
     const fresh = createInitialSeedState();
     setState(fresh);
     localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...fresh, sessionToken: null }));
@@ -3423,6 +3459,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         syncPendingCount,
         beginSync,
         cloudAuthActive,
+        cloudSyncIssue,
         switchUserById,
         signOut,
         signInWithCredentials,

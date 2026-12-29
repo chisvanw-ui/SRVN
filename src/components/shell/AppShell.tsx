@@ -81,6 +81,7 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     toasts,
     dismissToast,
     syncPendingCount,
+    cloudSyncIssue,
   } = useOs();
   const { signOutCloud, firebaseUser } = useFirebaseAuth();
 
@@ -1213,6 +1214,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               onOpenFullGuide={() => setGuideModalOpen(true)}
               compact={activeModule === 'connect'}
             />
+          )}
+          {cloudSyncIssue && (
+            <div role="alert" className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
+              <strong>{lang === 'vi' ? 'Đồng bộ dữ liệu cần xử lý: ' : 'Data sync needs attention: '}</strong>{cloudSyncIssue}
+            </div>
           )}
           {children}
         </main>

@@ -1,3 +1,5 @@
+> **Cập nhật candidate ngày 29/12/2026:** Phần bàn giao gốc bên dưới mô tả baseline. Candidate hiện bổ sung Firebase Admin API auth, lời mời atomic, dữ liệu workspace v2 có owner/team ACL, SMTP ledger và chuẩn bị production. **Chưa deploy code/rules hoặc chuyển đổi dữ liệu thật.** Đọc [Firestore rollout](docs/FIRESTORE_V2_ROLLOUT.md), [mời thành viên](docs/TEAM_ONBOARDING.md), [backend](docs/BACKEND_READINESS.md) và [production](docs/PRODUCTION_PREPARATION.md) trước khi áp dụng. Kết quả kiểm tra nằm trong [QA candidate](docs/QA_CANDIDATE.md), phạm vi sửa tại [thay đổi candidate](docs/CHANGES_CANDIDATE.md). `package-lock.json` là lockfile cho các lệnh npm trong candidate; dùng `npm ci`.
+
 # Sunrise Business OS — Tài liệu bàn giao mã nguồn (ChatGPT / Developer Handoff)
 
 Tài liệu này mô tả đầy đủ kiến trúc, cấu trúc mã nguồn, dữ liệu, phân quyền, API, biến môi trường và cách chạy **Sunrise Business OS** để tiếp tục phát triển trên **ChatGPT**, **Codex**, **VS Code** hoặc **Cursor**.

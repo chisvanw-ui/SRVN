@@ -1,6 +1,5 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { toPng } from 'html-to-image';
-import { jsPDF } from 'jspdf';
+import { captureQuotePdf } from '../../lib/quotePdfExport';
 import {
   CheckCircle2,
   Download,
@@ -93,14 +92,6 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
   useEffect(() => {
     if (!cloudAuthActive || !currentUser?.id) return;
     const unsubscribe = subscribeQuoteTemplates((cloudList) => {
-      if (cloudList.length === 0 && !migratedTplRef.current) {
-        migratedTplRef.current = true;
-        const localSeed = loadCustomTemplates();
-        localSeed.forEach((tpl) => {
-          void saveCloudQuoteTemplate(tpl, { uid: currentUser.id, name: currentUser.name }).catch(() => {});
-        });
-        return;
-      }
       migratedTplRef.current = true;
       setCustomTemplates(cloudList);
       saveCustomTemplates(cloudList);
@@ -335,28 +326,14 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
     await new Promise((r) => setTimeout(r, 80));
 
     try {
-      const dataUrl = await toPng(sheetRef.current, {
-        cacheBust: true,
-        pixelRatio: 2.2,
-        backgroundColor: '#ffffff',
-        width: sheetWidthPx,
-        height: sheetHeightPx,
-        style: {
-          transform: 'none',
-          transformOrigin: 'top left',
-        },
+      const doc = await captureQuotePdf(sheetRef.current, {
+        widthPx: sheetWidthPx, heightPx: sheetHeightPx,
+        widthMm: paperDims.width, heightMm: paperDims.height,
+        topPx: topMarginMm * MM_TO_PX, bottomPx: bottomMarginMm * MM_TO_PX,
+        paper: paperSize, title: buildPdfFileName(quote),
       });
-
-      const doc = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: paperSize === 'A4' ? 'a4' : 'letter',
-        compress: true,
-      });
-
-      doc.addImage(dataUrl, 'PNG', 0, 0, paperDims.width, paperDims.height, undefined, 'FAST');
       const fileName = buildPdfFileName(quote);
-      doc.save(fileName);
+      await doc.save(fileName, { returnPromise: true });
 
       onNotify?.(
         lang === 'vi' ? `Đã tải file PDF: ${fileName}` : `Downloaded PDF: ${fileName}`,
@@ -409,7 +386,12 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
     @page { size: ${paperSize === 'A4' ? '210mm 297mm' : '8.5in 11in'}; margin: 0; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     html, body { margin: 0; padding: 0; background: #fff; font-family: 'Be Vietnam Pro', 'Segoe UI', Arial, sans-serif; }
-    .print-sheet-wrapper { width: ${paperDims.width}mm; height: ${paperDims.height}mm; overflow: hidden; }
+    .print-sheet-wrapper { width: ${paperDims.width}mm; overflow: visible; }
+    .print-sheet-wrapper > div { height: auto !important; min-height: ${paperDims.height}mm; transform: none !important; overflow: visible !important; }
+    [data-pdf-content] { height: auto !important; }
+    [data-pdf-guide] { display: none !important; }
+    tr { break-inside: avoid; }
+    thead { display: table-header-group; }
   </style>
 </head>
 <body>
@@ -990,6 +972,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
               {/* Optional Safe Margin Guide Overlay (Hidden on Export) */}
               {showSafeGuides && (
                 <div
+                  data-pdf-guide="true"
                   style={{
                     position: 'absolute',
                     top: `${topMarginMm * MM_TO_PX}px`,
@@ -1006,6 +989,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
 
               {/* QUOTATION CONTENT INSIDE DETECTED SAFE AREA */}
               <div
+                data-pdf-content="true"
                 style={{
                   position: 'relative',
                   zIndex: 2,

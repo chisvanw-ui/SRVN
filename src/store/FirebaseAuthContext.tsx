@@ -21,6 +21,7 @@ import {
   isInviteExpired,
   provisionBootstrappedAdmin,
   registerPendingUser,
+  subscribeUserProfile,
   writeCloudAuditLog,
   type CloudUserInvite,
   type CloudUserPrivateInfo,
@@ -43,6 +44,7 @@ interface FirebaseAuthContextValue {
   profile: CloudUserProfile | null;
   privateInfo: CloudUserPrivateInfo | null;
   pendingInvite: CloudUserInvite | null;
+  inviteNotice: 'EXPIRED' | 'REVOKED' | 'ACCEPTED' | null;
   urlInviteCode: string;
   authStatus: CloudAuthStatus;
   authError: string;
@@ -187,25 +189,53 @@ async function sendPasswordResetSafely(email: string) {
 export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [authReady, setAuthReady] = useState(false);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const [profile, setProfile] = useState<CloudUserProfile | null>(null);
+  const [profile, setProfileState] = useState<CloudUserProfile | null>(null);
+  const latestProfileRef = useRef<CloudUserProfile | null>(null);
+  const profileRevisionRef = useRef(0);
+  const setProfile = useCallback((next: CloudUserProfile | null) => {
+    latestProfileRef.current = next;
+    setProfileState(next);
+  }, []);
   const [privateInfo, setPrivateInfo] = useState<CloudUserPrivateInfo | null>(null);
   const [pendingInvite, setPendingInvite] = useState<CloudUserInvite | null>(null);
+  const [inviteNotice, setInviteNotice] = useState<'EXPIRED' | 'REVOKED' | 'ACCEPTED' | null>(null);
   const [urlInviteCode] = useState<string>(() => readInitialInviteCodeFromUrl());
   const [authStatus, setAuthStatus] = useState<CloudAuthStatus>('LOADING');
   const [authError, setAuthError] = useState('');
   const [isBusy, setIsBusy] = useState(false);
+  const sessionUidRef = useRef<string | null>(null);
+  const sessionGenerationRef = useRef(0);
   const inFlightHydrationRef = useRef<{
     uid: string;
+    generation: number;
     promise: Promise<{ ok: boolean; error?: string }>;
   } | null>(null);
 
   const hydrateUserProfile = useCallback(
     async (user: User | null): Promise<{ ok: boolean; error?: string }> => {
+      const requestedUid = user?.uid ?? null;
+      const changedSession = { ok: false, error: 'Phiên đăng nhập đã thay đổi.' };
+      if ((auth.currentUser?.uid ?? null) !== requestedUid) return changedSession;
+      if (sessionUidRef.current !== requestedUid) {
+        sessionUidRef.current = requestedUid;
+        sessionGenerationRef.current += 1;
+        inFlightHydrationRef.current = null;
+        setProfile(null);
+        setPrivateInfo(null);
+        setPendingInvite(null);
+        setInviteNotice(null);
+        setAuthReady(false);
+        setAuthStatus(user ? 'LOADING' : 'SIGNED_OUT');
+      }
+      const generation = sessionGenerationRef.current;
+      const isCurrentSession = () => sessionGenerationRef.current === generation &&
+        (auth.currentUser?.uid ?? null) === requestedUid;
       if (!user) {
         inFlightHydrationRef.current = null;
         setProfile(null);
         setPrivateInfo(null);
         setPendingInvite(null);
+        setInviteNotice(null);
         setAuthStatus('SIGNED_OUT');
         setAuthReady(true);
         return { ok: true };
@@ -217,46 +247,61 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         setProfile(null);
         setPrivateInfo(null);
         setPendingInvite(null);
+        setInviteNotice(null);
         setAuthStatus('NEEDS_EMAIL_VERIFICATION');
         setAuthReady(true);
         return { ok: true };
       }
 
-      if (inFlightHydrationRef.current?.uid === user.uid) {
+      if (inFlightHydrationRef.current?.uid === user.uid && inFlightHydrationRef.current.generation === generation) {
         return inFlightHydrationRef.current.promise;
       }
 
+      const profileRevision = profileRevisionRef.current;
+      const isCurrentHydration = () => isCurrentSession() && profileRevisionRef.current === profileRevision;
       const work = (async (): Promise<{ ok: boolean; error?: string }> => {
         try {
           let existingProfile = await fetchUserProfile(user.uid);
+          if (!isCurrentHydration()) return changedSession;
           if (!existingProfile && isBootstrappedAdminUser(user)) {
             existingProfile = await provisionBootstrappedAdmin(user);
           } else if (existingProfile && isBootstrappedAdminUser(user)) {
             existingProfile = await ensureBootstrappedAdminActive(user, existingProfile);
           }
 
-          if (!existingProfile) {
-            setProfile(null);
-            setPrivateInfo(null);
+          if (!isCurrentHydration()) return changedSession;
+          if (!existingProfile || existingProfile.status === 'PENDING') {
+            setProfile(existingProfile);
+            const privateProfile = existingProfile ? await fetchUserPrivateInfo(user.uid).catch(() => null) : null;
+            if (!isCurrentHydration()) return changedSession;
+            setPrivateInfo(privateProfile);
             const invite = user.email ? await fetchInviteForEmail(user.email) : null;
+            if (!isCurrentHydration()) return changedSession;
             if (invite && invite.status === 'PENDING' && !isInviteExpired(invite)) {
               setPendingInvite(invite);
+              setInviteNotice(null);
+              setAuthStatus('NEEDS_REGISTRATION');
             } else {
               setPendingInvite(null);
+              setInviteNotice(invite ? invite.status === 'PENDING' ? 'EXPIRED' : invite.status : null);
+              setAuthStatus(existingProfile ? 'PENDING' : 'NEEDS_REGISTRATION');
             }
-            setAuthStatus('NEEDS_REGISTRATION');
             setAuthReady(true);
             return { ok: true };
           }
 
           setPendingInvite(null);
+          setInviteNotice(null);
           setProfile(existingProfile);
           try {
             const priv = await fetchUserPrivateInfo(user.uid);
+            if (!isCurrentHydration()) return changedSession;
             setPrivateInfo(priv);
           } catch {
+            if (!isCurrentHydration()) return changedSession;
             setPrivateInfo(null);
           }
+          if (!isCurrentHydration()) return changedSession;
 
           if (existingProfile.status === 'ACTIVE') {
             setAuthStatus('ACTIVE');
@@ -267,6 +312,7 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
           }
           return { ok: true };
         } catch (err) {
+          if (!isCurrentHydration()) return changedSession;
           const raw = err instanceof Error ? err.message : 'Unable to load cloud user profile.';
           const friendly =
             raw.includes('permission') || raw.includes('PERMISSION_DENIED')
@@ -276,14 +322,14 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
           setAuthStatus('SIGNED_OUT');
           return { ok: false, error: friendly };
         } finally {
-          if (inFlightHydrationRef.current?.uid === user.uid) {
+          if (inFlightHydrationRef.current?.uid === user.uid && inFlightHydrationRef.current.generation === generation) {
             inFlightHydrationRef.current = null;
           }
-          setAuthReady(true);
+          if (isCurrentSession()) setAuthReady(true);
         }
       })();
 
-      inFlightHydrationRef.current = { uid: user.uid, promise: work };
+      inFlightHydrationRef.current = { uid: user.uid, generation, promise: work };
       return work;
     },
     []
@@ -297,6 +343,42 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
     });
     return () => unsub();
   }, [hydrateUserProfile]);
+
+  // Keep access changes visible without waiting for another sign-in or a manual refresh.
+  useEffect(() => {
+    const uid = firebaseUser?.uid;
+    if (!uid || !firebaseUser?.emailVerified || profile?.uid !== uid) return;
+    const generation = sessionGenerationRef.current;
+    const isCurrentSession = () => sessionGenerationRef.current === generation && auth.currentUser?.uid === uid;
+    return subscribeUserProfile(uid, (next) => {
+      if (!isCurrentSession()) return;
+      const previous = latestProfileRef.current;
+      if (next?.status !== previous?.status || next?.role !== previous?.role ||
+          next?.departmentId !== previous?.departmentId || next?.managerId !== previous?.managerId) profileRevisionRef.current += 1;
+      setProfile(next);
+      setAuthReady(true);
+      if (!next) {
+        setPrivateInfo(null);
+        setPendingInvite(null);
+        setAuthStatus('NEEDS_REGISTRATION');
+      } else if (next.status === 'ACTIVE' || next.status === 'SUSPENDED') {
+        setPendingInvite(null);
+        setInviteNotice(null);
+        setAuthStatus(next.status);
+      } else {
+        setAuthStatus((previous) => previous === 'NEEDS_REGISTRATION' ? previous : 'PENDING');
+      }
+    }, () => {
+      if (!isCurrentSession()) return;
+      profileRevisionRef.current += 1;
+      setProfile(null);
+      setAuthReady(true);
+      setPrivateInfo(null);
+      setPendingInvite(null);
+      setAuthError('Không thể xác minh quyền truy cập mới nhất. Vui lòng đăng nhập lại.');
+      setAuthStatus('SIGNED_OUT');
+    });
+  }, [firebaseUser?.uid, firebaseUser?.emailVerified, profile?.uid]);
 
   const signInWithGoogle = useCallback(async () => {
     setAuthError('');
@@ -424,9 +506,16 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
           error: 'Không tìm thấy lời mời còn hiệu lực gắn với email này.',
         };
       }
+      const generation = sessionGenerationRef.current;
+      const isCurrentSession = () => sessionGenerationRef.current === generation && auth.currentUser?.uid === firebaseUser.uid;
+      const changedSession = { ok: false, error: 'Phiên đăng nhập đã thay đổi.' };
+      if (!isCurrentSession()) return changedSession;
       setAuthError('');
       setIsBusy(true);
       try {
+        await firebaseUser.reload();
+        await firebaseUser.getIdToken(true);
+        if (!isCurrentSession()) return changedSession;
         const created = await acceptInviteAndCreateProfile({
           user: firebaseUser,
           invite: pendingInvite,
@@ -434,12 +523,16 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
           displayName: input.displayName,
           phone: input.phone,
         });
+        if (!isCurrentSession()) return changedSession;
         setProfile(created);
         setPendingInvite(null);
+        setInviteNotice(null);
         setAuthStatus('ACTIVE');
         try {
           if (window.location.search.includes('invite=')) {
-            window.history.replaceState({}, '', window.location.pathname);
+            const cleanUrl = new URL(window.location.href);
+            cleanUrl.searchParams.delete('invite');
+            window.history.replaceState({}, '', `${cleanUrl.pathname}${cleanUrl.search}${cleanUrl.hash}`);
           }
           await writeCloudAuditLog({
             actorUid: firebaseUser.uid,
@@ -447,7 +540,7 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
             actorRole: created.role,
             module: 'auth',
             action: 'INVITE_ACCEPTED',
-            summary: `${created.displayName} activated account via Admin invite ${pendingInvite.inviteCode} (${created.role}).`,
+            summary: `${created.displayName} activated account via Admin invitation (${created.role}).`,
             severity: 'INFO',
           });
         } catch {
@@ -455,11 +548,12 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         }
         return { ok: true };
       } catch (err) {
+        if (!isCurrentSession()) return changedSession;
         const msg = err instanceof Error ? err.message : 'Không thể kích hoạt lời mời.';
         setAuthError(msg);
         return { ok: false, error: msg };
       } finally {
-        setIsBusy(false);
+        if (isCurrentSession()) setIsBusy(false);
       }
     },
     [firebaseUser, pendingInvite]
@@ -474,6 +568,10 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
       note: string;
     }) => {
       if (!firebaseUser) return { ok: false, error: 'No signed-in account.' };
+      const generation = sessionGenerationRef.current;
+      const isCurrentSession = () => sessionGenerationRef.current === generation && auth.currentUser?.uid === firebaseUser.uid;
+      const changedSession = { ok: false, error: 'Phiên đăng nhập đã thay đổi.' };
+      if (!isCurrentSession()) return changedSession;
       setAuthError('');
       setIsBusy(true);
       try {
@@ -485,15 +583,17 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
           requestedRole: input.requestedRole,
           note: input.note,
         });
+        if (!isCurrentSession()) return changedSession;
         setProfile(created);
         setAuthStatus('PENDING');
         return { ok: true };
       } catch (err) {
+        if (!isCurrentSession()) return changedSession;
         const msg = err instanceof Error ? err.message : 'Registration failed.';
         setAuthError(msg);
         return { ok: false, error: msg };
       } finally {
-        setIsBusy(false);
+        if (isCurrentSession()) setIsBusy(false);
       }
     },
     [firebaseUser]
@@ -501,6 +601,7 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
 
   const refreshProfile = useCallback(async () => {
     if (!firebaseUser) return;
+    setAuthError('');
     setIsBusy(true);
     try {
       await firebaseUser.reload();
@@ -512,30 +613,37 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
   }, [firebaseUser, hydrateUserProfile]);
 
   const signOutCloud = useCallback(async () => {
+    const signingOutUid = firebaseUser?.uid ?? null;
+    if ((auth.currentUser?.uid ?? null) !== signingOutUid) return;
     setIsBusy(true);
+    sessionGenerationRef.current += 1;
+    const generation = sessionGenerationRef.current;
+    inFlightHydrationRef.current = null;
+    setProfile(null);
+    setPrivateInfo(null);
+    setPendingInvite(null);
+    setInviteNotice(null);
+    setAuthStatus('SIGNED_OUT');
+    setAuthReady(true);
     try {
-      if (firebaseUser && profile?.status === 'ACTIVE') {
-        try {
-          await writeCloudAuditLog({
-            actorUid: firebaseUser.uid,
-            actorName: profile.displayName,
-            actorRole: profile.role,
-            module: 'auth',
-            action: 'CLOUD_SIGN_OUT',
-            summary: `${profile.displayName} signed out of Firebase cloud session.`,
-            severity: 'INFO',
-          });
-        } catch {
-          // Ignore logging failure during sign out
-        }
+      if (firebaseUser && profile?.uid === firebaseUser.uid && profile.status === 'ACTIVE') {
+        // Offline Firestore writes may stay pending; auditing must never delay sign-out.
+        void writeCloudAuditLog({
+          actorUid: firebaseUser.uid,
+          actorName: profile.displayName,
+          actorRole: profile.role,
+          module: 'auth',
+          action: 'CLOUD_SIGN_OUT',
+          summary: `${profile.displayName} signed out of Firebase cloud session.`,
+          severity: 'INFO',
+        }).catch(() => { /* Best-effort audit only. */ });
       }
       await firebaseSignOut(auth);
-      setProfile(null);
-      setPrivateInfo(null);
-      setPendingInvite(null);
-      setAuthStatus('SIGNED_OUT');
+      if (!auth.currentUser) setFirebaseUser(null);
+    } catch (err) {
+      if (sessionGenerationRef.current === generation) setAuthError(formatAuthError(err));
     } finally {
-      setIsBusy(false);
+      if (sessionGenerationRef.current === generation || !auth.currentUser) setIsBusy(false);
     }
   }, [firebaseUser, profile]);
 
@@ -552,6 +660,7 @@ export const FirebaseAuthProvider: React.FC<{ children: React.ReactNode }> = ({ 
         profile,
         privateInfo,
         pendingInvite,
+        inviteNotice,
         urlInviteCode,
         authStatus,
         authError,
