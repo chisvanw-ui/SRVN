@@ -1,0 +1,8 @@
+{
+  "firestore": [
+    {
+      "database": "ai-studio-sunrisebusinesso-5a9401b5-4acd-4f3d-8f92-be132c253b1f",
+      "rules": "firestore.maintenance.rules"
+    }
+  ]
+}

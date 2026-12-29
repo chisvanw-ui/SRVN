@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import type {
   AuditLog,
   BusinessOsState,
@@ -38,6 +39,7 @@ import type {
 import { createCleanWorkspaceState, createInitialSeedState } from '../domain/seedData';
 import {
   canApproveShipmentProfit,
+  canAccessSalesScopedRecord,
   canAssignManager,
   canReassignCustomerOwner,
   hasPermission,
@@ -48,8 +50,14 @@ import {
   buildShipmentFromQuotation,
   calculateQuotationOptionFinancials,
   calculateShipmentReconciliation,
-  roundCurrency,
+  calculateTeu,
+  registerShipmentContainer,
 } from '../domain/logisticsEngine';
+import { applyInvoicePayment, buildInvoiceFromShipment } from '../domain/financeLedger';
+import {
+  applyShipmentOperations, isShipmentBookingPrintConfirmed, readShipmentOperations, sameShipmentOperations, ShipmentOperationsError,
+  type ShipmentOperations,
+} from '../domain/shipmentOperations';
 import {
   canCompleteTaskWithBusinessGuard,
   canUserAccessAttachment,
@@ -192,13 +200,15 @@ interface OsContextValue {
   markQuotationStatus: (quoteId: string, status: Quotation['status']) => void;
   convertQuotationToShipment: (quoteId: string) => { shipment?: Shipment; duplicate?: boolean; error?: string };
   // Shipment actions
+  isShipmentCloudConfirmed: (shipmentId: string) => boolean;
+  updateShipmentOperations: (shipmentId: string, input: ShipmentOperations, expected: ShipmentOperations) => void;
   advanceShipmentMilestone: (shipmentId: string, milestoneId: string, status: ShipmentStatus) => void;
   updateShipmentActualCost: (shipmentId: string, costLineId: string, actualBuy: number, actualSell: number) => void;
   addContainerToShipment: (shipmentId: string, container: Shipment['containers'][number]) => void;
   // Finance actions
   approveShipmentProfit: (shipmentId: string) => { ok: boolean; reason?: string };
-  recordInvoicePayment: (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>) => void;
-  createInvoiceForShipment: (shipmentId: string, type: 'AR' | 'AP') => void;
+  recordInvoicePayment: (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>, paymentId?: string) => { ok: boolean; duplicate?: boolean; error?: string };
+  createInvoiceForShipment: (shipmentId: string, type: 'AR' | 'AP') => { invoice?: Invoice; duplicate?: boolean; error?: string };
   // BI Targets
   updateKpiTarget: (target: KpiTarget) => void;
   // Team & Sunrise Connect Enterprise Chat
@@ -1703,14 +1713,41 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   const convertQuotationToShipment = useCallback(
     (quoteId: string) => {
+      if (cloudAuthActiveRef.current && !cloudHydratedRef.current) {
+        const error = prefs.lang === 'vi' ? 'Chờ đồng bộ dữ liệu trước khi tạo lô hàng.' : 'Wait for workspace synchronization before creating a shipment.';
+        pushToast({ title: error, tone: 'warning' });
+        return { error };
+      }
       const quote = state.quotations.find((q) => q.id === quoteId);
       if (!quote) return { error: 'Quotation not found' };
       if (!['DRAFT', 'WON', 'APPROVED', 'SENT'].includes(quote.status)) {
         return { error: 'Only Draft, Sent, Approved, or Won quotations can be converted' };
       }
 
-      const opsUser = state.users.find((u) => u.role === 'pricing_ops')?.name || currentUser.name;
-      const { shipment, duplicate } = buildShipmentFromQuotation(quote, state.shipments, opsUser);
+      const opsUser = state.users.find((u) => u.role === 'pricing_ops' && u.status === 'ACTIVE')?.name || currentUser.name;
+      let result: ReturnType<typeof buildShipmentFromQuotation>;
+      try {
+        result = buildShipmentFromQuotation(quote, state.shipments, opsUser, state.company);
+      } catch (cause) {
+        const error = cause instanceof Error ? cause.message : 'Invalid quotation';
+        pushToast({
+          title: prefs.lang === 'vi'
+            ? quote.convertedShipmentId
+              ? 'Báo giá đã liên kết với một lô hàng. Kiểm tra lịch sử và đồng bộ trước khi chuyển lại.'
+              : 'Chưa thể tạo lô hàng. Kiểm tra phương án, giá cước, số lượng và tỷ giá của báo giá.'
+            : error,
+          tone: 'error',
+        });
+        return { error };
+      }
+      const { shipment, duplicate } = result;
+      const hasArchivedShipment = () => [...cloudConfirmedRef.current.values()].some((row) =>
+        row.kind === 'shipment' && row.deleted && (row.entityId === shipment.id || row.storage.payload.sourceQuoteId === quote.id));
+      if (!duplicate && hasArchivedShipment()) {
+        const error = prefs.lang === 'vi' ? 'Lô hàng của báo giá đã được lưu trữ. Kiểm tra lịch sử trước khi tạo lại.' : 'This quotation has an archived shipment. Review its history before recreating it.';
+        pushToast({ title: error, tone: 'error' });
+        return { error };
+      }
 
       if (duplicate) {
         pushToast({
@@ -1720,21 +1757,24 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         return { shipment, duplicate: true };
       }
 
-      setState((prev) => ({
-        ...prev,
-        shipments: [shipment, ...prev.shipments],
-        quotations: prev.quotations.map((q) =>
-          q.id === quote.id ? { ...q, status: 'WON', convertedShipmentId: shipment.id } : q
-        ),
-        auditLogs: appendAudit(
-          prev,
-          'shipments',
-          'QUOTE_CONVERTED_TO_SHIPMENT',
-          `Chuyển đổi ${quote.quoteNo} → Lô hàng ${shipment.jobNo} (Key: ${shipment.idempotencyKey})`,
-          shipment.jobNo,
-          'INFO'
-        ),
-      }));
+      setState((prev) => {
+        if (hasArchivedShipment() || prev.shipments.some((existing) => existing.id === shipment.id || existing.sourceQuoteId === quote.id)) return prev;
+        return {
+          ...prev,
+          shipments: [shipment, ...prev.shipments],
+          quotations: prev.quotations.map((q) =>
+            q.id === quote.id ? { ...q, status: 'WON', convertedShipmentId: shipment.id } : q
+          ),
+          auditLogs: appendAudit(
+            prev,
+            'shipments',
+            'QUOTE_CONVERTED_TO_SHIPMENT',
+            `Chuyển đổi ${quote.quoteNo} → Lô hàng ${shipment.jobNo} (Key: ${shipment.idempotencyKey})`,
+            shipment.jobNo,
+            'INFO'
+          ),
+        };
+      });
 
       pushToast({
         title: prefs.lang === 'vi' ? `Đã tạo lô hàng ${shipment.jobNo} từ ${quote.quoteNo}` : `Created shipment ${shipment.jobNo} from ${quote.quoteNo}`,
@@ -1742,8 +1782,66 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       });
       return { shipment, duplicate: false };
     },
-    [appendAudit, currentUser.name, prefs.lang, pushToast, state.quotations, state.shipments, state.users]
+    [appendAudit, currentUser.name, prefs.lang, pushToast, state.company, state.quotations, state.shipments, state.users]
   );
+
+  const isShipmentCloudConfirmed = useCallback((shipmentId: string): boolean => {
+    const snapshot = latestStateRef.current;
+    const target = snapshot.shipments.find((shipment) => shipment.id === shipmentId);
+    const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+    const stored = cloudConfirmedRef.current.get(`shipment::${shipmentId}`);
+    if (!cloudAuthActiveRef.current || !cloudHydratedRef.current || !snapshot.isAuthenticated || actor?.status !== 'ACTIVE'
+      || !target || !stored || stored.deleted || !canAccessSalesScopedRecord(actor, target.salesOwnerId, snapshot.users)) return false;
+    try { captureCrmSession(snapshot.currentUserId).assertCurrent(); } catch { return false; }
+    try { return isShipmentBookingPrintConfirmed(target, stored.storage.payload as unknown as Shipment, true); }
+    catch { return false; }
+  }, []);
+
+  const updateShipmentOperations = useCallback((shipmentId: string, input: ShipmentOperations, expected: ShipmentOperations) => {
+    const snapshot = latestStateRef.current;
+    const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+    const target = snapshot.shipments.find((shipment) => shipment.id === shipmentId);
+    if (!snapshot.isAuthenticated || actor?.status !== 'ACTIVE' || !hasPermission(actor.role, 'shipment:write')
+      || !target || !canAccessSalesScopedRecord(actor, target.salesOwnerId, snapshot.users)) throw new ShipmentOperationsError('FORBIDDEN');
+    if (cloudAuthActiveRef.current && !cloudHydratedRef.current) throw new ShipmentOperationsError('CLOUD_NOT_READY');
+    const generation = cloudGenerationRef.current;
+    let cloudSession: ReturnType<typeof captureCrmSession> | undefined;
+    if (cloudAuthActiveRef.current) {
+      try { cloudSession = captureCrmSession(actor.id); cloudSession.assertCurrent(); }
+      catch { throw new ShipmentOperationsError('FORBIDDEN'); }
+    }
+    // Validate against the latest local projection. Remote revision conflicts continue
+    // through the existing workspace sync/recovery path, without a parallel writer.
+    const desired = readShipmentOperations(applyShipmentOperations(target, input, expected));
+    const operationAuditId = `aud-${crypto.randomUUID()}`;
+    flushSync(() => setState((previous) => {
+      const current = previous.shipments.find((shipment) => shipment.id === shipmentId);
+      const currentActor = previous.users.find((user) => user.id === previous.currentUserId);
+      if (!previous.isAuthenticated || previous.currentUserId !== actor.id || currentActor?.status !== 'ACTIVE'
+        || !hasPermission(currentActor.role, 'shipment:write') || generation !== cloudGenerationRef.current || !current
+        || !canAccessSalesScopedRecord(currentActor, current.salesOwnerId, previous.users)
+        || !sameShipmentOperations(readShipmentOperations(current), expected)) return previous;
+      try { cloudSession?.assertCurrent(); } catch { return previous; }
+      return {
+        ...previous,
+        shipments: previous.shipments.map((shipment) => shipment.id === shipmentId ? applyShipmentOperations(shipment, input, expected) : shipment),
+        auditLogs: appendAudit(previous, 'shipments', 'OPERATIONS_UPDATED', `Cập nhật booking / vận hành ${target.jobNo}`, target.jobNo)
+          .map((entry, index) => index === 0 ? { ...entry, id: operationAuditId } : entry),
+      };
+    }));
+    const committedState = latestStateRef.current;
+    const committed = committedState.shipments.find((shipment) => shipment.id === shipmentId);
+    const committedActor = committedState.users.find((user) => user.id === committedState.currentUserId);
+    if (!committedState.isAuthenticated || committedState.currentUserId !== actor.id || committedActor?.status !== 'ACTIVE'
+      || !hasPermission(committedActor.role, 'shipment:write') || generation !== cloudGenerationRef.current
+      || committed && !canAccessSalesScopedRecord(committedActor, committed.salesOwnerId, committedState.users)) {
+      throw new ShipmentOperationsError('FORBIDDEN');
+    }
+    try { cloudSession?.assertCurrent(); } catch { throw new ShipmentOperationsError('FORBIDDEN'); }
+    if (!committed || !sameShipmentOperations(readShipmentOperations(committed), desired)
+      || !committedState.auditLogs.some((entry) => entry.id === operationAuditId)) throw new ShipmentOperationsError('SHIPMENT_CHANGED');
+    pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật thông tin vận hành, đang chờ đồng bộ' : 'Operational details updated; synchronization is pending', tone: 'info' });
+  }, [appendAudit, prefs.lang, pushToast]);
 
   const advanceShipmentMilestone = useCallback(
     (shipmentId: string, milestoneId: string, status: ShipmentStatus) => {
@@ -1818,12 +1916,12 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         ...prev,
         shipments: prev.shipments.map((s) => {
           if (s.id !== shipmentId) return s;
-          const containers = [...s.containers, container];
-          const teu = containers.reduce((sum, c) => sum + (c.type.startsWith('20') ? 1 : 2), 0);
+          const containers = registerShipmentContainer(s.containers, container);
+          const teu = calculateTeu(containers);
           return { ...s, containers, teu };
         }),
       }));
-      pushToast({ title: prefs.lang === 'vi' ? `Đã thêm container ${container.containerNo}` : `Added container ${container.containerNo}`, tone: 'success' });
+      pushToast({ title: prefs.lang === 'vi' ? `Đã ghi nhận container ${container.containerNo}` : `Recorded container ${container.containerNo}`, tone: 'success' });
     },
     [prefs.lang, pushToast]
   );
@@ -1860,7 +1958,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           prev,
           'finance',
           'PROFIT_APPROVED',
-          `Phê duyệt lợi nhuận ${target.jobNo} — GP: $${fin.actualGrossProfitUsd}, Commission: $${fin.commissionUsd}`,
+          `Phê duyệt lợi nhuận ${target.jobNo} — GP: $${fin.actualGrossProfitUsd}, Commission: $${fin.commissionUsd}, Overhead: $${fin.overheadUsd}, Net: $${fin.netProfitUsd}`,
           target.jobNo,
           'INFO'
         ),
@@ -1875,74 +1973,137 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   );
 
   const recordInvoicePayment = useCallback(
-    (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>) => {
-      setState((prev) => {
-        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
-        const target = prev.invoices.find((i) => i.id === invoiceId);
+    (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>, paymentId?: string) => {
+      const snapshot = latestStateRef.current;
+      const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+      const reject = (error: string) => {
+        pushToast({ title: error, tone: 'error' });
+        return { ok: false, error };
+      };
+      if (!snapshot.isAuthenticated || !actor || actor.status !== 'ACTIVE' || !hasPermission(actor.role, 'finance:write')) {
+        return reject(prefs.lang === 'vi' ? 'Bạn không có quyền ghi nhận thanh toán.' : 'You do not have permission to record payments.');
+      }
+      if (cloudAuthActiveRef.current && !cloudHydratedRef.current) {
+        return reject(prefs.lang === 'vi' ? 'Chờ đồng bộ dữ liệu trước khi ghi nhận thanh toán.' : 'Wait for workspace synchronization before recording a payment.');
+      }
+      const target = snapshot.invoices.find((invoice) => invoice.id === invoiceId);
+      if (!target) return reject(prefs.lang === 'vi' ? 'Không tìm thấy hóa đơn.' : 'Invoice not found.');
+      const entry: PaymentRecord = {
+        ...payment, id: paymentId ?? `pay-${crypto.randomUUID()}`, recordedBy: actor.name,
+      };
+      const posting = applyInvoicePayment(target, entry);
+      if (!posting.ok) {
+        const messages = {
+          INVALID_AMOUNT: ['Số tiền phải lớn hơn 0 và có tối đa 2 chữ số thập phân.', 'Enter a positive USD amount with no more than two decimal places.'],
+          OVERPAYMENT: ['Số tiền thanh toán vượt số dư còn lại của hóa đơn.', 'The payment exceeds the remaining invoice balance.'],
+          INVALID_INVOICE: ['Số dư và lịch sử thanh toán không nhất quán. Cần đối soát hóa đơn trước.', 'The invoice balance and payment ledger need reconciliation before posting.'],
+          INVALID_PAYMENT: ['Thông tin thanh toán chưa hợp lệ.', 'The payment details are invalid.'],
+          KEY_CONFLICT: ['Lần thanh toán này đã được ghi nhận với nội dung khác. Kiểm tra lịch sử trước khi thử lại.', 'This payment ID was already used with different details. Check payment history before retrying.'],
+        };
+        return reject(messages[posting.error][prefs.lang === 'vi' ? 0 : 1]);
+      }
+      if (posting.duplicate) return { ok: true, duplicate: true };
+      // These explicit financial actions need their result to reflect the local
+      // commit before the caller closes its modal or accepts another payment.
+      flushSync(() => setState((prev) => {
+        const currentActor = prev.users.find((user) => user.id === actor.id);
+        if (!prev.isAuthenticated || prev.currentUserId !== actor.id || currentActor?.status !== 'ACTIVE'
+          || !hasPermission(currentActor.role, 'finance:write')) return prev;
+        const current = prev.invoices.find((invoice) => invoice.id === invoiceId);
+        if (!current) return prev;
+        const checked = applyInvoicePayment(current, entry);
+        if (!checked.ok || checked.duplicate) return prev;
         return {
           ...prev,
-          invoices: prev.invoices.map((inv) => {
-            if (inv.id !== invoiceId) return inv;
-            const newPaid = roundCurrency(Math.min(inv.amountUsd, inv.paidUsd + payment.amountUsd), 'USD');
-            const status: Invoice['status'] =
-              newPaid >= inv.amountUsd - 0.01 ? 'PAID' : newPaid > 0 ? 'PARTIAL' : inv.status;
-            return {
-              ...inv,
-              paidUsd: newPaid,
-              status,
-              payments: [
-                ...inv.payments,
-                { ...payment, id: `pay-${Date.now().toString(36)}`, recordedBy: actor.name },
-              ],
-            };
-          }),
+          invoices: prev.invoices.map((invoice) => invoice.id === invoiceId ? checked.invoice : invoice),
           auditLogs: appendAudit(
             prev,
             'finance',
             'PAYMENT_RECORDED',
-            `Ghi nhận thanh toán $${payment.amountUsd} cho hóa đơn ${target?.invoiceNo || invoiceId}`,
-            target?.invoiceNo
+            `Ghi nhận thanh toán $${checked.payment.amountUsd} cho hóa đơn ${current.invoiceNo}`,
+            current.invoiceNo
           ),
         };
-      });
-      pushToast({ title: prefs.lang === 'vi' ? 'Đã ghi nhận thanh toán' : 'Payment recorded', tone: 'success' });
+      }));
+      const committedState = latestStateRef.current;
+      const committedActor = committedState.users.find((user) => user.id === actor.id);
+      const committedInvoice = committedState.invoices.find((invoice) => invoice.id === invoiceId);
+      const committed = committedInvoice ? applyInvoicePayment(committedInvoice, entry) : undefined;
+      if (committedState.currentUserId !== actor.id || !committedState.isAuthenticated || committedActor?.status !== 'ACTIVE'
+        || !hasPermission(committedActor.role, 'finance:write') || !committed?.ok || !committed.duplicate) {
+        return reject(prefs.lang === 'vi' ? 'Thanh toán chưa được ghi nhận. Dữ liệu hoặc quyền truy cập đã thay đổi; kiểm tra lại số dư.' : 'The payment was not recorded. Data or access changed; check the current balance.');
+      }
+      pushToast({ title: cloudAuthActiveRef.current
+        ? prefs.lang === 'vi' ? 'Đã ghi nhận thanh toán cục bộ, đang chờ đồng bộ.' : 'Payment recorded locally; synchronization pending.'
+        : prefs.lang === 'vi' ? 'Đã ghi nhận thanh toán' : 'Payment recorded', tone: cloudAuthActiveRef.current ? 'info' : 'success' });
+      return { ok: true, duplicate: false };
     },
     [appendAudit, prefs.lang, pushToast]
   );
 
   const createInvoiceForShipment = useCallback(
     (shipmentId: string, type: 'AR' | 'AP') => {
-      const shipment = state.shipments.find((s) => s.id === shipmentId);
-      if (!shipment) return;
-      const fin = calculateShipmentReconciliation(shipment, state.company.usdToCurrency);
-      const amount = type === 'AR' ? fin.actualSellUsd : fin.actualBuyUsd;
-      const today = new Date();
-      const due = new Date(today.getTime() + 30 * 86400_000);
-      const invoiceNo = `${type}-2026-${String(state.invoices.length + 895).padStart(4, '0')}`;
-      const invoice: Invoice = {
-        id: `inv-${Date.now().toString(36)}`,
-        invoiceNo,
-        type,
-        shipmentId: shipment.id,
-        shipmentJobNo: shipment.jobNo,
-        counterpartyName: type === 'AR' ? shipment.customerName : shipment.carrierName,
-        currency: 'USD',
-        amountOriginal: amount,
-        amountUsd: amount,
-        paidUsd: 0,
-        issueDate: today.toISOString().slice(0, 10),
-        dueDate: due.toISOString().slice(0, 10),
-        status: 'ISSUED',
-        payments: [],
+      const snapshot = latestStateRef.current;
+      const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+      const reject = (error: string) => {
+        pushToast({ title: error, tone: 'error' });
+        return { error };
       };
-      setState((prev) => ({
-        ...prev,
-        invoices: [invoice, ...prev.invoices],
-        auditLogs: appendAudit(prev, 'finance', 'INVOICE_ISSUED', `Phát hành hóa đơn ${invoiceNo} ($${amount}) cho ${shipment.jobNo}`, invoiceNo),
+      if (!snapshot.isAuthenticated || !actor || actor.status !== 'ACTIVE' || !hasPermission(actor.role, 'finance:write')) {
+        return reject(prefs.lang === 'vi' ? 'Bạn không có quyền phát hành hóa đơn.' : 'You do not have permission to issue invoices.');
+      }
+      if (cloudAuthActiveRef.current && !cloudHydratedRef.current) {
+        return reject(prefs.lang === 'vi' ? 'Chờ đồng bộ dữ liệu trước khi phát hành hóa đơn.' : 'Wait for workspace synchronization before issuing an invoice.');
+      }
+      const shipment = snapshot.shipments.find((item) => item.id === shipmentId);
+      if (!shipment) return reject(prefs.lang === 'vi' ? 'Không tìm thấy lô hàng.' : 'Shipment not found.');
+      let result: ReturnType<typeof buildInvoiceFromShipment>;
+      try {
+        result = buildInvoiceFromShipment(shipment, type, snapshot.invoices, snapshot.company.usdToCurrency);
+      } catch (cause) {
+        return reject(prefs.lang === 'vi'
+          ? 'Chưa thể phát hành hóa đơn. Kiểm tra số tiền và tỷ giá của lô hàng; số tiền phải lớn hơn 0.'
+          : cause instanceof Error ? cause.message : 'Unable to issue the invoice.');
+      }
+      const { invoice, duplicate } = result;
+      const hasArchivedInvoice = () => [...cloudConfirmedRef.current.values()].some((row) =>
+        row.kind === 'invoice' && row.deleted && (row.entityId === invoice.id
+          || (row.storage.payload.shipmentId === shipmentId && row.storage.payload.type === type)));
+      if (!duplicate && hasArchivedInvoice()) {
+        return reject(prefs.lang === 'vi' ? 'Hóa đơn cho lô hàng này đã được lưu trữ. Kiểm tra lịch sử; không phát hành lại toàn bộ số tiền.' : 'An invoice for this shipment is archived. Review its history before reissuing the full amount.');
+      }
+      if (duplicate) {
+        pushToast({ title: prefs.lang === 'vi' ? `Đã có hóa đơn ${invoice.invoiceNo} cho lô hàng này.` : `Invoice ${invoice.invoiceNo} already exists for this shipment.`, tone: 'warning' });
+        return result;
+      }
+      flushSync(() => setState((prev) => {
+        const currentActor = prev.users.find((user) => user.id === actor.id);
+        if (!prev.isAuthenticated || prev.currentUserId !== actor.id || currentActor?.status !== 'ACTIVE'
+          || !hasPermission(currentActor.role, 'finance:write')
+          || hasArchivedInvoice() || prev.invoices.some((existing) => existing.id === invoice.id || (existing.shipmentId === shipmentId && existing.type === type))) return prev;
+        return {
+          ...prev,
+          invoices: [invoice, ...prev.invoices],
+          auditLogs: appendAudit(prev, 'finance', 'INVOICE_ISSUED', `Phát hành hóa đơn ${invoice.invoiceNo} ($${invoice.amountUsd}) cho ${shipment.jobNo}`, invoice.invoiceNo),
+        };
       }));
-      pushToast({ title: prefs.lang === 'vi' ? `Đã phát hành ${invoiceNo}` : `Issued ${invoiceNo}`, tone: 'success' });
+      const committedState = latestStateRef.current;
+      const committedActor = committedState.users.find((user) => user.id === actor.id);
+      const committed = committedState.invoices.find((existing) => existing.shipmentId === shipmentId && existing.type === type);
+      if (committedState.currentUserId !== actor.id || !committedState.isAuthenticated || committedActor?.status !== 'ACTIVE'
+        || !hasPermission(committedActor.role, 'finance:write') || !committed) {
+        return reject(prefs.lang === 'vi' ? 'Hóa đơn chưa được phát hành. Dữ liệu hoặc quyền truy cập đã thay đổi.' : 'The invoice was not issued because data or access changed.');
+      }
+      if (committed !== invoice) {
+        pushToast({ title: prefs.lang === 'vi' ? `Đã có hóa đơn ${committed.invoiceNo} cho lô hàng này.` : `Invoice ${committed.invoiceNo} already exists for this shipment.`, tone: 'warning' });
+        return { invoice: committed, duplicate: true };
+      }
+      pushToast({ title: cloudAuthActiveRef.current
+        ? prefs.lang === 'vi' ? `Đã tạo ${invoice.invoiceNo} cục bộ, đang chờ đồng bộ.` : `Invoice ${invoice.invoiceNo} created locally; synchronization pending.`
+        : prefs.lang === 'vi' ? `Đã phát hành ${invoice.invoiceNo}` : `Issued ${invoice.invoiceNo}`, tone: cloudAuthActiveRef.current ? 'info' : 'success' });
+      return result;
     },
-    [appendAudit, prefs.lang, pushToast, state.company.usdToCurrency, state.invoices.length, state.shipments]
+    [appendAudit, prefs.lang, pushToast]
   );
 
   const updateKpiTarget = useCallback((target: KpiTarget) => {
@@ -3493,6 +3654,8 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         reviewQuotation,
         markQuotationStatus,
         convertQuotationToShipment,
+        isShipmentCloudConfirmed,
+        updateShipmentOperations,
         advanceShipmentMilestone,
         updateShipmentActualCost,
         addContainerToShipment,

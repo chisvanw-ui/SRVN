@@ -13,8 +13,12 @@ export function validateProductionEnvironment(env, firebaseConfig = {}) {
   } catch { problems.push('APP_URL must be the public HTTPS origin without a path or query.'); }
   if (!env.SESSION_SECRET || env.SESSION_SECRET.trim().length < 32) problems.push('Set SESSION_SECRET to a unique value with at least 32 characters.');
   if (env.ENABLE_QA_LOGIN === 'true' || env.QA_DEMO_PASSWORD) problems.push('Remove QA credentials and disable ENABLE_QA_LOGIN in production.');
-  if (!(env.FIREBASE_PROJECT_ID || env.GOOGLE_CLOUD_PROJECT || firebaseConfig.projectId)) problems.push('Configure the Firebase project ID.');
-  if (!(env.FIRESTORE_DATABASE_ID || firebaseConfig.firestoreDatabaseId)) problems.push('Configure the Firestore database ID explicitly.');
+  const projectId = env.FIREBASE_PROJECT_ID || env.GOOGLE_CLOUD_PROJECT || firebaseConfig.projectId;
+  const databaseId = env.FIRESTORE_DATABASE_ID || firebaseConfig.firestoreDatabaseId;
+  if (!projectId) problems.push('Configure the Firebase project ID.');
+  if (!databaseId) problems.push('Configure the Firestore database ID explicitly.');
+  if (firebaseConfig.projectId && projectId !== firebaseConfig.projectId) problems.push('Backend Firebase project must match firebase-applet-config.json used by the frontend.');
+  if (firebaseConfig.firestoreDatabaseId && databaseId !== firebaseConfig.firestoreDatabaseId) problems.push('Backend Firestore database must match firebase-applet-config.json used by the frontend.');
   if (env.FIRESTORE_EMULATOR_HOST || env.FIREBASE_AUTH_EMULATOR_HOST) problems.push('Emulator endpoints must not be set in production.');
   if (env.SMTP_HOST) {
     const port = Number(env.SMTP_PORT || 587);
@@ -24,6 +28,13 @@ export function validateProductionEnvironment(env, firebaseConfig = {}) {
     if (port != 465 && env.SMTP_SECURE !== 'true' && env.SMTP_REQUIRE_TLS === 'false') problems.push('SMTP must use TLS or require STARTTLS.');
   }
   return problems;
+}
+
+export function assertProductionEnvironment(env = process.env, firebaseConfig) {
+  if (env.NODE_ENV !== 'production') return;
+  const config = firebaseConfig ?? JSON.parse(readFileSync(new URL('../firebase-applet-config.json', import.meta.url), 'utf8'));
+  const problems = validateProductionEnvironment(env, config);
+  if (problems.length) throw new Error(`Production configuration is incomplete:\n${problems.map((problem) => `- ${problem}`).join('\n')}`);
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {

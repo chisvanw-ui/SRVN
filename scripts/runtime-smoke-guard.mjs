@@ -89,6 +89,7 @@ const originalListen = net.Server.prototype.listen;
 net.Server.prototype.listen = function (...args) {
   this.once('listening', () => {
     const address = this.address();
+    record('server-listening');
     if (address && typeof address === 'object' && process.connected) {
       process.send({ kind: 'runtime-smoke-listening', address: address.address, port: address.port });
     }

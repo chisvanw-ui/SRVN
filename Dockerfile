@@ -15,7 +15,7 @@ COPY --from=build --chown=node:node /app/dist ./dist
 COPY --chown=node:node server.ts firebase-applet-config.json ./
 COPY --chown=node:node server ./server
 COPY --chown=node:node src/domain ./src/domain
-COPY --chown=node:node scripts/check-production-env.mjs ./scripts/check-production-env.mjs
+COPY --chown=node:node scripts/check-production-env.mjs scripts/check-production-data.ts ./scripts/
 USER node
 EXPOSE 8080
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 CMD node -e "fetch('http://127.0.0.1:'+process.env.PORT+'/api/health').then(r=>process.exit(r.ok?0:1)).catch(()=>process.exit(1))"

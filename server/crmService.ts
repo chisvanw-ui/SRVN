@@ -91,7 +91,7 @@ function canRead(actor: Staff, owner: Staff): boolean {
 }
 function canWrite(actor: Staff, owner: Staff): boolean { return WRITERS.includes(actor.role) && (globalStaff(actor) || ownTeam(actor, owner)); }
 function canReview(actor: Staff, request: StoredRequest, owners: Map<string, Staff>): boolean {
-  if (actor.status !== 'ACTIVE' || request.participantIds.includes(actor.uid) || !request.reviewerIds.includes(actor.uid)) return false;
+  if (actor.status !== 'ACTIVE' || request.requesterId === actor.uid || request.participantIds.includes(actor.uid) || !request.reviewerIds.includes(actor.uid)) return false;
   return globalStaff(actor) || actor.role === 'sales_manager' && [...owners.values()].every((owner) => ownTeam(actor, owner));
 }
 function ensureWriter(actor: Staff): void { if (!WRITERS.includes(actor.role)) fail(403, 'CRM_WRITE_FORBIDDEN', 'Vai trò hiện tại không được thay đổi khách hàng.'); }
@@ -326,13 +326,13 @@ function finishRequest(result: { request: CustomerTransferRequestView; changedCu
   return result;
 }
 
-async function reviewers(context: Context, participants: Staff[]): Promise<string[]> {
+async function reviewers(context: Context, participants: Staff[], requesterId: string): Promise<string[]> {
   const directory = await context.tx.get(context.db.collection('users').limit(MAX_DIRECTORY + 1));
   if (directory.size > MAX_DIRECTORY) fail(503, 'CRM_DIRECTORY_LIMIT', 'Cần cấu hình danh mục người duyệt trước khi tiếp tục.');
   const result: string[] = [];
   for (const doc of directory.docs) {
     let staff = profile(doc.id, doc.data());
-    if (!staff || staff.status !== 'ACTIVE' || participants.some((person) => person.uid === staff!.uid)) continue;
+    if (!staff || staff.status !== 'ACTIVE' || staff.uid === requesterId || participants.some((person) => person.uid === staff!.uid)) continue;
     if (staff.role === 'super_admin') {
       const marker = await context.tx.get(context.db.doc(`admins/${staff.uid}`));
       staff = { ...staff, admin: marker.exists && marker.get('uid') === staff.uid };
@@ -410,7 +410,8 @@ export class CrmService {
     if (Object.keys(source).some((field) => !allowed.includes(field))) fail(400, 'INVALID_CUSTOMER_FIELDS', 'Khách hàng mới có trường không được hỗ trợ.');
     const normalized = taxIdentity(source.taxCode ?? '', source.country);
     const country = countryCode(source.country);
-    if (!stages.includes(String(source.stage)) || !segments.includes(String(source.segment))) fail(400, 'INVALID_INPUT', 'Phân loại khách hàng không hợp lệ.');
+    if (typeof source.stage !== 'string' || !stages.includes(source.stage)
+        || typeof source.segment !== 'string' || !segments.includes(source.segment)) fail(400, 'INVALID_INPUT', 'Phân loại khách hàng không hợp lệ.');
     if (!Array.isArray(source.contacts) || source.contacts.length > 30) fail(400, 'INVALID_INPUT', 'Danh sách liên hệ không hợp lệ.');
     const contacts = source.contacts.map((item, index) => {
       const contact = inputObject(item);
@@ -459,6 +460,13 @@ export class CrmService {
       if (receipt.receipt) return result(record);
       if (record.storage.revision !== expectedRevision) fail(409, 'CUSTOMER_REVISION_CONFLICT', 'Khách hàng đã thay đổi. Tải lại trước khi sửa mã số thuế.');
       const oldClaim = await context.currentRegistry(record);
+      // Saving an unchanged identity must not invalidate pending transfers, whose
+      // consent is bound to this customer revision. Still consume the command key
+      // so an uncertain response can be retried without executing another intent.
+      if (record.customer.taxCode === taxCode && record.customer.country === country) {
+        receipt.save(customerKey);
+        return result(record);
+      }
       const newClaim = normalized ? oldClaim?.identity.key === normalized.key ? oldClaim : await context.registry(normalized) : null;
       if (newClaim?.data && newClaim.data.customerId !== customerKey) return duplicate(context, actor, newClaim);
       const customer = { ...record.customer, taxCode, country };
@@ -540,8 +548,8 @@ export class CrmService {
         await context.currentRegistry(swap);
         records.set(swapCustomerId, swap); legs.push(leg(swap, target, owner));
       }
-      const reviewerIds = await reviewers(context, participants);
-      if (!reviewerIds.length) fail(409, 'CUSTOMER_APPROVER_REQUIRED', 'Cần quản lý hoặc Admin độc lập, không tham gia chuyển khách hàng, để duyệt yêu cầu.');
+      const reviewerIds = await reviewers(context, participants, actor.uid);
+      if (!reviewerIds.length) fail(409, 'CUSTOMER_APPROVER_REQUIRED', 'Cần quản lý hoặc Admin độc lập, không phải người tạo yêu cầu hay bên giao/nhận, để duyệt.');
       const requestId = `cr_${fingerprint([actor.uid, key(input.idempotencyKey)]).slice(0, 40)}`;
       const existing = await context.tx.get(context.db.doc(`customer_transfer_requests/${requestId}`));
       if (existing.exists) fail(409, 'CUSTOMER_REQUEST_EXISTS', 'Mã yêu cầu đã tồn tại.');

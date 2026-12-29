@@ -181,6 +181,11 @@ export async function main() {
     const lockBytes = await readFile(path.join(repository, 'package-lock.json'));
     const plan = runtimeCopyPlan(dockerfile.toString());
     await stageRuntime(plan, runtimeRoot);
+    // Use an explicit demo target in this isolated copy, matching the fixture backend.
+    // The repository config and built frontend remain untouched; outbound traffic is blocked.
+    const fixtureConfigPath = path.join(runtimeRoot, 'firebase-applet-config.json');
+    const fixtureConfig = JSON.parse(await readFile(fixtureConfigPath, 'utf8'));
+    await writeFile(fixtureConfigPath, JSON.stringify({ ...fixtureConfig, projectId: 'demo-srvn-runtime', firestoreDatabaseId: '(default)' }));
     const packageJson = JSON.parse(await readFile(path.join(runtimeRoot, 'package.json'), 'utf8'));
     assert.equal(packageJson.scripts.prestart, 'node scripts/check-production-env.mjs', 'Follow the updated production prestart command.');
     assert.equal(packageJson.scripts.start, 'node server.ts', 'Follow the updated production entry point.');
@@ -211,6 +216,12 @@ export async function main() {
     const rejected = await run([...nodeFlags, 'scripts/check-production-env.mjs'], { cwd: runtimeRoot, env: envFor('invalid-preflight', { ENABLE_QA_LOGIN: 'true', QA_DEMO_PASSWORD: 'fixture-only-disabled-in-production', FIRESTORE_EMULATOR_HOST: '127.0.0.1:9' }) }, 1);
     assert.match(rejected, /Remove QA credentials/);
     assert.match(rejected, /Emulator endpoints must not be set/);
+    const directRejected = await run([...nodeFlags, 'server.ts'], {
+      cwd: runtimeRoot, env: envFor('invalid-direct-start', { SESSION_SECRET: '' }),
+    }, 1);
+    assert.match(directRejected, /Sunrise server failed to start/);
+    assert.equal((await events(path.join(controlRoot, 'invalid-direct-start.ndjson'))).some((event) => event.event === 'server-listening'), false,
+      'Direct production startup must reject invalid configuration before opening a socket.');
 
     const outside = path.join(temporaryRoot, 'outside-runtime.mjs');
     await writeFile(outside, 'throw new Error("An outside-runtime module must never execute");\n');
@@ -274,8 +285,8 @@ export async function main() {
     const stopped = await stop(server);
     assert.ok(stopped.code === 0 || stopped.signal === 'SIGTERM', `Production server exited unexpectedly: ${stopped.output}`);
     server = null;
-    const observed = (await Promise.all(['preflight', 'invalid-preflight', 'application'].map((label) => events(path.join(controlRoot, `${label}.ndjson`))))).flat();
-    assert.equal(observed.filter((event) => event.event === 'guard-ready').length, 3, 'Every application/preflight process must load the guard.');
+    const observed = (await Promise.all(['preflight', 'invalid-preflight', 'invalid-direct-start', 'application'].map((label) => events(path.join(controlRoot, `${label}.ndjson`))))).flat();
+    assert.equal(observed.filter((event) => event.event === 'guard-ready').length, 4, 'Every application/preflight process must load the guard.');
     assert.deepEqual(observed.filter((event) => ['network-blocked', 'module-blocked'].includes(event.event)), [], 'Application code attempted an outbound request or escaped the staged runtime.');
     const modules = [...new Set(observed.filter((event) => event.event === 'module').map((event) => event.path))];
     assert.ok(modules.some((entry) => entry.startsWith('node_modules/express/')), 'Verify that real installed production dependencies were loaded.');
@@ -287,14 +298,15 @@ export async function main() {
       npmCommand: `npm ${ciArguments.join(' ')}`, runtimeCopies: plan,
       installedLockedPackages: installed.filter((entry) => entry.exists).length, devOnlyPackagesInstalled: unexpectedDev,
       loadedModuleFiles: modules.length, productionDependencyModuleFiles: modules.filter((entry) => entry.startsWith('node_modules/')).length,
-      preflightChecks: 2, guardChecks: 5, applicationOutboundAttempts: 0, moduleEscapes: 0,
+      preflightChecks: 3, guardChecks: 5, applicationOutboundAttempts: 0, moduleEscapes: 0,
+      fixtureConfigOverrides: ['projectId=demo-srvn-runtime', 'firestoreDatabaseId=(default)'],
       httpChecks: checks, durationMs: Date.now() - startedAt,
       limitations: ['No Docker image build/run or container USER/OS verification.', 'No live Firebase/ADC/SMTP/Gemini requests, valid-token flows or Enterprise database checks.', 'Consumes the existing dist build; does not execute the frontend or prove ZIP source freshness.'],
     };
     assert.equal(interrupted, false, 'Runtime verification was interrupted.');
     await mkdir(path.dirname(reportPath), { recursive: true });
     await writeFile(reportPath, `${JSON.stringify(report, null, 2)}\n`);
-    console.log(`PASS: ${checks.length} HTTP/PWA checks, 2 production preflights, 5 guard checks; ${report.installedLockedPackages} installed lockfile packages, ${modules.length} runtime module files, zero provider network attempts. Docker was not tested.`);
+    console.log(`PASS: ${checks.length} HTTP/PWA checks, 3 production preflights, 5 guard checks; ${report.installedLockedPackages} installed lockfile packages, ${modules.length} runtime module files, zero provider network attempts. Docker was not tested.`);
     console.log(`Evidence: ${path.relative(repository, reportPath)} (temporary runtime removed).`);
     return report;
   } finally {

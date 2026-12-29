@@ -232,6 +232,60 @@ try {
   await page.getByTestId('crm-tax-duplicate').waitFor({ state: 'hidden' });
   assert.equal(await page.getByTestId('fixture-tax').inputValue(), '');
   console.log('PASS: one-account transfer completes independently; cancellation requires a reason and keeps ownership; session renewal clears tax lookup.');
+
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  await page.goto(new URL('/tests/browser/operations.html', origin).href);
+  await page.getByTestId('fixture-open-operations').click();
+  await page.getByTestId('shipment-operation-bookingNo').fill('ACTUAL-FIXTURE-BOOKING');
+  await page.getByTestId('shipment-operation-vesselOrFlight').fill('Tàu đã được xác nhận trong fixture');
+  await page.getByTestId('shipment-operation-etd').fill('2027-01-10');
+  await page.getByTestId('shipment-operation-eta').fill('2027-01-09');
+  await page.getByTestId('shipment-operations-save').click();
+  await page.getByRole('alert').getByText('ETA không được sớm hơn ETD.', { exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => window.__operationsTest.submissions.length), 0);
+  await page.getByTestId('shipment-operation-eta').fill('2027-01-20');
+  await page.getByTestId('shipment-operations-save').evaluate((button) => { button.click(); button.click(); });
+  await page.getByTestId('shipment-operations-editor').waitFor({ state: 'hidden' });
+  assert.equal(await page.evaluate(() => window.__operationsTest.saved.length), 1);
+  assert.equal(await page.getByTestId('fixture-saved-booking').innerText(), 'ACTUAL-FIXTURE-BOOKING');
+  assert.equal(await page.getByTestId('fixture-booking-status').innerText(), 'DRAFT', 'Editing operational data must not confirm the carrier milestone');
+
+  await page.getByTestId('fixture-open-operations').click();
+  await page.getByTestId('shipment-operation-bookingNo').fill('UNSAVED-LOCAL-BOOKING');
+  await page.evaluate(() => window.__operationsHarness.remoteChange());
+  await page.getByTestId('shipment-operations-reload').waitFor();
+  assert.equal(await page.getByTestId('shipment-operations-save').isDisabled(), true);
+  await page.getByTestId('shipment-operations-reload').click();
+  assert.equal(await page.getByTestId('shipment-operation-bookingNo').inputValue(), 'SERVER-BOOKING');
+  await page.getByTestId('shipment-operation-bookingNo').fill('OLD-SESSION-DRAFT');
+  await page.evaluate(() => window.__operationsHarness.renewSession());
+  await page.waitForFunction(() => document.querySelector('[data-testid="shipment-operation-bookingNo"]')?.value === 'SERVER-BOOKING');
+  await page.screenshot({ path: 'test-results/operations-desktop.png', fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.evaluate(() => window.__operationsHarness.useEnglish());
+  await page.getByRole('heading', { name: 'Update operational details', exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'Operations editor must fit a 390px viewport');
+  assert.equal(await page.getByTestId('shipment-operations-form').evaluate((form) => form.scrollWidth <= form.clientWidth), true, 'Long job numbers and date fields must not overflow the form');
+  await page.screenshot({ path: 'test-results/operations-mobile.png', fullPage: true });
+  const previousCloseCount = await page.evaluate(() => window.__operationsTest.closed);
+  await page.evaluate(() => { window.__operationsTest.delayMs = 350; });
+  await page.getByTestId('shipment-operation-bookingNo').fill('LATE-OLD-SAVE');
+  await page.getByTestId('shipment-operations-save').click();
+  await page.evaluate(() => window.__operationsHarness.renewSession());
+  await page.waitForFunction(() => document.querySelector('[data-testid="shipment-operation-bookingNo"]')?.value === 'SERVER-BOOKING');
+  await page.waitForTimeout(400);
+  assert.equal(await page.evaluate(() => window.__operationsTest.closed), previousCloseCount, 'An old save completion must not close the new session editor');
+  assert.equal(await page.getByTestId('shipment-operation-bookingNo').inputValue(), 'SERVER-BOOKING');
+  await page.evaluate(() => window.__operationsHarness.changeShipment());
+  // A keyed dialog remounts for the new shipment. Wait for its keyboard focus
+  // before pressing Escape, rather than racing the dialog's focus effect.
+  await page.waitForFunction(() => {
+    const input = document.querySelector('[data-testid="shipment-operation-bookingNo"]');
+    return input?.value === 'NEXT-SHIPMENT' && input.closest('[role="dialog"]')?.contains(document.activeElement);
+  });
+  await page.keyboard.press('Escape');
+  await page.getByTestId('shipment-operations-editor').waitFor({ state: 'hidden' });
+  console.log('PASS: operational editor saves once, rejects invalid dates, reloads conflicts, resets session/shipment drafts, ignores stale saves and fits mobile VI/EN.');
   assert.deepEqual(failures, []);
   assert.equal(firestoreRequests, 0, 'Browser fixtures must not start live Firestore reads');
   console.log('PASS: browser workflows completed without live Firebase, SMTP or AI requests.');

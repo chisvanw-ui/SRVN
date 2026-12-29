@@ -38,6 +38,10 @@ const newCustomerForm = () => ({
   contactName: '', contactRole: 'Logistics Manager', contactEmail: '', contactPhone: '',
 });
 const taxSearchKey = (value: string) => value.normalize('NFKC').toUpperCase().replace(/[\s.\-‐‑‒–—―]/g, '');
+const newActivityForm = () => ({
+  type: 'FOLLOW_UP' as 'CALL' | 'EMAIL' | 'MEETING' | 'FOLLOW_UP' | 'CONTRACT',
+  summary: '', nextFollowUpDate: '',
+});
 
 export const CrmModule: React.FC = () => {
   const {
@@ -90,13 +94,6 @@ export const CrmModule: React.FC = () => {
   const identityChecked = !form.taxCode.trim() || (createCheck?.inputKey === createInputKey && createCheck.status === 'CLEAR');
   const crmReady = crm.enabled && crm.ready;
 
-  // Activity form state
-  const [actForm, setActForm] = useState({
-    type: 'FOLLOW_UP' as 'CALL' | 'EMAIL' | 'MEETING' | 'FOLLOW_UP' | 'CONTRACT',
-    summary: '',
-    nextFollowUpDate: '',
-  });
-
   const scopedCustomers = useMemo(
     () => state.customers.filter((c) => canAccessSalesScopedRecord(currentUser, c.ownerId, state.users)),
     [currentUser, state.customers, state.users]
@@ -148,6 +145,15 @@ export const CrmModule: React.FC = () => {
   );
 
   const selectedProfit = selectedCustomer ? profitabilityMap.get(selectedCustomer.id) : undefined;
+
+  // A note belongs to the account and session where it was started. Never carry a draft
+  // into the next selected account (including a fallback after a scoped snapshot removes it).
+  const activityKey = `${crm.sessionKey}:${selectedCustomer?.id || ''}`;
+  const activityKeyRef = useRef(activityKey); activityKeyRef.current = activityKey;
+  const [activityDraft, setActivityDraft] = useState(() => ({ key: activityKey, value: newActivityForm() }));
+  const actForm = activityDraft.key === activityKey ? activityDraft.value : newActivityForm();
+  const setActForm = (value: ReturnType<typeof newActivityForm>) => setActivityDraft({ key: activityKey, value });
+  useEffect(() => { setActivityDraft({ key: activityKey, value: newActivityForm() }); }, [activityKey]);
 
   const handleCreateCustomer = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -221,14 +227,14 @@ export const CrmModule: React.FC = () => {
 
   const handleLogActivity = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!selectedCustomer || !actForm.summary.trim()) return;
+    if (activityKeyRef.current !== activityKey || !selectedCustomer || !actForm.summary.trim()) return;
     addCustomerActivity(selectedCustomer.id, {
       date: new Date().toISOString().slice(0, 10),
       type: actForm.type,
       summary: actForm.summary.trim(),
       nextFollowUpDate: actForm.nextFollowUpDate || undefined,
     });
-    setActForm({ type: 'FOLLOW_UP', summary: '', nextFollowUpDate: '' });
+    setActForm(newActivityForm());
   };
 
   return (
@@ -542,7 +548,7 @@ export const CrmModule: React.FC = () => {
                     {lang === 'vi' ? 'Nhật ký tương tác & Follow-up' : 'Activity Timeline & Follow-ups'}
                   </h3>
                   {can('crm:write') && (
-                    <form onSubmit={handleLogActivity} className="mb-3 space-y-2">
+                    <form onSubmit={handleLogActivity} className="mb-3 space-y-2" data-testid="crm-activity-form">
                       <div className="flex gap-2">
                         <select
                           value={actForm.type}
@@ -565,6 +571,7 @@ export const CrmModule: React.FC = () => {
                         <input
                           type="text"
                           value={actForm.summary}
+                          data-testid="crm-activity-summary"
                           onChange={(e) => setActForm({ ...actForm, summary: e.target.value })}
                           placeholder={lang === 'vi' ? 'Ghi chú cuộc gọi, lịch hẹn, yêu cầu khách...' : 'Log call note, meeting summary...'}
                           className="flex-1 px-3 py-1.5 rounded-lg text-xs bg-white/80 dark:bg-slate-900 border border-slate-200 dark:border-slate-700 focus:outline-none focus:ring-2 focus:ring-blue-500"

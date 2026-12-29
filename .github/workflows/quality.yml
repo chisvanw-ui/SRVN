@@ -37,6 +37,7 @@ jobs:
       - run: npm run test:rules
       - run: npx playwright install --with-deps chromium
       - run: npm run test:browser
+      - run: npm run test:store-browser
       - run: python3 scripts/package-handoff.py
       - run: npm run build
       - run: npm run test:production

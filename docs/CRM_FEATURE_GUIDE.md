@@ -22,7 +22,7 @@ Khi đã tồn tại:
 2. Chọn **Chuyển một khách hàng**, Sales nhận và lý do. Người yêu cầu nhận khách ngoài scope sẽ là người nhận; không được dùng luồng này để phân công khách của người khác tùy ý.
 3. Kiểm tra chiều chuyển rồi gửi. Gửi yêu cầu chưa đổi người phụ trách.
 4. Sales còn lại nhận popup, mở chi tiết và xác nhận đồng ý hoặc từ chối. Nếu quản lý tạo đề xuất thay hai Sales thì cả hai cần đồng ý.
-5. Sau đủ đồng thuận, quản lý phù hợp nhận popup duyệt. Người duyệt phải độc lập với hai bên giao/nhận.
+5. Sau đủ đồng thuận, quản lý phù hợp nhận popup duyệt. Người duyệt phải độc lập với người tạo yêu cầu và hai bên giao/nhận. Nếu Sale Manager tạo đề nghị cho hai Sales trong team, Giám đốc/Admin khác phải duyệt; người tạo có thể hủy nhưng không được tự phê duyệt.
 
 ## 3. Hoán đổi hai khách hàng
 
@@ -37,8 +37,8 @@ Việc bàn giao chỉ thay người phụ trách hồ sơ CRM. Báo giá, lô h
 | Người dùng | Phạm vi |
 | --- | --- |
 | Sales Executive | Đọc/sửa hồ sơ mình phụ trách; gửi và phản hồi yêu cầu liên quan đến mình. Khách ngoài scope cần tra MST chính xác. |
-| Sales Manager | Đề xuất hoặc chuyển trực tiếp trong team hiện tại. Duyệt yêu cầu của team khi không phải bên giao/nhận. |
-| Giám đốc / Admin | Phạm vi toàn công ty; xử lý yêu cầu khác team khi độc lập với các bên. Quyền Admin vẫn cần marker và hồ sơ hoạt động hợp lệ. |
+| Sales Manager | Đề xuất hoặc chuyển trực tiếp trong team hiện tại. Duyệt yêu cầu của team khi không phải người tạo yêu cầu hoặc bên giao/nhận. |
+| Giám đốc / Admin | Phạm vi toàn công ty; duyệt yêu cầu khác team khi không phải người tạo yêu cầu hoặc bên giao/nhận. Quyền Admin vẫn cần marker và hồ sơ hoạt động hợp lệ. |
 
 Quyền chuyển trực tiếp trong team đã có của Manager vẫn được giữ qua **popup xác nhận có lý do**. API kiểm tra lại cả chủ cũ và người mới; Sales không có đường ghi `ownerId` trực tiếp.
 

@@ -92,6 +92,38 @@ describe.skipIf(!localEmulator)('Authoritative CRM transactions (loopback emulat
     expect((await db.collection('customer_commands').get()).size).toBe(2);
   });
 
+  it('rejects coerced stage and segment arrays before storing any customer data', async () => {
+    for (const invalid of [{ stage: ['WON'] }, { segment: ['SMB'] }, { stage: { value: 'NEW' } }, { segment: null }]) {
+      await expect(service.createCustomer(identity('sale_a'), { customer: { ...draft(), ...invalid }, idempotencyKey: commandKey() }))
+        .rejects.toMatchObject({ code: 'INVALID_INPUT', status: 400 });
+    }
+    for (const collection of ['workspace_records', 'customer_tax_identities', 'customer_commands', 'audit_logs']) {
+      expect((await db.collection(collection).get()).empty).toBe(true);
+    }
+    const won = await service.createCustomer(identity('sale_a'), { customer: { ...draft(), stage: 'WON' }, idempotencyKey: commandKey() });
+    expect(won.customer).toMatchObject({ stage: 'WON', segment: 'SMB', isLead: false });
+  });
+
+  it('preserves an unchanged identity revision and pending consent while recording a safe replay receipt', async () => {
+    const created = await create();
+    const request = await offer(created.customer.id);
+    const before = (await customerRef(created.customer.id).get()).data();
+    const claimBefore = (await db.doc('customer_tax_identities/VN__0123456789').get()).data();
+    const input = { taxCode: created.customer.taxCode, country: 'VN', expectedRevision: 1, idempotencyKey: commandKey() };
+    const unchanged = await service.updateIdentity(identity('sale_a'), created.customer.id, input);
+    expect(unchanged.storage.revision).toBe(1);
+    expect((await service.updateIdentity(identity('sale_a'), created.customer.id, input)).storage.revision).toBe(1);
+    expect((await customerRef(created.customer.id).get()).data()).toEqual(before);
+    expect((await db.doc('customer_tax_identities/VN__0123456789').get()).data()).toEqual(claimBefore);
+    expect((await db.collection('customer_commands').where('operation', '==', 'CUSTOMER_IDENTITY').get()).size).toBe(1);
+    expect((await db.collection('audit_logs').where('action', '==', 'CUSTOMER_IDENTITY_UPDATED').get()).empty).toBe(true);
+    await expect(service.updateIdentity(identity('sale_a'), created.customer.id, { ...input, taxCode: '0987654321' }))
+      .rejects.toMatchObject({ code: 'IDEMPOTENCY_CONFLICT' });
+    expect((await accept(request.id)).status).toBe('PENDING_APPROVAL');
+    expect((await service.approve(identity('manager_a'), request.id, { decision: 'APPROVE', expectedRevision: 2, idempotencyKey: commandKey() })).request.status).toBe('APPROVED');
+    await expect(service.updateIdentity(identity('sale_a'), created.customer.id, input)).rejects.toMatchObject({ code: 'CUSTOMER_SCOPE_FORBIDDEN' });
+  });
+
   it('keeps unidentified leads separate and moves normalized identities atomically', async () => {
     const one = await create('sale_a', ''); const two = await create('sale_b', '');
     expect(one.customer.taxCode).toBe(''); expect(two.customer.taxCode).toBe('');
@@ -173,6 +205,36 @@ describe.skipIf(!localEmulator)('Authoritative CRM transactions (loopback emulat
     expect(first.status).toBe('WAITING_CONSENT');
     await expect(service.respond(identity('sale_b'), request.id, { decision: 'ACCEPT', expectedRevision: 1, idempotencyKey: commandKey() })).rejects.toMatchObject({ code: 'REQUEST_REVISION_CONFLICT' });
     expect((await accept(request.id, 2, 'sale_b')).status).toBe('PENDING_APPROVAL');
+    const stored = (await db.doc(`customer_transfer_requests/${request.id}`).get()).data()!;
+    expect(stored.reviewerIds).not.toContain('manager_a');
+    expect(stored.viewerIds).toContain('manager_a');
+    expect((await service.listRequests(identity('manager_a'))).requests[0].allowedActions).toEqual(['CANCEL']);
+    for (const decision of ['APPROVE', 'REJECT']) {
+      await expect(service.approve(identity('manager_a'), request.id, { decision, expectedRevision: 3,
+        reason: 'Người tạo không được tự duyệt.', idempotencyKey: commandKey() })).rejects.toMatchObject({ code: 'CUSTOMER_APPROVAL_FORBIDDEN' });
+    }
+    expect((await customerRef(customer.id).get()).get('ownerId')).toBe('sale_a');
+    expect((await service.approve(identity('director'), request.id, { decision: 'APPROVE', expectedRevision: 3, idempotencyKey: commandKey() })).request.status).toBe('APPROVED');
+  });
+
+  it('requires an approver other than the maker and preserves cancellation for earlier proposals', async () => {
+    const { customer } = await create();
+    const request = await offer(customer.id, 1, 'sale_b', 'manager_a');
+    await accept(request.id, 1, 'sale_a');
+    await accept(request.id, 2, 'sale_b');
+    // A pre-upgrade request may still list its maker as a reviewer. Current
+    // authorization, not that sealed list alone, must enforce Maker-Checker.
+    await db.doc(`customer_transfer_requests/${request.id}`).update({ reviewerIds: ['manager_a', 'director', 'admin'] });
+    await expect(service.approve(identity('manager_a'), request.id, { decision: 'APPROVE', expectedRevision: 3, idempotencyKey: commandKey() }))
+      .rejects.toMatchObject({ code: 'CUSTOMER_APPROVAL_FORBIDDEN' });
+    expect((await service.respond(identity('manager_a'), request.id, { decision: 'CANCEL', expectedRevision: 3,
+      reason: 'Hủy đề nghị để phân công lại.', idempotencyKey: commandKey() })).request.status).toBe('CANCELLED');
+
+    await db.doc('users/director').update({ status: 'LOCKED' });
+    await db.doc('users/admin').update({ status: 'LOCKED' });
+    await expect(offer(customer.id, 1, 'sale_b', 'manager_a')).rejects.toMatchObject({ code: 'CUSTOMER_APPROVER_REQUIRED' });
+    expect((await db.collection('customer_transfer_requests').get()).size).toBe(1);
+    expect((await db.collection('customer_commands').where('operation', '==', 'CUSTOMER_REQUEST_CREATE').get()).size).toBe(1);
   });
 
   it('requires a director or verified Admin for cross-team requests', async () => {

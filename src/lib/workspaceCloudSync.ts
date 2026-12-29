@@ -77,6 +77,9 @@ export function canRoleWriteWorkspaceKind(role: RoleId | undefined, isAdminFlag:
 }
 
 export function serializeWorkspaceItem(kind: WorkspaceRecordKind, item: unknown): string {
+  // Preserve optional financial snapshots (including shipment.overheadUsd) and
+  // signed discount cost lines. Do not inject defaults into historical records:
+  // their missing overhead is interpreted as 0 only by the calculation engine.
   return JSON.stringify(item, (key, value) => {
     if (key === 'localDataBase64' && typeof value === 'string' && value.length > 4096) return undefined;
     if (kind === 'chat_message' && key === 'deliveryStatus' && value === 'SENDING') return 'SENT';

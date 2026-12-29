@@ -19,7 +19,7 @@ vi.mock('firebase/firestore', () => ({
     return vi.fn();
   },
 }));
-import { flushWorkspaceDiffs, subscribeWorkspaceRecords, requiresCustomerCommand } from '../workspaceCloudSync';
+import { decodeWorkspaceEnvelope, flushWorkspaceDiffs, serializeWorkspaceItem, subscribeWorkspaceRecords, requiresCustomerCommand } from '../workspaceCloudSync';
 
 const actor = { uid: 'admin', name: 'Admin', role: 'super_admin' as const, departmentId: 'sales' };
 const customer = (id: string) => ({ kind: 'customer' as const, entityId: id, payload: JSON.stringify({ id, ownerId: 'admin', companyName: id }), deleted: false });
@@ -51,6 +51,24 @@ describe('workspace writes acknowledge only complete successful batches', () => 
     ], { ...actor, role: 'sales_executive' });
     expect(result.failed.map((row) => row.reason)).toEqual(['FORBIDDEN', 'INVALID']);
     expect(sdk.commit).not.toHaveBeenCalled();
+  });
+  it('round-trips shipment overhead and the signed quotation discount without rewriting historical defaults', async () => {
+    const shipment = {
+      id: 'from-quote', salesOwnerId: 'admin', profitApproved: false, commissionRate: 0.1, overheadUsd: 50,
+      costLines: [{ id: 'discount', currency: 'USD', quotedBuy: 0, actualBuy: 0, quotedSell: -100, actualSell: -100 }],
+    };
+    const payload = serializeWorkspaceItem('shipment', shipment);
+    const result = await flushWorkspaceDiffs([{ kind: 'shipment', entityId: shipment.id, payload, deleted: false }], actor);
+    expect(result.written).toBe(1);
+    const stored = sdk.set.mock.calls[0][1];
+    expect(stored.payload).toEqual(shipment);
+    const decoded = decodeWorkspaceEnvelope('shipment__from-quote', stored);
+    expect(JSON.parse(decoded!.payload)).toEqual(shipment);
+
+    const { overheadUsd: _overhead, ...legacy } = shipment;
+    const legacyStored = buildWorkspaceStoredRecord('shipment', legacy.id, serializeWorkspaceItem('shipment', legacy), actor);
+    expect(legacyStored.payload).not.toHaveProperty('overheadUsd');
+    expect(JSON.parse(decodeWorkspaceEnvelope('shipment__from-quote', { ...legacyStored })!.payload)).not.toHaveProperty('overheadUsd');
   });
   it('keeps forbidden customer commands out of otherwise valid batches', async () => {
     const result = await flushWorkspaceDiffs([customer('a'), rate('r')], actor);

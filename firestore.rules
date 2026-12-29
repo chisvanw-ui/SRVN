@@ -466,6 +466,7 @@ service cloud.firestore {
         && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
         && data.payload is map && data.payload.size() <= 80
         && (data.kind == 'port' ? data.payload.code == data.entityId : data.payload.id == data.entityId)
+        && (data.kind != 'shipment' || (data.payload.get('overheadUsd', 0) is number && data.payload.get('overheadUsd', 0) >= 0))
         && data.deleted is bool
         && data.revision is int && data.revision >= 1
         && data.ownerId is string && data.ownerId.size() <= 128
@@ -509,7 +510,7 @@ service cloud.firestore {
     function canUpdateShipment(before, after) {
       let changed = after.payload.diff(before.payload).affectedKeys();
       let approvalFields = ['profitApproved', 'profitApprovedBy', 'profitApprovedAt'];
-      let moneyChanged = changed.hasAny(['costLines', 'commissionRate']);
+      let moneyChanged = changed.hasAny(['costLines', 'commissionRate', 'overheadUsd']);
       return before.ownerId == after.ownerId && (
         (isAdmin() || currentRole() in ['executive_director', 'pricing_ops'])
         || (currentRole() == 'finance_controller' && changed.hasOnly(approvalFields) && before.deleted == after.deleted)

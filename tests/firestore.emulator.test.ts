@@ -3,6 +3,9 @@ import { readFileSync } from 'node:fs';
 import { initializeTestEnvironment, assertSucceeds, assertFails, type RulesTestEnvironment } from '@firebase/rules-unit-testing';
 import { collection, doc, getDoc, getDocs, query, where, setDoc, deleteDoc, writeBatch, runTransaction, serverTimestamp, Timestamp } from 'firebase/firestore';
 import { buildWorkspaceStoredRecord, workspaceDocId, type WorkspaceStoredRecord } from '../src/domain/workspaceAccess';
+import { buildShipmentFromQuotation } from '../src/domain/logisticsEngine';
+import { buildInvoiceFromShipment } from '../src/domain/financeLedger';
+import { createInitialSeedState } from '../src/domain/seedData';
 import type { RoleId } from '../src/domain/types';
 
 const run = process.env.FIRESTORE_EMULATOR_HOST ? describe : describe.skip;
@@ -191,6 +194,59 @@ run('Firestore v2 emulator: actual authorization and query contracts', () => {
     await assertFails(update('finance', 'shipment', 'shipment-sales-a', (old) => ({ ...old, payload: { ...old.payload, costLines: [{ actualBuy: 9 }] } })));
     await assertFails(update('pricing', 'shipment', 'shipment-sales-a', (old) => ({ ...old, payload: { ...old.payload, costLines: [{ actualBuy: 10 }] } })));
     await assertSucceeds(update('pricing', 'shipment', 'shipment-sales-a', (old) => ({ ...old, payload: { ...old.payload, costLines: [{ actualBuy: 10 }], profitApproved: false } })));
+  });
+  it('reopens profit approval when a new overhead snapshot is added, changed or removed', async () => {
+    const approve = (old: WorkspaceStoredRecord) => ({ ...old, payload: { ...old.payload, profitApproved: true, profitApprovedBy: 'Director', profitApprovedAt: '2026-12-29' } });
+    const overhead = (old: WorkspaceStoredRecord) => ({ ...old, payload: { ...old.payload, overheadUsd: 50 } });
+    await assertSucceeds(update('director', 'shipment', 'shipment-sales-a2', approve));
+    await assertFails(update('pricing', 'shipment', 'shipment-sales-a2', overhead));
+    await assertFails(update('finance', 'shipment', 'shipment-sales-a2', (old) => ({ ...overhead(old), payload: { ...overhead(old).payload, profitApproved: false } })));
+    await assertSucceeds(update('pricing', 'shipment', 'shipment-sales-a2', (old) => ({ ...overhead(old), payload: { ...overhead(old).payload, profitApproved: false } })));
+    await assertSucceeds(update('director', 'shipment', 'shipment-sales-a2', approve));
+    await assertFails(update('pricing', 'shipment', 'shipment-sales-a2', (old) => ({ ...old, payload: { ...old.payload, overheadUsd: 75 } })));
+    const removeOverhead = (old: WorkspaceStoredRecord) => {
+      const { overheadUsd: _overhead, ...payload } = old.payload;
+      return { ...old, payload };
+    };
+    await assertFails(update('pricing', 'shipment', 'shipment-sales-a2', removeOverhead));
+    await assertSucceeds(update('pricing', 'shipment', 'shipment-sales-a2', (old) => {
+      const removed = removeOverhead(old);
+      return { ...removed, payload: { ...removed.payload, profitApproved: false } };
+    }));
+  });
+  it('rejects invalid shipment overhead while preserving historical shipments without the field', async () => {
+    for (const overheadUsd of [-1, '50', [50], null, Number.NaN]) {
+      await assertFails(update('pricing', 'shipment', 'shipment-sales-a2', (old) => ({
+        ...old, payload: { ...old.payload, overheadUsd, profitApproved: false },
+      })));
+    }
+    await assertSucceeds(update('pricing', 'shipment', 'shipment-sales-a2', (old) => ({
+      ...old, payload: { ...old.payload, overheadUsd: 0, profitApproved: false },
+    })));
+  });
+  it('rejects a competing shipment create from the same quote when both clients started with an empty snapshot', async () => {
+    const seed = createInitialSeedState();
+    const quotation = { ...seed.quotations[0], id: 'concurrent-conversion', convertedShipmentId: undefined, salesOwnerId: 'sales-a', salesOwnerName: 'Sales A' };
+    const first = buildShipmentFromQuotation(quotation, [], 'Operations A', seed.company).shipment;
+    const competing = buildShipmentFromQuotation(quotation, [], 'Operations B', seed.company).shipment;
+    expect(competing.id).toBe(first.id);
+    const db = dbFor('sales-a');
+    const ref = refs(db, 'shipment', first.id);
+    await assertSucceeds(setDoc(ref, { ...record('shipment', first.id, { ...first }, 'sales-a'), updatedAt: serverTimestamp() }));
+    await assertFails(setDoc(ref, { ...record('shipment', competing.id, { ...competing }, 'sales-a'), updatedAt: serverTimestamp() }));
+    expect((await getDoc(ref)).data()?.payload.opsOwnerName).toBe('Operations A');
+  });
+  it('rejects a competing full invoice create for the same shipment and type', async () => {
+    const seed = createInitialSeedState();
+    const shipment = { ...seed.shipments[0], id: 'invoice-create-race' };
+    const first = buildInvoiceFromShipment(shipment, 'AR', [], seed.company.usdToCurrency).invoice;
+    const competing = buildInvoiceFromShipment(shipment, 'AR', [], seed.company.usdToCurrency).invoice;
+    expect(competing.id).toBe(first.id);
+    const finance = dbFor('finance');
+    const admin = dbFor('admin');
+    await assertSucceeds(setDoc(refs(finance, 'invoice', first.id), { ...record('invoice', first.id, { ...first }, 'finance'), updatedAt: serverTimestamp() }));
+    await assertFails(setDoc(refs(admin, 'invoice', competing.id), { ...record('invoice', competing.id, { ...competing }, 'admin'), updatedAt: serverTimestamp() }));
+    expect((await getDoc(refs(finance, 'invoice', first.id))).data()?.payload.amountUsd).toBe(first.amountUsd);
   });
   it('keeps DM privacy even from nonparticipant administrators and denies private document readers', async () => {
     for (const uid of ['manager-a', 'admin']) await assertFails(getDoc(refs(dbFor(uid), 'chat_thread', 'dm-a-b')));

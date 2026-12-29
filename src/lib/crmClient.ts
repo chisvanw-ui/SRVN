@@ -133,41 +133,66 @@ async function request<T>(path: string, init: RequestInit, session: CrmSession, 
   return body as T;
 }
 
-interface CommandAttempt { fingerprint: string; key: string }
+interface CommandAttempt { fingerprint: string; key: string; expectedRevision?: number }
 const attempts = new Map<string, CommandAttempt>();
 const pending = new Map<string, { user: FirebaseUser; promise: Promise<unknown> }>();
 
-/** Store only a digest and random operation ID, never customer/contact data. */
-async function command<T>(path: string, method: 'POST' | 'PATCH', payload: unknown, session: CrmSession, validate: (body: Record<string, unknown>) => boolean): Promise<T> {
-  const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(JSON.stringify(canonical({ path, method, payload }))));
-  session.assertCurrent();
-  const fingerprint = Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, '0')).join('');
-  const storageKey = `sunrise_crm_command_v1:${session.uid}:${fingerprint}`;
-  const existing = pending.get(storageKey);
+/** Persist only digests, operation IDs and revision numbers, never customer/contact data. */
+function command<T>(path: string, method: 'POST' | 'PATCH', payload: object, session: CrmSession,
+  validate: (body: Record<string, unknown>) => boolean, retainRevision = false): Promise<T> {
+  // A cloud snapshot can advance while the HTTP confirmation is lost. Retrying the same
+  // business intent must replay its first revision, not create a new command at that snapshot.
+  const { expectedRevision, ...intent } = payload as Record<string, unknown>;
+  const digestPayload = retainRevision ? intent : payload;
+  const encodedIntent = JSON.stringify(canonical({ path, method, payload: digestPayload }));
+  // Reserve synchronously before hashing, so a second call cannot miss an in-flight
+  // command whose confirmation arrives while that second call is still hashing.
+  // This key is memory-only and is removed when the in-flight promise settles.
+  const pendingKey = `${session.uid}:${encodedIntent}`;
+  const existing = pending.get(pendingKey);
   if (existing?.user === session.user) return existing.promise as Promise<T>;
-  let attempt = attempts.get(storageKey);
-  try {
-    const raw = sessionStorage.getItem(storageKey);
-    if (raw) {
-      const stored = JSON.parse(raw) as CommandAttempt;
-      if (stored.fingerprint === fingerprint && /^[a-f0-9-]{36}$/i.test(stored.key)) attempt = stored;
-    }
-  } catch { /* Storage is optional; retain the operation ID in memory. */ }
-  attempt ??= { fingerprint, key: crypto.randomUUID() };
-  attempts.set(storageKey, attempt);
-  try { sessionStorage.setItem(storageKey, JSON.stringify(attempt)); } catch { /* Memory fallback. */ }
-  const promise = request<T>(path, {
-    method, headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ ...(payload as Record<string, unknown>), idempotencyKey: attempt.key }),
-  }, session, validate).then((result) => {
+  const promise = (async () => {
+    const digest = await crypto.subtle.digest('SHA-256', new TextEncoder().encode(encodedIntent));
     session.assertCurrent();
-    attempts.delete(storageKey);
-    try { sessionStorage.removeItem(storageKey); } catch { /* Storage can be disabled. */ }
-    return result;
-  }).finally(() => {
-    if (pending.get(storageKey)?.promise === promise) pending.delete(storageKey);
+    const fingerprint = Array.from(new Uint8Array(digest), (n) => n.toString(16).padStart(2, '0')).join('');
+    const storageKey = `sunrise_crm_command_v1:${session.uid}:${fingerprint}`;
+    let attempt = attempts.get(storageKey);
+    try {
+      const raw = sessionStorage.getItem(storageKey);
+      if (raw) {
+        const stored = JSON.parse(raw) as CommandAttempt;
+        if (stored.fingerprint === fingerprint && /^[a-f0-9-]{36}$/i.test(stored.key)
+          && (!retainRevision || Number.isInteger(stored.expectedRevision) && Number(stored.expectedRevision) > 0)) attempt = stored;
+      }
+    } catch { /* Storage is optional; retain the operation ID in memory. */ }
+    attempt ??= { fingerprint, key: crypto.randomUUID(), ...(retainRevision ? { expectedRevision: Number(expectedRevision) } : {}) };
+    attempts.set(storageKey, attempt);
+    try { sessionStorage.setItem(storageKey, JSON.stringify(attempt)); } catch { /* Memory fallback. */ }
+    const forgetAttempt = () => {
+      session.assertCurrent();
+      attempts.delete(storageKey);
+      try { sessionStorage.removeItem(storageKey); } catch { /* Storage can be disabled. */ }
+    };
+    try {
+      const result = await request<T>(path, {
+        method, headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ ...payload, ...(retainRevision ? { expectedRevision: attempt.expectedRevision } : {}), idempotencyKey: attempt.key }),
+      }, session, validate);
+      forgetAttempt();
+      return result;
+    } catch (error) {
+      // These responses occur only after receipt lookup and before any write for identity /
+      // reassignment. A refreshed revision is a new attempt after a definitive rejection.
+      // Keep permission/auth failures: a previous commit may exist outside the current scope.
+      if (retainRevision && error instanceof CrmApiError &&
+        (error.status === 409 && ['CUSTOMER_REVISION_CONFLICT', 'DUPLICATE_TAX_CODE'].includes(error.code)
+          || error.status === 400 && error.code === 'OWNER_UNCHANGED')) forgetAttempt();
+      throw error;
+    }
+  })().finally(() => {
+    if (pending.get(pendingKey)?.promise === promise) pending.delete(pendingKey);
   });
-  pending.set(storageKey, { user: session.user, promise });
+  pending.set(pendingKey, { user: session.user, promise });
   return promise;
 }
 
@@ -194,10 +219,10 @@ export const crmClient = {
     return command('/api/crm/customers', 'POST', { customer }, captureCrmSession(), validCustomerResult);
   },
   updateIdentity(id: string, input: { taxCode: string; country: string; expectedRevision: number }): Promise<CustomerCommandResult> {
-    return command(`/api/crm/customers/${encodeURIComponent(id)}/identity`, 'PATCH', input, captureCrmSession(), validCustomerResult);
+    return command(`/api/crm/customers/${encodeURIComponent(id)}/identity`, 'PATCH', input, captureCrmSession(), validCustomerResult, true);
   },
   reassign(id: string, input: { newOwnerId: string; reason: string; expectedRevision: number }): Promise<CustomerCommandResult> {
-    return command(`/api/crm/customers/${encodeURIComponent(id)}/reassign`, 'POST', input, captureCrmSession(), validCustomerResult);
+    return command(`/api/crm/customers/${encodeURIComponent(id)}/reassign`, 'POST', input, captureCrmSession(), validCustomerResult, true);
   },
   createRequest(input: CreateCustomerRequestInput): Promise<{ request: CustomerTransferRequestView }> {
     return command('/api/crm/requests', 'POST', input, captureCrmSession(), validRequestResult);

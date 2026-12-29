@@ -194,3 +194,38 @@ describe('CRM create-account retry payload', () => {
     expect(newPayload.contacts[0].name).toBe(originalPayload.contacts[0].name);
   });
 });
+
+describe('CRM activity draft ownership', () => {
+  const setup = () => {
+    const second = { ...own, id: 'account-c', code: 'CUS-C', companyName: 'Account C', taxCode: '0109999999' };
+    h.os = {
+      state: { customers: [own, second], shipments: [], users: [actor], company: { usdToCurrency: 1, displayCurrency: 'USD' } },
+      lang: 'vi', currentUser: actor, can: () => true, addCustomer: vi.fn(),
+      crm: { sessionKey: 'activity-session', enabled: true, ready: true, requests: [], incomingRequests: [], participants: [actor], loading: false, error: null, nextCursor: null, showingHistory: false,
+        refresh: vi.fn(), loadMore: vi.fn(), showHistory: vi.fn(), showPending: vi.fn(), lookupTax: vi.fn(), getCustomerSummary: vi.fn(), createRequest: vi.fn(), action: vi.fn() },
+      updateCustomerIdentity: vi.fn(), updateCustomerStage: vi.fn(), reassignCustomerOwner: vi.fn(), addCustomerActivity: vi.fn(), setActiveModule: vi.fn(),
+    };
+    return second;
+  };
+  it.each(['selection', 'scope-removal', 'session'] as const)('does not carry an activity draft or a late handler across %s changes', (change) => {
+    const second = setup();
+    let tree = render(CrmModule, {});
+    byId(tree, 'crm-activity-summary').props.onChange({ target: { value: 'Private follow-up for Account A' } });
+    tree = render(CrmModule, {});
+    const previousSubmit = byId(tree, 'crm-activity-form').props.onSubmit;
+    if (change === 'selection') elements(tree).find((node) => node.type === 'tr' && node.key === second.id).props.onClick();
+    if (change === 'scope-removal') h.os.state = { ...h.os.state, customers: [second] };
+    if (change === 'session') h.os.crm = { ...h.os.crm, sessionKey: 'next-activity-session' };
+    tree = render(CrmModule, {});
+    expect(byId(tree, 'crm-activity-summary').props.value).toBe('');
+    expect(textOf(tree)).not.toContain('Private follow-up for Account A');
+    previousSubmit(event);
+    byId(tree, 'crm-activity-form').props.onSubmit(event);
+    expect(h.os.addCustomerActivity).not.toHaveBeenCalled();
+    byId(tree, 'crm-activity-summary').props.onChange({ target: { value: 'New account follow-up' } });
+    tree = render(CrmModule, {}); byId(tree, 'crm-activity-form').props.onSubmit(event);
+    expect(h.os.addCustomerActivity).toHaveBeenCalledOnce();
+    expect(h.os.addCustomerActivity).toHaveBeenCalledWith(change === 'session' ? own.id : second.id,
+      expect.objectContaining({ summary: 'New account follow-up' }));
+  });
+});

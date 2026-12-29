@@ -1,13 +1,15 @@
 # Chuẩn bị triển khai Sunrise Business OS
 
-**Trạng thái: candidate để review; chưa triển khai Production, chưa chạy migration thật.** Giữ phiên bản ứng dụng trong package.json. Không merge hoặc áp dụng rules mới độc lập với kế hoạch chuyển đổi dữ liệu.
+**Đích phát hành đã được chủ dự án chọn: Cloud Run + Firebase hiện tại.** Project `named-howl-6km2h`, database `ai-studio-sunrisebusinesso-5a9401b5-4acd-4f3d-8f92-be132c253b1f`; phiên bản ứng dụng giữ nguyên `0.0.0`. Chủ dự án đã yêu cầu phát hành online. **Chưa triển khai Production, chưa chạy migration thật:** phiên làm việc chưa có deployment credential/ADC, Google Cloud Console trả HTTP 403, chưa xác minh inventory/backup/IAM hoặc provider thật. CI phải đạt trên commit phát hành; kết quả local không thay thế gate đó. Không merge hoặc áp dụng rules mới độc lập với kế hoạch chuyển đổi dữ liệu.
 
 ## 1. Các thành phần đã chuẩn bị
 
 - Dockerfile nhiều stage, Node.js 24, chạy bằng user `node`, build frontend và giữ plugin copy-unbundled-src-assets/PWA.
 - package-lock.json cho `npm ci`; cấu hình TypeScript, unit tests, kiểm tra rules, Firestore Emulator và HTTP smoke trong CI.
 - `.env.example` có cấu hình Firebase Admin ADC, named database, Gemini, SMTP, QA và session secret.
-- `npm run check:production` kiểm tra cấu trúc môi trường khi NODE_ENV=production; `npm start` chạy preflight trước server.
+- `npm run check:production` kiểm tra cấu trúc môi trường khi NODE_ENV=production; `npm start` và chạy trực tiếp `node server.ts` đều chặn khởi động khi cấu hình không hợp lệ. Project/database thực dùng ở backend phải khớp public config của frontend.
+- `npm run check:production:data` mặc định chỉ hiện hướng dẫn; thêm `-- --live` mới kiểm tra mẫu dữ liệu thật theo chế độ chỉ đọc, bằng ADC đã cấp cho runtime.
+- `firebase.release.json` và `firebase.maintenance.json` chỉ rõ named database hiện hữu, tránh áp dụng nhầm vào `(default)`. Chưa chạy deploy từ các cấu hình này.
 - Firestore schema v2, indexes, rules bảo trì và công cụ **offline** lập kế hoạch chuyển đổi, theo [FIRESTORE_V2_ROLLOUT.md](FIRESTORE_V2_ROLLOUT.md).
 
 ## 2. Các lệnh kiểm tra
@@ -31,9 +33,10 @@ Browser regression chạy trên fixture cô lập, chặn request ra ngoài máy
 ```bash
 npx playwright install chromium
 npm run test:browser
+npm run test:store-browser
 ```
 
-Script tự mở Vite trên loopback trong cùng process và đóng khi hoàn tất; không cần server hay terminal riêng. Có thể đặt SRVN_CHROMIUM_PATH trỏ tới bản Chromium đã cài. `test-results/` chỉ chứa dữ liệu kiểm thử và không được commit hoặc đưa vào image/ZIP. Fixture PDF kiểm tra báo giá dài, đính kèm vào email, bỏ attachment cũ và tên file dài trên mobile. Fixture mời thành viên kiểm tra 15 người, lỗi một phần/retry, clipboard, VI/EN và đổi tài khoản.
+Script tự mở Vite trên loopback trong cùng process và đóng khi hoàn tất; không cần server hay terminal riêng. Có thể đặt SRVN_CHROMIUM_PATH trỏ tới bản Chromium đã cài. `test-results/` chỉ chứa dữ liệu kiểm thử và không được commit hoặc đưa vào image/ZIP. Fixture PDF kiểm tra báo giá dài, đính kèm vào email, bỏ attachment cũ và tên file dài trên mobile. Fixture mời thành viên kiểm tra 15 người, lỗi một phần/retry, clipboard, VI/EN và đổi tài khoản. Fixture vận hành kiểm tra popup lưu, xung đột, phiên và mobile. `test:store-browser` dùng React StrictMode và OsProvider thật với dữ liệu QA cô lập để kiểm tra thanh toán, tạo hóa đơn và cập nhật vận hành đồng thời; không đăng nhập Firebase hoặc ghi dữ liệu production.
 
 `test:runtime` cần ZIP và `dist` đã tạo ở các bước trước. Script tự cài production dependencies vào thư mục tạm ngoài repository; không dùng node_modules của workspace, credential hoặc provider thật. Chi tiết phạm vi và giới hạn nằm trong [RUNTIME_VERIFICATION.md](RUNTIME_VERIFICATION.md). Máy không có Docker vẫn chạy được bước này; kết quả Docker image build/run phải ghi riêng.
 
@@ -45,13 +48,39 @@ Cloud Run dùng service account gắn vào service. VPS dùng credential đượ
 
 APP_URL là origin HTTPS công khai, không có path/query. Đăng ký domain đó trong Firebase Authentication Authorized domains và cấu hình Google provider. SESSION_SECRET lấy từ secret manager, ít nhất 32 ký tự. ENABLE_QA_LOGIN=false và không đặt QA_DEMO_PASSWORD trong production.
 
+Nếu Cloud Run nằm ở project khác với Firebase, đặt `FIREBASE_PROJECT_ID` bằng project trong `firebase-applet-config.json`; không để `GOOGLE_CLOUD_PROJECT` của host ngầm chuyển backend sang database khác. Khi đổi đích Firebase có chủ đích, cập nhật public config, hai file deploy JSON, biến môi trường và build frontend cùng một lần.
+
 GEMINI_API_KEY chỉ ở server. Model mặc định giữ theo dự án; phải xác minh tài khoản thực có quyền sử dụng các model đã chọn. SMTP dùng sender công ty; reply-to là email đã xác minh của người gửi. Không cấu hình khóa, mật khẩu hoặc service-account JSON trong Git, Docker image hay biến VITE_*.
+
+### Probe chỉ đọc trước rollout
+
+```bash
+# Chỉ in hướng dẫn; không khởi tạo Firebase hoặc đọc credential.
+npm run check:production:data
+
+# Chạy trong runtime đã có APP_URL, SESSION_SECRET và ADC hợp lệ.
+NODE_ENV=production npm run check:production:data -- --live
+```
+
+Probe đọc hai marker, tối đa 20 Admin marker/profile và Auth tương ứng, cùng một registry claim/customer. Deadline 20 giây, cleanup tối đa thêm một giây. Báo cáo chỉ có trạng thái, số lượng, mã lỗi cố định và project/database công khai; không in UID, MST, tên khách hàng, email, token hay thông báo provider thô. Không có đường ghi DB, gửi mail, gọi AI hoặc tự bật marker.
+
+Exit `0` của lượt `--live` chỉ xác nhận **mẫu vừa đọc** đạt; báo cáo luôn có `sampleOnly: true`, `certifiesFullRegistry: false`, `certifiesWriteIam: false`. Exit `2` cho biết chưa xác minh được mẫu, cấu hình sai hoặc truy cập thất bại. Registry trống được báo riêng, không suy ra dữ liệu cả công ty lỗi hoặc hợp lệ. Phải đối soát toàn inventory/backup, rules/indexes và quyền ghi IAM trước mở sử dụng. Không gọi `GET /api/crm/requests` để làm probe chỉ đọc vì API đó có thể đánh dấu request lỗi thời và ghi audit.
+
+Hai file JSON deploy dùng named database trong public config. Chỉ chạy lệnh sau khi đã hoàn tất trình tự backup/migration ở runbook; đây không phải lệnh khởi tạo hoặc migrate dữ liệu:
+
+```bash
+npx firebase deploy --project named-howl-6km2h --config firebase.release.json --only firestore:rules,firestore:indexes
+```
+
+Cấu hình maintenance chỉ trỏ tới deny rules hiện hữu, dùng trong cửa sổ bảo trì đã được lên kế hoạch. Firebase CLI cho phép tách rules/indexes theo từng named database; xem [cấu hình nhiều database](https://firebase.google.com/docs/cli#configuration_for_multiple_cloud_firestore_databases).
 
 ## 4. Cloud Run
 
 Build image từ commit đã được duyệt, ghi lại image digest và commit SHA. Container nhận PORT từ Cloud Run và lắng nghe 0.0.0.0. Dùng `/api/health` làm kiểm tra HTTP; endpoint này không chứng minh ADC, Firestore, SMTP hoặc Gemini đã hoạt động.
 
 Gắn service account, secret bindings và APP_URL trước khi chuyển lưu lượng. Frontend có trang đăng nhập công khai; các API nghiệp vụ vẫn kiểm tra Firebase token và hồ sơ ACTIVE. Chính sách cho phép truy cập service ở lớp Cloud Run cần được chủ hệ thống duyệt phù hợp cách truy cập này.
+
+Với service hiện hữu, đưa revision mới lên trước mà chưa nhận lưu lượng chính, kiểm tra qua revision tag rồi chuyển lưu lượng sau khi dữ liệu/schema đã tương thích. Ghi rõ revision trước để rollback; không chuyển lại image cũ nếu image đó không đọc được schema hiện tại. [Hướng dẫn rollout và rollback Cloud Run](https://docs.cloud.google.com/run/docs/rollouts-rollbacks-traffic-migration).
 
 Chat cloud dùng Firestore. SSE Connect lưu RAM là nhánh tương thích và không phù hợp cho chat cần bền vững giữa restart hoặc nhiều instance. Cache AI và rate limit theo instance; đánh giá concurrency/max instances bằng dữ liệu thử và ngân sách API thực trước pilot. Ledger SMTP dùng Firestore để điều phối nhiều instance.
 

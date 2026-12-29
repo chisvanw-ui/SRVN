@@ -16,6 +16,7 @@ import { formatCooldownMessage, formatGeminiUserError, getQuotaCooldownUntil, is
 import { handleDeliveryStatus, handleInviteEmail, handleWorkspaceEmail, smtpConfigured } from './server/mailService.ts';
 import { loadCloudThreadContext } from './server/cloudChatContext.ts';
 import { createCrmRouter } from './server/crmRoutes.ts';
+import { assertProductionEnvironment } from './scripts/check-production-env.mjs';
 
 let sharedGeminiClient: GoogleGenAI | null = null;
 let sharedGeminiKey = '';
@@ -1678,6 +1679,8 @@ export async function createApp(options: { serveFrontend?: boolean } = {}) {
 }
 
 export async function startServer() {
+  // Direct `node server.ts` deployments must enforce the same checks as npm prestart.
+  assertProductionEnvironment();
   const app = await createApp();
   return app.listen(PORT, '0.0.0.0', () => {
     console.log(`Sunrise Business OS running on http://0.0.0.0:${PORT}`);

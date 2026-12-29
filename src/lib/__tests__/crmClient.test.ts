@@ -50,6 +50,77 @@ describe('CRM commands and session boundaries', () => {
     expect(await a).toEqual(await b);
     expect(mocks.transport).toHaveBeenCalledOnce();
   });
+  it.each(['identity', 'reassign'] as const)('replays the original %s revision after a committed snapshot overtakes a lost response', async (operation) => {
+    const send = (expectedRevision: number) => operation === 'identity'
+      ? crmClient.updateIdentity('c1', { taxCode: '0001234567', country: 'VN', expectedRevision })
+      : crmClient.reassign('c1', { newOwnerId: 'sales-b', reason: 'Customer handover', expectedRevision });
+    mocks.transport.mockRejectedValueOnce(new TypeError('response lost after commit'));
+    await expect(send(5)).rejects.toThrow('response lost after commit');
+    const first = JSON.parse(mocks.transport.mock.calls[0][1].body);
+    const retained = [...storage.values()].join('');
+    expect(retained).not.toContain('0001234567'); expect(retained).not.toContain('sales-b');
+    expect(retained).not.toContain('Customer handover');
+    // Firestore has delivered revision 6 while the form still has an uncertain command.
+    await send(6);
+    expect(JSON.parse(mocks.transport.mock.calls[1][1].body)).toEqual(first);
+    expect(storage.size).toBe(0);
+    // A later confirmed intent must use its current revision and a fresh operation ID.
+    await send(7);
+    const next = JSON.parse(mocks.transport.mock.calls[2][1].body);
+    expect(next.expectedRevision).toBe(7); expect(next.idempotencyKey).not.toBe(first.idempotencyKey);
+  });
+  it('coalesces the same identity intent even when a concurrent render has a newer cloud revision', async () => {
+    let resolve!: (value: Response) => void;
+    mocks.transport.mockImplementationOnce(() => new Promise<Response>((done) => { resolve = done; }));
+    const first = crmClient.updateIdentity('c1', { taxCode: '0001234567', country: 'VN', expectedRevision: 5 });
+    await vi.waitFor(() => expect(mocks.transport).toHaveBeenCalledOnce());
+    const second = crmClient.updateIdentity('c1', { taxCode: '0001234567', country: 'VN', expectedRevision: 6 });
+    resolve(json(confirmedResult));
+    expect(await first).toEqual(await second);
+    expect(mocks.transport).toHaveBeenCalledOnce();
+  });
+  it('keeps the pinned revision across a client reload without persisting customer fields', async () => {
+    mocks.transport.mockRejectedValueOnce(new TypeError('offline'));
+    const input = { newOwnerId: 'sales-b', reason: 'Customer handover', expectedRevision: 5 };
+    await expect(crmClient.reassign('c1', input)).rejects.toThrow('offline');
+    const first = JSON.parse(mocks.transport.mock.calls[0][1].body);
+    vi.resetModules();
+    const reloaded = (await import('../crmClient')).crmClient;
+    await reloaded.reassign('c1', { ...input, expectedRevision: 6 });
+    expect(JSON.parse(mocks.transport.mock.calls[1][1].body)).toEqual(first);
+  });
+  it('allows a fresh revision only after a definitive customer revision rejection', async () => {
+    mocks.transport.mockResolvedValueOnce(json({ code: 'CUSTOMER_REVISION_CONFLICT', error: 'Changed before commit' }, 409));
+    const input = { taxCode: '0001234567', country: 'VN', expectedRevision: 5 };
+    await expect(crmClient.updateIdentity('c1', input)).rejects.toMatchObject({ code: 'CUSTOMER_REVISION_CONFLICT' });
+    const first = JSON.parse(mocks.transport.mock.calls[0][1].body);
+    expect(storage.size).toBe(0);
+    await crmClient.updateIdentity('c1', { ...input, expectedRevision: 6 });
+    const next = JSON.parse(mocks.transport.mock.calls[1][1].body);
+    expect(next.expectedRevision).toBe(6); expect(next.idempotencyKey).not.toBe(first.idempotencyKey);
+  });
+  it('does not discard an uncertain receipt when its customer temporarily leaves the actor scope', async () => {
+    const input = { newOwnerId: 'sales-b', reason: 'Customer handover', expectedRevision: 5 };
+    mocks.transport.mockRejectedValueOnce(new TypeError('response lost'))
+      .mockResolvedValueOnce(json({ code: 'CUSTOMER_SCOPE_FORBIDDEN', error: 'Scope changed' }, 403));
+    await expect(crmClient.reassign('c1', input)).rejects.toThrow('response lost');
+    await expect(crmClient.reassign('c1', { ...input, expectedRevision: 6 })).rejects.toMatchObject({ code: 'CUSTOMER_SCOPE_FORBIDDEN' });
+    await crmClient.reassign('c1', { ...input, expectedRevision: 7 });
+    const bodies = mocks.transport.mock.calls.map((call) => JSON.parse(call[1].body));
+    expect(bodies[1]).toEqual(bodies[0]); expect(bodies[2]).toEqual(bodies[0]);
+  });
+  it('keeps changed owner/reason or another customer as separate business intents', async () => {
+    mocks.transport.mockRejectedValue(new TypeError('offline'));
+    const input = { newOwnerId: 'sales-b', reason: 'Customer handover', expectedRevision: 5 };
+    await expect(crmClient.reassign('c1', input)).rejects.toThrow();
+    await expect(crmClient.reassign('c1', { ...input, newOwnerId: 'sales-c', expectedRevision: 6 })).rejects.toThrow();
+    await expect(crmClient.reassign('c2', { ...input, expectedRevision: 6 })).rejects.toThrow();
+    await expect(crmClient.reassign('c1', { ...input, reason: 'Different handover', expectedRevision: 6 })).rejects.toThrow();
+    await expect(crmClient.reassign('c1', { ...input, expectedRevision: 7 })).rejects.toThrow();
+    const bodies = mocks.transport.mock.calls.map((call) => JSON.parse(call[1].body));
+    expect(new Set(bodies.slice(0, 4).map((body) => body.idempotencyKey)).size).toBe(4);
+    expect(bodies[4]).toEqual(bodies[0]);
+  });
   it('does not forget an uncertain A after submitting another payload B', async () => {
     mocks.transport.mockRejectedValue(new TypeError('offline'));
     await expect(crmClient.createCustomer(customer)).rejects.toThrow();

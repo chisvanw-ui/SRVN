@@ -2,7 +2,7 @@
 
 **Kết quả local: PASS. Đây là kiểm chứng filesystem/dependency/runtime trên host, chưa phải kết quả build hoặc chạy Docker image.**
 
-Lần thực thi đợt CRM được ghi dưới đây hoàn tất ngày 29/12/2026 lúc 20:41:34, Asia/Ho_Chi_Minh (UTC+07:00). Report máy đọc ghi thời gian UTC `2026-12-29T13:41:34.372Z`. Report của lần chạy mới hơn là bằng chứng hiện hành; packaging/build cần chạy lại khi thay source hoặc tài liệu bàn giao.
+Lần thực thi đợt sửa logic được ghi dưới đây hoàn tất ngày 29/12/2026 lúc 21:21:11, Asia/Ho_Chi_Minh (UTC+07:00). Report máy đọc ghi thời gian UTC `2026-12-29T14:21:11.848Z`. Report của lần chạy mới hơn là bằng chứng hiện hành; packaging/build cần chạy lại khi thay source hoặc tài liệu bàn giao.
 
 ## Cách chạy
 
@@ -30,7 +30,7 @@ Script đọc các lệnh `COPY` của stage `runtime` trong [Dockerfile](../Doc
 | `server.ts`, `firebase-applet-config.json` | Entry point production và public Firebase config. |
 | `server/` | Firebase Admin/auth, Connect, AI, SMTP và các module backend. |
 | `src/domain/` | Các domain module mà server import trực tiếp. |
-| `scripts/check-production-env.mjs` | Preflight production. |
+| `scripts/check-production-env.mjs`, `scripts/check-production-data.ts` | Preflight production và probe dữ liệu chỉ đọc có cờ `--live`. Smoke này không bật probe live. |
 
 Không copy `node_modules` của workspace. Ngay trong thư mục tạm, script cài:
 
@@ -40,7 +40,7 @@ npm ci --omit=dev --ignore-scripts --no-audit --no-fund
 
 Đây là cùng bộ cờ cài dependency của runtime Docker. Các thiết lập npm registry/proxy/CA cần thiết được giữ cho **process cài đặt**; lifecycle scripts bị tắt. `npm ci` dùng lock hiện có và báo lỗi nếu manifest/lock không tương thích. Xem [npm ci](https://docs.npmjs.com/cli/v11/commands/npm-ci/).
 
-**Process ứng dụng nhận môi trường fixture riêng:** project `demo-srvn-runtime`, database `(default)`, URL thử nghiệm HTTPS, session secret ngẫu nhiên dùng trong phiên này, QA tắt. Không truyền GEMINI/SMTP/ADC/QA credential thật, proxy của host, `NODE_PATH` hoặc `NODE_OPTIONS` của workspace vào server.
+**Process ứng dụng nhận môi trường fixture riêng:** project `demo-srvn-runtime`, database `(default)`, URL thử nghiệm HTTPS, session secret ngẫu nhiên dùng trong phiên này, QA tắt. Bản `firebase-applet-config.json` bên trong runtime tạm được thay hai trường project/database cho khớp fixture; file repository và frontend đã build giữ nguyên. Mạng provider bị chặn ngay cả khi frontend vẫn chứa public config hiện hữu. Không truyền GEMINI/SMTP/ADC/QA credential thật, proxy của host, `NODE_PATH` hoặc `NODE_OPTIONS` của workspace vào server.
 
 Node 24 thực thi preflight và entry point `server.ts` trực tiếp. Preload [runtime-smoke-guard.mjs](../scripts/runtime-smoke-guard.mjs) chỉ dùng trong test:
 
@@ -58,24 +58,24 @@ Nguồn kiểm tra chính: [runtime-smoke.mjs](../scripts/runtime-smoke.mjs). AP
 | Runtime host | Node.js **24.24.0**, npm **11.21.3**. |
 | Cài dependency trong thư mục mới | **846** package có trong lock được cài; **0** package có flag `dev: true` trong lock được cài. Dependency vừa phục vụ dev vừa được production cần đến có thể vẫn hợp lệ. |
 | Module thực được nạp | **937** file module trong runtime; **916** file nằm trong `node_modules` production vừa cài. Bao gồm router/service/domain CRM mới; không có module thoát phạm vi runtime được nạp. |
-| Preflight | **2/2 PASS:** fixture production hợp lệ; fixture QA/emulator bị từ chối với exit code 1 và thông báo đúng. |
+| Preflight | **3/3 PASS:** fixture production hợp lệ; fixture QA/emulator bị từ chối với exit code 1; chạy trực tiếp `node server.ts` khi thiếu session secret cũng thoát 1 trước khi mở listener. |
 | Guard | **5/5 PASS:** ba loại truy cập mạng bị chặn, import ngoài runtime bị chặn, listener IP số hoạt động. |
 | HTTP/PWA | **35/35 PASS:** health; 23 API yêu cầu auth trả 401 (gồm 9 route CRM); 2 endpoint QA trả 403; API không tồn tại trả JSON 404; HTML, manifest, service worker, icon, ảnh `src/assets`, bundle JS và 2 URL ZIP. |
 | File phục vụ | Byte của manifest, service worker, icon và ảnh được đối chiếu với `dist` đã copy. Hai ZIP được kiểm tra MIME và kích thước bằng HEAD. |
 | Kết nối provider | **0 lần ứng dụng/preflight thử kết nối outbound** được quan sát; các lần chặn có chủ đích chỉ nằm trong process self-check. Không có token hợp lệ hoặc dữ liệu thực được gửi vào API. |
-| Tổng thời gian của lần chạy | Khoảng **25,5 giây**, có cache npm trên host; không phải dự báo thời gian CI hoặc latency production. |
+| Tổng thời gian của lần chạy | Khoảng **18,2 giây**, có cache npm trên host; không phải dự báo thời gian CI hoặc latency production. |
 
 Định danh của lần chạy này:
 
 ```text
 Dockerfile SHA-256:
-4f775684d68c794220a0aeb39976deb2a94c60f4ac6246fec67290f3ffa3d979
+5b7eda54a3a564f26915c58429374ba29c1d08344656875ca1793bbc5c8dffce
 
 package-lock.json SHA-256:
 9567b45a384a90462ef0a067354a2b3f0344a624d3718a1f863f06a3ed85eacd
 ```
 
-Không phát hiện thiếu runtime COPY hoặc import cần sửa trong lần chạy này; không đổi dependencies để làm kiểm tra đạt. Khi phát triển harness, guard ban đầu chặn cả `dns.lookup('0.0.0.0')` lúc bind; đã tái hiện bằng HTTP fixture nhỏ và sửa guard cho IP số trước lần PASS. Không sửa server để bỏ qua kiểm tra này.
+Đợt sửa này cập nhật runtime COPY để chứa probe dữ liệu mới và giữ preflight mà `server.ts` import trực tiếp. Không đổi dependencies để làm kiểm tra đạt. Khi phát triển harness trước đó, guard ban đầu chặn cả `dns.lookup('0.0.0.0')` lúc bind; đã tái hiện bằng HTTP fixture nhỏ và sửa guard cho IP số. Không sửa server để bỏ qua kiểm tra này.
 
 ## Giới hạn và gate còn riêng biệt
 

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { validateProductionEnvironment } from '../../../scripts/check-production-env.mjs';
+import { assertProductionEnvironment, validateProductionEnvironment } from '../../../scripts/check-production-env.mjs';
 
 const config = { projectId: 'demo-srvn-config', firestoreDatabaseId: '(default)' };
 const valid = { NODE_ENV: 'production', APP_URL: 'https://srvn.example.test', SESSION_SECRET: 'test-only-configuration-value-long-enough' };
@@ -14,4 +14,22 @@ describe('production configuration preflight', () => {
     expect(errors).toHaveLength(5);
   });
   it('does not require production secrets for local development', () => expect(validateProductionEnvironment({ NODE_ENV: 'development' }, {})).toEqual([]));
+  it('rejects backend overrides that point away from the frontend project or database', () => {
+    const errors = validateProductionEnvironment({ ...valid, FIREBASE_PROJECT_ID: 'demo-other', FIRESTORE_DATABASE_ID: 'other-database' }, config);
+    expect(errors).toHaveLength(2);
+    expect(errors.join(' ')).toMatch(/Backend Firebase project/);
+    expect(errors.join(' ')).toMatch(/Backend Firestore database/);
+  });
+  it('checks the effective ADC project and allows an explicit matching Firebase project', () => {
+    expect(validateProductionEnvironment({ ...valid, GOOGLE_CLOUD_PROJECT: 'hosting-project' }, config)).toHaveLength(1);
+    expect(validateProductionEnvironment({ ...valid, GOOGLE_CLOUD_PROJECT: 'hosting-project', FIREBASE_PROJECT_ID: config.projectId }, config)).toEqual([]);
+  });
+  it('enforces startup checks without exposing configured secrets in the error', () => {
+    const secret = 'short-private-value';
+    expect(() => assertProductionEnvironment({ ...valid, SESSION_SECRET: secret }, config)).toThrow(/Production configuration is incomplete/);
+    try { assertProductionEnvironment({ ...valid, SESSION_SECRET: secret }, config); }
+    catch (error) { expect(String(error)).not.toContain(secret); }
+    expect(() => assertProductionEnvironment({ ...valid, FIREBASE_PROJECT_ID: config.projectId }, config)).not.toThrow();
+    expect(() => assertProductionEnvironment({ NODE_ENV: 'development' }, {})).not.toThrow();
+  });
 });

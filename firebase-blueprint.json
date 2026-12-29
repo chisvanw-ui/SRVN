@@ -282,7 +282,14 @@
         "payload": {
           "type": "object",
           "maxProperties": 80,
-          "description": "Full business object; id (or code for port) matches entityId. Client serializes at most 118000 UTF-8 bytes."
+          "description": "Full business object; id (or code for port) matches entityId. Client serializes at most 118000 UTF-8 bytes. Shipment payloads may carry overheadUsd (non-negative USD, default 0 when absent on historical records); net profit subtracts it after commission, it is excluded from vendor AP, and changes reopen profit approval. Conversion records an agreed quotation discount as a separate negative USD sell cost line. Unconfirmed shipment booking/B-L/vessel/voyage/dates/container identifiers remain empty.",
+          "properties": {
+            "overheadUsd": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Internal USD overhead snapshot for quotations and new shipments; not a supplier payable. Missing shipment value retains legacy zero-overhead behavior."
+            }
+          }
         },
         "deleted": {
           "type": "boolean"

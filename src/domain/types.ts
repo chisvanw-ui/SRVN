@@ -383,6 +383,8 @@ export interface Shipment {
   volumeCbm: number;
   costLines: ShipmentCostLine[];
   commissionRate: number;
+  /** Internal overhead snapshot in USD; absent on historical shipments means 0. */
+  overheadUsd?: number;
   profitApproved: boolean;
   profitApprovedBy?: string;
   profitApprovedAt?: string;
