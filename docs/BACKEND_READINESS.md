@@ -84,7 +84,9 @@ SSE Firebase kiểm tra lại identity mỗi 60 giây và đóng khi token hết
 
 Nhóm `/api/crm/*` được mount sau Firebase Auth, `crm:view` và rate limiter theo actor; service kiểm tra lại quyền ghi, hồ sơ ACTIVE/Admin marker, team và revision trong transaction. Có tạo/sửa MST/chuyển trực tiếp khách hàng, exact-tax lookup, scoped summary, request TRANSFER/SWAP, đồng thuận và duyệt độc lập. Chỉ trả minimal DTO khi hồ sơ nằm ngoài scope, không phát tán contact/tài chính. Giao dịch swap cập nhật cả hai customer/claim/request/audit nguyên tử và không sửa owner báo giá/lô hàng.
 
-API yêu cầu đồng thời workspace-v2 marker và `settings/customer_identity` schema v1. Registry/request/command ledger server-only, không có fallback ghi trực tiếp. Pending list phân trang 30 bằng index, có filter riêng để tránh tải lịch sử theo chu kỳ. Hợp đồng chi tiết và rollout: [CRM_IDENTITY_ROLLOUT.md](CRM_IDENTITY_ROLLOUT.md); kiểm chứng hiện hành: **14 CRM + 23 rules + 2 ledger = 39 ca emulator PASS**, **27 auth gate cases PASS** trong tổng unit.
+API yêu cầu đồng thời workspace-v2 marker và `settings/customer_identity` schema v1. Registry/request/command ledger server-only, không có fallback ghi trực tiếp. Pending list phân trang 30 bằng index, có filter riêng để tránh tải lịch sử theo chu kỳ. Hợp đồng chi tiết và rollout: [CRM_IDENTITY_ROLLOUT.md](CRM_IDENTITY_ROLLOUT.md).
+
+Số liệu lịch sử của đợt CRM này: **14 CRM + 23 rules + 2 ledger = 39 ca emulator PASS**, **27 auth gate cases PASS** trong tổng unit. Kết quả kiểm chứng source hiện hành nằm trong [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md); không dùng số liệu lịch sử này làm tổng kiểm thử bản bàn giao mới.
 
 ## 3. Ngân sách AI và lịch tàu
 
