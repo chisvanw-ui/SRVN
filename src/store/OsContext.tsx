@@ -1,0 +1,3510 @@
+import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import type {
+  AuditLog,
+  BusinessOsState,
+  ChatAttachment,
+  ChatLinkedRef,
+  ChatMessage,
+  ChatTaskCategory,
+  ChatThreadMeta,
+  CurrencyCode,
+  Customer,
+  CustomerActivity,
+  DocumentRecord,
+  EmailComposeSeed,
+  EmailFolder,
+  FreightRate,
+  Invoice,
+  KpiTarget,
+  Language,
+  LeadStage,
+  ModuleId,
+  NotificationItem,
+  NotificationPreferences,
+  PaymentRecord,
+  Permission,
+  Quotation,
+  ResolvedSeason,
+  RfqRequest,
+  RoleId,
+  SeasonMode,
+  Shipment,
+  ShipmentStatus,
+  TeamTask,
+  ThemeMode,
+  UserAccount,
+  WorkspaceEmailMessage,
+} from '../domain/types';
+import { createCleanWorkspaceState, createInitialSeedState } from '../domain/seedData';
+import {
+  canApproveShipmentProfit,
+  canAssignManager,
+  canReassignCustomerOwner,
+  hasPermission,
+} from '../domain/rbac';
+import {
+  buildShipmentFromQuotation,
+  calculateQuotationOptionFinancials,
+  calculateShipmentReconciliation,
+  roundCurrency,
+} from '../domain/logisticsEngine';
+import {
+  canCompleteTaskWithBusinessGuard,
+  canUserAccessAttachment,
+  canUserAccessThread,
+  extractMentionsFromText,
+  sanitizeChatText,
+  validateAttachmentUpload,
+} from '../domain/connectEngine';
+import {
+  assignUserManagerInCloud,
+  listWorkspaceUsers,
+  loadCompanySettingsFromCloud,
+  saveCompanySettingsToCloud,
+} from '../lib/cloudStore';
+import {
+  WORKSPACE_COLLECTION_TO_KIND,
+  canRoleWriteWorkspaceKind,
+  flushWorkspaceDiffs,
+  getEntityId,
+  serializeWorkspaceItem,
+  subscribeWorkspaceRecords,
+  type SyncedStateKey,
+  type WorkspaceDiffEntry,
+  type WorkspaceRecordEnvelope,
+  type WorkspaceRecordKind,
+} from '../lib/workspaceCloudSync';
+
+const STORAGE_KEY = 'sunrise_business_os_state_v19_clean';
+const UI_PREF_KEY = 'sunrise_business_os_ui_prefs';
+
+export interface ToastMessage {
+  id: string;
+  title: string;
+  description?: string;
+  tone: 'success' | 'info' | 'warning' | 'error';
+}
+
+interface UiPrefs {
+  lang: Language;
+  theme: ThemeMode;
+  season: SeasonMode;
+  highContrast: boolean;
+  reducedMotion: boolean;
+}
+
+export function resolveVietnameseSeason(mode: SeasonMode, date = new Date()): ResolvedSeason {
+  if (mode === 'default') return 'default';
+  if (mode !== 'auto') return mode;
+  const month = date.getMonth() + 1;
+  if (month >= 1 && month <= 3) return 'spring';
+  if (month >= 4 && month <= 6) return 'summer';
+  if (month >= 7 && month <= 9) return 'autumn';
+  return 'winter';
+}
+
+export interface CreateConnectChannelInput {
+  name: string;
+  description?: string;
+  channelKind?: ChatThreadMeta['channelKind'];
+  visibility?: 'PUBLIC' | 'PRIVATE';
+  departmentId?: string;
+  participantIds?: string[];
+  linkedEntityType?: ChatThreadMeta['linkedEntityType'];
+  linkedEntityId?: string;
+  linkedCode?: string;
+}
+
+export interface ConvertMessageToTaskInput {
+  message: ChatMessage;
+  title: string;
+  description: string;
+  assigneeId: string;
+  priority: TeamTask['priority'];
+  dueDate: string;
+  taskType: ChatTaskCategory;
+  linkedEntity?: string;
+}
+
+interface OsContextValue {
+  state: BusinessOsState;
+  currentUser: UserAccount;
+  activeModule: ModuleId;
+  setActiveModule: (module: ModuleId) => void;
+  lang: Language;
+  setLang: (l: Language) => void;
+  theme: ThemeMode;
+  setTheme: (t: ThemeMode) => void;
+  season: SeasonMode;
+  resolvedSeason: ResolvedSeason;
+  setSeason: (s: SeasonMode) => void;
+  highContrast: boolean;
+  setHighContrast: (v: boolean) => void;
+  reducedMotion: boolean;
+  setReducedMotion: (v: boolean) => void;
+  can: (perm: Permission) => boolean;
+  toasts: ToastMessage[];
+  pushToast: (toast: Omit<ToastMessage, 'id'>) => void;
+  dismissToast: (id: string) => void;
+  syncPendingCount: number;
+  beginSync: () => () => void;
+  cloudAuthActive: boolean;
+  // Auth & Workspace actions
+  switchUserById: (userId: string) => void;
+  signOut: () => void;
+  signInWithCredentials: (email: string, password: string) => Promise<{ ok: boolean; error?: string }>;
+  syncCloudUser: (cloudUser: {
+    uid: string;
+    name: string;
+    email: string;
+    role: RoleId;
+    departmentId: string;
+    managerId?: string;
+    title?: string;
+    photoUrl?: string;
+  }) => void;
+  revokeSession: (sessionId: string) => void;
+  setDisplayCurrency: (c: CurrencyCode) => void;
+  // CRM actions
+  addCustomer: (customer: Omit<Customer, 'id' | 'code' | 'createdAt' | 'activities' | 'contracts'>) => void;
+  updateCustomerStage: (customerId: string, stage: LeadStage) => void;
+  reassignCustomerOwner: (customerId: string, newOwnerId: string) => void;
+  addCustomerActivity: (customerId: string, activity: Omit<CustomerActivity, 'id' | 'authorName'>) => void;
+  // Pricing & RFQ actions
+  addRate: (rate: Omit<FreightRate, 'id' | 'code'>) => void;
+  importRatesBatch: (rates: Omit<FreightRate, 'id' | 'code'>[]) => void;
+  addRfq: (rfq: Omit<RfqRequest, 'id' | 'rfqNo' | 'createdAt' | 'status'>) => void;
+  updateRfqStatus: (rfqId: string, status: RfqRequest['status']) => void;
+  // Quotation actions
+  createQuotation: (quote: Omit<Quotation, 'id' | 'quoteNo' | 'version' | 'versions' | 'createdAt' | 'updatedAt'>) => Quotation;
+  updateQuotation: (quote: Quotation, changeNote: string) => void;
+  approveQuotation: (quoteId: string, approve: boolean, note?: string) => void;
+  reviewQuotation: (quoteId: string, note?: string) => void;
+  markQuotationStatus: (quoteId: string, status: Quotation['status']) => void;
+  convertQuotationToShipment: (quoteId: string) => { shipment?: Shipment; duplicate?: boolean; error?: string };
+  // Shipment actions
+  advanceShipmentMilestone: (shipmentId: string, milestoneId: string, status: ShipmentStatus) => void;
+  updateShipmentActualCost: (shipmentId: string, costLineId: string, actualBuy: number, actualSell: number) => void;
+  addContainerToShipment: (shipmentId: string, container: Shipment['containers'][number]) => void;
+  // Finance actions
+  approveShipmentProfit: (shipmentId: string) => { ok: boolean; reason?: string };
+  recordInvoicePayment: (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>) => void;
+  createInvoiceForShipment: (shipmentId: string, type: 'AR' | 'AP') => void;
+  // BI Targets
+  updateKpiTarget: (target: KpiTarget) => void;
+  // Team & Sunrise Connect Enterprise Chat
+  addTask: (task: Omit<TeamTask, 'id'>) => void;
+  updateTaskStatus: (taskId: string, status: TeamTask['status']) => void;
+  connectConnectionStatus: 'CONNECTED' | 'RECONNECTING' | 'OFFLINE';
+  onlineUserIds: string[];
+  typingByThread: Record<string, string[]>;
+  sendChatMessage: (
+    channel: string,
+    text: string,
+    options?: {
+      replyToId?: string;
+      parentMessageId?: string;
+      linkedRef?: ChatLinkedRef;
+      attachments?: ChatAttachment[];
+      important?: boolean;
+      clientMessageId?: string;
+    }
+  ) => void;
+  retryFailedMessage: (messageId: string) => Promise<void>;
+  editChatMessage: (messageId: string, newText: string) => Promise<boolean>;
+  createChatChannel: (name: string, description?: string) => string | null;
+  createConnectChannel: (input: CreateConnectChannelInput) => Promise<string | null>;
+  updateConnectChannelMembers: (
+    threadId: string,
+    payload: { participantIds?: string[]; adminIds?: string[]; visibility?: 'PUBLIC' | 'PRIVATE' }
+  ) => Promise<boolean>;
+  togglePinChatMessage: (messageId: string) => void;
+  toggleImportantChatMessage: (messageId: string) => void;
+  toggleChatReaction: (messageId: string, emoji: string) => void;
+  deleteChatMessage: (messageId: string) => void;
+  sendTypingSignal: (threadId: string, isTyping: boolean) => void;
+  markChatThreadRead: (threadId: string) => void;
+  convertMessageToTask: (input: ConvertMessageToTaskInput) => void;
+  downloadPrivateAttachment: (
+    attachment: ChatAttachment
+  ) => Promise<{ ok: boolean; blobUrl?: string; previewText?: string; error?: string }>;
+  purgeConnectRetention: (retentionDays: number) => Promise<number>;
+  notificationPrefs: NotificationPreferences;
+  updateNotificationPrefs: (partial: Partial<NotificationPreferences>) => void;
+  toggleMuteThread: (threadId: string) => void;
+  toggleMentionsOnlyThread: (threadId: string) => void;
+  markAllNotificationsRead: () => void;
+  // Documents
+  uploadDocument: (doc: Omit<DocumentRecord, 'id' | 'createdAt' | 'currentVersion' | 'versions'>, fileSizeKb: number, notes: string) => void;
+  addDocumentVersion: (docId: string, fileSizeKb: number, notes: string) => void;
+  // Workspace Email
+  pendingEmailDraft: EmailComposeSeed | null;
+  clearPendingEmailDraft: () => void;
+  openEmailComposer: (seed: EmailComposeSeed) => void;
+  saveWorkspaceEmail: (
+    payload: Omit<WorkspaceEmailMessage, 'id' | 'createdAt' | 'fromName' | 'fromEmail'> & { id?: string }
+  ) => WorkspaceEmailMessage;
+  updateWorkspaceEmail: (emailId: string, patch: Partial<Pick<WorkspaceEmailMessage, 'isRead' | 'isStarred' | 'folder'>>) => void;
+  deleteWorkspaceEmail: (emailId: string) => void;
+  // Admin
+  updateUserRole: (userId: string, role: RoleId) => void;
+  updateUserManager: (userId: string, managerId?: string) => void;
+  updateUserProfile: (userId: string, patch: { name?: string; title?: string; departmentId?: string; phone?: string }) => void;
+  addLocalStaffMember: (input: { name: string; email: string; title: string; departmentId: string; role: RoleId; managerId?: string; phone?: string }) => void;
+  removeLocalStaffMember: (userId: string) => void;
+  purgeDemoTestUsers: () => number;
+  updateDepartment: (deptId: string, patch: { name?: string; code?: string; monthlyTargetUsd?: number }) => void;
+  addDepartment: (dept: { code: string; name: string; monthlyTargetUsd?: number }) => void;
+  updateCompanySettings: (partial: Partial<BusinessOsState['company']>) => void;
+  exportBackupJson: () => string;
+  clearAllBusinessData: () => void;
+  resetDemoWorkspace: () => void;
+  logAudit: (module: AuditLog['module'], action: string, summary: string, entityId?: string, severity?: AuditLog['severity']) => void;
+}
+
+const OsContext = createContext<OsContextValue | null>(null);
+
+const DEFAULT_CHAT_THREADS: ChatThreadMeta[] = createInitialSeedState().chatThreads || [];
+const DEFAULT_NOTIFICATION_PREFS: NotificationPreferences = {
+  doNotDisturb: false,
+  mutedThreads: [],
+  mentionsOnlyThreads: [],
+  readReceiptsEnabled: true,
+};
+
+const DEMO_USERS_PURGED_KEY = 'sunrise_demo_users_purged_v1';
+const DEMO_TEST_USER_IDS = new Set(['usr-ceo', 'usr-ops', 'usr-fin', 'usr-sm', 'usr-se', 'usr-dir']);
+const DEMO_TEST_USER_EMAILS = new Set([
+  'quan.nguyen@sunriselogistics.vn',
+  'linh.tran@sunriselogistics.vn',
+  'nam.le@sunriselogistics.vn',
+  'bao.pham@sunriselogistics.vn',
+  'anh.dang@sunriselogistics.vn',
+  'huy.vu@sunriselogistics.vn',
+]);
+
+export function isDemoTestUser(user: Pick<UserAccount, 'id' | 'email'>): boolean {
+  return DEMO_TEST_USER_IDS.has(user.id) || DEMO_TEST_USER_EMAILS.has(user.email.trim().toLowerCase());
+}
+
+export function getDmThreadId(userIdA: string, userIdB: string): string {
+  return `dm:${[userIdA, userIdB].sort().join(':')}`;
+}
+
+function loadSessionToken(): string | null {
+  try {
+    const t = sessionStorage.getItem('sunrise_session_token_v1');
+    return t && t.includes('.') ? t : null;
+  } catch {
+    return null;
+  }
+}
+
+function loadInitialState(): BusinessOsState {
+  const clean = createCleanWorkspaceState();
+  const savedSessionToken = loadSessionToken();
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as BusinessOsState;
+      if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.shipments)) {
+        // Migrate legacy PENDING_APPROVAL quotations to SENT since quotations are no longer approval-gated
+        const migratedQuotations = Array.isArray(parsed.quotations)
+          ? parsed.quotations.map((q) =>
+              q.status === 'PENDING_APPROVAL' ? { ...q, status: 'SENT' as const } : q
+            )
+          : [];
+
+        // Preserve user-created chat threads while keeping default channel structure available
+        const savedThreads = Array.isArray(parsed.chatThreads) ? parsed.chatThreads : [];
+        const mergedThreads: ChatThreadMeta[] = [...savedThreads];
+        for (const st of clean.chatThreads || DEFAULT_CHAT_THREADS) {
+          if (!mergedThreads.some((t) => t.id === st.id)) {
+            mergedThreads.push(st);
+          }
+        }
+
+        const migratedCompany =
+          parsed.company
+            ? {
+                ...parsed.company,
+                companyName:
+                  parsed.company.companyName === 'Sunrise Global Logistics JSC'
+                    ? clean.company.companyName
+                    : parsed.company.companyName,
+                legalName:
+                  parsed.company.legalName === 'Công ty Cổ phần Logistics Toàn cầu Sunrise'
+                    ? clean.company.legalName
+                    : parsed.company.legalName,
+              }
+            : clean.company;
+
+        const existingPortCodes = new Set((parsed.ports || []).map((p) => p.code.toUpperCase()));
+        const mergedPorts = [
+          ...(parsed.ports || []),
+          ...clean.ports.filter((p) => !existingPortCodes.has(p.code.toUpperCase())),
+        ];
+
+        const existingCarrierCodes = new Set((parsed.carriers || []).map((c) => c.code.toUpperCase()));
+        const mergedCarriers = [
+          ...(parsed.carriers || []),
+          ...clean.carriers.filter((c) => !existingCarrierCodes.has(c.code.toUpperCase())),
+        ].filter((c) => c.type === 'OCEAN');
+
+        const legacyDepts = Array.isArray(parsed.departments) ? parsed.departments : [];
+        const migratedDepartments = clean.departments.map((canon) => {
+          const prev = legacyDepts.find(
+            (d) => d.id === canon.id || (canon.id === 'dept-pricing' && d.id === 'dept-ops')
+          );
+          if (!prev) return canon;
+          return {
+            ...canon,
+            headUserId: prev.headUserId || canon.headUserId,
+            monthlyTargetUsd: typeof prev.monthlyTargetUsd === 'number' ? prev.monthlyTargetUsd : canon.monthlyTargetUsd,
+          };
+        });
+
+        const hasRealUser = parsed.users.some((u) => !isDemoTestUser(u));
+        const shouldAutoPurgeDemo = hasRealUser;
+        const nextUsers = shouldAutoPurgeDemo
+          ? parsed.users.filter((u) => !isDemoTestUser(u) || u.id === parsed.currentUserId)
+          : parsed.users;
+        const safeUsers = (nextUsers.length > 0 ? nextUsers : parsed.users).map((u) =>
+          u.departmentId === 'dept-ops' ? { ...u, departmentId: 'dept-pricing' } : u
+        );
+
+        return {
+          ...parsed,
+          users: safeUsers,
+          departments: migratedDepartments,
+          company: migratedCompany,
+          ports: mergedPorts,
+          carriers: mergedCarriers,
+          isAuthenticated: false,
+          quotations: migratedQuotations,
+          chatThreads: mergedThreads.length > 0 ? mergedThreads : DEFAULT_CHAT_THREADS,
+          chatReadAt: parsed.chatReadAt || {},
+          emails: Array.isArray(parsed.emails) ? parsed.emails : [],
+          notificationPrefs: {
+            ...DEFAULT_NOTIFICATION_PREFS,
+            ...(parsed.notificationPrefs || {}),
+          },
+          sessionToken: null,
+        };
+      }
+    }
+  } catch {
+    // Fallback to clean empty workspace
+  }
+  return { ...clean, sessionToken: savedSessionToken || clean.sessionToken };
+}
+
+function loadUiPrefs(): UiPrefs {
+  try {
+    const raw = localStorage.getItem(UI_PREF_KEY);
+    if (raw) {
+      const parsed = JSON.parse(raw) as Partial<UiPrefs>;
+      const validSeasons: SeasonMode[] = ['default', 'auto', 'spring', 'summer', 'autumn', 'winter'];
+      const season: SeasonMode = parsed.season && validSeasons.includes(parsed.season) ? parsed.season : 'default';
+      return {
+        lang: parsed.lang === 'en' ? 'en' : 'vi',
+        theme: parsed.theme === 'dark' ? 'dark' : 'light',
+        season,
+        highContrast: Boolean(parsed.highContrast),
+        reducedMotion: Boolean(parsed.reducedMotion),
+      };
+    }
+  } catch {
+    // ignore
+  }
+  return { lang: 'vi', theme: 'light', season: 'default', highContrast: false, reducedMotion: false };
+}
+
+export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
+  const [state, setState] = useState<BusinessOsState>(loadInitialState);
+  const [activeModule, setActiveModule] = useState<ModuleId>('dashboard');
+  const [pendingEmailDraft, setPendingEmailDraft] = useState<EmailComposeSeed | null>(null);
+  const [prefs, setPrefs] = useState<UiPrefs>(loadUiPrefs);
+  const [toasts, setToasts] = useState<ToastMessage[]>([]);
+  const [syncPendingCount, setSyncPendingCount] = useState(0);
+  const beginSync = useCallback(() => {
+    setSyncPendingCount((c) => c + 1);
+    let closed = false;
+    return () => {
+      if (closed) return;
+      closed = true;
+      setSyncPendingCount((c) => Math.max(0, c - 1));
+    };
+  }, []);
+  const [connectConnectionStatus, setConnectConnectionStatus] = useState<'CONNECTED' | 'RECONNECTING' | 'OFFLINE'>(
+    typeof navigator !== 'undefined' && !navigator.onLine ? 'OFFLINE' : 'RECONNECTING'
+  );
+  const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
+  const [typingByThread, setTypingByThread] = useState<Record<string, string[]>>({});
+  const [cloudAuthActive, setCloudAuthActive] = useState(false);
+  const tokenRef = useRef<string | null>(null);
+  tokenRef.current = cloudAuthActive ? null : state.sessionToken;
+  const cloudAuthActiveRef = useRef(false);
+  const cloudHydratedRef = useRef(false);
+  const lastSyncedSigRef = useRef<Map<string, string>>(new Map());
+  const latestStateRef = useRef(state);
+  latestStateRef.current = state;
+  const resolvedSeason = useMemo(() => resolveVietnameseSeason(prefs.season), [prefs.season]);
+
+  // Apply theme, season, high contrast, and reduced motion attributes/classes on <html>
+  useEffect(() => {
+    const root = document.documentElement;
+    root.classList.toggle('dark', prefs.theme === 'dark');
+    root.classList.toggle('high-contrast', prefs.highContrast);
+    root.classList.toggle('reduced-motion', prefs.reducedMotion);
+    root.dataset.season = resolvedSeason;
+    root.lang = prefs.lang;
+    try {
+      localStorage.setItem(UI_PREF_KEY, JSON.stringify(prefs));
+    } catch {
+      // ignore quota errors
+    }
+  }, [prefs, resolvedSeason]);
+
+  // Persist business data (excluding sensitive in-memory sessionToken and raw attachment blobs)
+  useEffect(() => {
+    try {
+      const { sessionToken: _omitted, ...persistable } = state;
+      localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...persistable, sessionToken: null }));
+    } catch {
+      // ignore quota errors
+    }
+  }, [state]);
+
+  // Track browser online/offline transitions
+  useEffect(() => {
+    const handleOffline = () => setConnectConnectionStatus('OFFLINE');
+    const handleOnline = () => setConnectConnectionStatus('RECONNECTING');
+    window.addEventListener('offline', handleOffline);
+    window.addEventListener('online', handleOnline);
+    return () => {
+      window.removeEventListener('offline', handleOffline);
+      window.removeEventListener('online', handleOnline);
+    };
+  }, []);
+
+  const currentUser = useMemo(
+    () => state.users.find((u) => u.id === state.currentUserId) || state.users[0],
+    [state.users, state.currentUserId]
+  );
+
+  // Acquire HMAC-signed token automatically in dev preview; in production require login screen
+  // NEVER run or force logout when the user is authenticated via Firebase Cloud Auth.
+  useEffect(() => {
+    if (!state.isAuthenticated || cloudAuthActive) return;
+    if (state.sessionToken && state.sessionToken.includes('.')) return;
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch('/api/auth/preview-token', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email: currentUser.email }),
+        });
+        if (res.status === 403) {
+          if (!cancelled && !cloudAuthActiveRef.current) {
+            setState((prev) => ({ ...prev, isAuthenticated: false, sessionToken: null }));
+          }
+          return;
+        }
+        if (!res.ok) return;
+        const data = await res.json();
+        if (!cancelled && !cloudAuthActiveRef.current && typeof data.token === 'string') {
+          try {
+            sessionStorage.setItem('sunrise_session_token_v1', data.token);
+          } catch {
+            // ignore storage errors
+          }
+          setState((prev) => ({ ...prev, sessionToken: data.token }));
+        }
+      } catch {
+        // Offline or running without Express backend
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [cloudAuthActive, currentUser.email, state.isAuthenticated, state.sessionToken]);
+
+  // Authoritative Sunrise Connect sync: fetch scoped state + subscribe SSE with Bearer header
+  // In Firebase Cloud mode (15-staff centralized deployment), Firestore workspace_records is the single source of truth.
+  useEffect(() => {
+    if (cloudAuthActive) return;
+    if (!state.isAuthenticated || !state.sessionToken || !state.sessionToken.includes('.')) {
+      return;
+    }
+
+    const token = state.sessionToken;
+    const controller = new AbortController();
+    let reconnectTimer: number | null = null;
+    let closed = false;
+
+    const mergeServerConnectState = (payload: {
+      threads?: ChatThreadMeta[];
+      messages?: ChatMessage[];
+      onlineUserIds?: string[];
+    }) => {
+      if (Array.isArray(payload.onlineUserIds)) {
+        setOnlineUserIds(payload.onlineUserIds);
+      }
+      setState((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const serverThreads = payload.threads || [];
+        const serverThreadMap = new Map(serverThreads.map((t) => [t.id, t]));
+        // Keep local-only accessible threads + merge authoritative threads
+        const nextThreads = [
+          ...serverThreads,
+          ...(prev.chatThreads || []).filter((t) => !serverThreadMap.has(t.id) && canUserAccessThread(actor, t)),
+        ];
+
+        const serverMsgs = payload.messages || [];
+        const serverMsgIds = new Set(serverMsgs.map((m) => m.id));
+        const serverClientIds = new Set(
+          serverMsgs.map((m) => m.clientMessageId).filter((v): v is string => Boolean(v))
+        );
+        // Preserve local unsent/failed messages for offline retry queue
+        const unsentOrFailed = prev.chatMessages.filter(
+          (m) =>
+            (m.deliveryStatus === 'FAILED' || m.deliveryStatus === 'SENDING') &&
+            !serverMsgIds.has(m.id) &&
+            (!m.clientMessageId || !serverClientIds.has(m.clientMessageId))
+        );
+        const mergedMessages = [...serverMsgs, ...unsentOrFailed].sort((a, b) =>
+          a.timestamp.localeCompare(b.timestamp)
+        );
+        return {
+          ...prev,
+          chatThreads: nextThreads,
+          chatMessages: mergedMessages,
+        };
+      });
+    };
+
+    const connectStream = async () => {
+      try {
+        const stateRes = await fetch('/api/connect/state', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (stateRes.ok) {
+          const data = await stateRes.json();
+          mergeServerConnectState(data);
+        }
+
+        const streamRes = await fetch('/api/connect/stream', {
+          headers: { Authorization: `Bearer ${token}` },
+          signal: controller.signal,
+        });
+        if (!streamRes.ok || !streamRes.body) {
+          throw new Error('SSE unavailable');
+        }
+        setConnectConnectionStatus('CONNECTED');
+
+        const reader = streamRes.body.getReader();
+        const decoder = new TextDecoder();
+        let buffer = '';
+
+        while (!closed) {
+          const { value, done } = await reader.read();
+          if (done) break;
+          buffer += decoder.decode(value, { stream: true });
+          const frames = buffer.split('\n\n');
+          buffer = frames.pop() || '';
+          for (const frame of frames) {
+            let eventName = 'message';
+            let dataStr = '';
+            for (const line of frame.split('\n')) {
+              if (line.startsWith('event:')) eventName = line.slice(6).trim();
+              else if (line.startsWith('data:')) dataStr += line.slice(5).trim();
+            }
+            if (!dataStr) continue;
+            try {
+              const data = JSON.parse(dataStr);
+              if (eventName === 'ready' || eventName === 'presence:update') {
+                if (Array.isArray(data.onlineUserIds)) {
+                  setOnlineUserIds(data.onlineUserIds);
+                }
+              } else if (eventName === 'message:created' && data.message) {
+                const incoming = data.message as ChatMessage;
+                setState((prev) => {
+                  const exists = prev.chatMessages.some(
+                    (m) =>
+                      m.id === incoming.id ||
+                      (incoming.clientMessageId && m.clientMessageId === incoming.clientMessageId)
+                  );
+                  if (exists) {
+                    return {
+                      ...prev,
+                      chatMessages: prev.chatMessages.map((m) =>
+                        m.id === incoming.id ||
+                        (incoming.clientMessageId && m.clientMessageId === incoming.clientMessageId)
+                          ? incoming
+                          : m
+                      ),
+                    };
+                  }
+                  return { ...prev, chatMessages: [...prev.chatMessages, incoming] };
+                });
+              } else if (eventName === 'message:updated' && data.message) {
+                const updated = data.message as ChatMessage;
+                setState((prev) => ({
+                  ...prev,
+                  chatMessages: prev.chatMessages.map((m) => (m.id === updated.id ? updated : m)),
+                }));
+              } else if ((eventName === 'channel:created' || eventName === 'channel:updated') && data.thread) {
+                const th = data.thread as ChatThreadMeta;
+                setState((prev) => {
+                  const existing = prev.chatThreads || [];
+                  const has = existing.some((t) => t.id === th.id);
+                  return {
+                    ...prev,
+                    chatThreads: has
+                      ? existing.map((t) => (t.id === th.id ? th : t))
+                      : [...existing, th],
+                  };
+                });
+              } else if (eventName === 'typing:update' && data.threadId) {
+                setTypingByThread((prev) => ({
+                  ...prev,
+                  [data.threadId]: Array.isArray(data.activeTypers) ? data.activeTypers : [],
+                }));
+              } else if (eventName === 'read:updated' && data.threadId && data.userId) {
+                setState((prev) => ({
+                  ...prev,
+                  chatMessages: prev.chatMessages.map((m) =>
+                    m.channel === data.threadId
+                      ? { ...m, readBy: { ...(m.readBy || {}), [data.userId]: data.readAt } }
+                      : m
+                  ),
+                }));
+              }
+            } catch {
+              // ignore malformed SSE frame
+            }
+          }
+        }
+      } catch {
+        if (!closed) {
+          setConnectConnectionStatus(navigator.onLine ? 'RECONNECTING' : 'OFFLINE');
+          reconnectTimer = window.setTimeout(connectStream, 4000);
+        }
+      }
+    };
+
+    connectStream();
+
+    return () => {
+      closed = true;
+      if (reconnectTimer) clearTimeout(reconnectTimer);
+      controller.abort();
+    };
+  }, [cloudAuthActive, state.isAuthenticated, state.sessionToken, currentUser.id]);
+
+  // Unified Firestore Cloud Sync for 15 concurrent staff:
+  // 1) Company settings & active user directory sync
+  useEffect(() => {
+    if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId) return;
+    let cancelled = false;
+
+    const loadDirectoryAndSettings = async () => {
+      try {
+        const cloudSettings = await loadCompanySettingsFromCloud();
+        if (!cancelled && cloudSettings) {
+          setState((prev) => {
+            const nextUsdToCurrency = {
+              ...prev.company.usdToCurrency,
+              VND: cloudSettings.usdToVnd || prev.company.usdToCurrency.VND,
+              EUR: cloudSettings.usdToEur || prev.company.usdToCurrency.EUR,
+              CNY: cloudSettings.usdToCny || prev.company.usdToCurrency.CNY,
+              SGD: cloudSettings.usdToSgd || prev.company.usdToCurrency.SGD,
+              JPY: cloudSettings.usdToJpy || prev.company.usdToCurrency.JPY,
+              USD: 1,
+            };
+            const nextRatesToUsd = {
+              USD: 1,
+              VND: nextUsdToCurrency.VND > 0 ? 1 / nextUsdToCurrency.VND : prev.company.exchangeRatesToUsd.VND,
+              EUR: nextUsdToCurrency.EUR > 0 ? 1 / nextUsdToCurrency.EUR : prev.company.exchangeRatesToUsd.EUR,
+              CNY: nextUsdToCurrency.CNY > 0 ? 1 / nextUsdToCurrency.CNY : prev.company.exchangeRatesToUsd.CNY,
+              SGD: nextUsdToCurrency.SGD > 0 ? 1 / nextUsdToCurrency.SGD : prev.company.exchangeRatesToUsd.SGD,
+              JPY: nextUsdToCurrency.JPY > 0 ? 1 / nextUsdToCurrency.JPY : prev.company.exchangeRatesToUsd.JPY,
+            };
+            return {
+              ...prev,
+              company: {
+                ...prev.company,
+                companyName: cloudSettings.companyName || prev.company.companyName,
+                minMarginApprovalPct: cloudSettings.minMarginApprovalPct,
+                maxDiscountNoApprovalPct: cloudSettings.maxDiscountNoApprovalPct,
+                enforceMakerCheckerProfit: cloudSettings.enforceMakerCheckerProfit,
+                usdToCurrency: nextUsdToCurrency,
+                exchangeRatesToUsd: nextRatesToUsd,
+              },
+            };
+          });
+        }
+      } catch {
+        // Non-fatal: keep cached company settings
+      }
+
+      try {
+        const actor = latestStateRef.current.users.find((u) => u.id === latestStateRef.current.currentUserId);
+        const includePrivate = actor?.role === 'super_admin';
+        const cloudUsers = await listWorkspaceUsers(includePrivate);
+        if (!cancelled && cloudUsers.length > 0) {
+          setState((prev) => {
+            const byId = new Map<string, UserAccount>();
+            prev.users
+              .filter((u) => !isDemoTestUser(u) || u.id === prev.currentUserId)
+              .forEach((u) => byId.set(u.id, u));
+            for (const cu of cloudUsers) {
+              const prevU = byId.get(cu.uid);
+              byId.set(cu.uid, {
+                id: cu.uid,
+                name: cu.displayName || prevU?.name || 'Sunrise Staff',
+                email: cu.email || prevU?.email || '',
+                role: cu.role,
+                departmentId: cu.departmentId || prevU?.departmentId || 'dept-sales',
+                managerId: cu.managerId || undefined,
+                title: cu.title || prevU?.title || 'Staff',
+                avatarUrl:
+                  cu.photoUrl ||
+                  prevU?.avatarUrl ||
+                  `https://ui-avatars.com/api/?name=${encodeURIComponent(cu.displayName || 'SR')}&background=0b6fa4&color=fff`,
+                phone: cu.phone || prevU?.phone || '',
+                mfaEnabled: true,
+                status: cu.status === 'ACTIVE' ? 'ACTIVE' : cu.status === 'PENDING' ? 'INVITED' : 'LOCKED',
+                lastLoginAt: prevU?.lastLoginAt || new Date().toISOString(),
+                commissionRate: prevU?.commissionRate ?? 0.08,
+              });
+            }
+            const nextUsers = Array.from(byId.values());
+            return { ...prev, users: nextUsers };
+          });
+          setOnlineUserIds((prev) => {
+            const merged = new Set([latestStateRef.current.currentUserId, ...cloudUsers.filter((u) => u.status === 'ACTIVE').map((u) => u.uid)]);
+            const next = Array.from(merged);
+            return prev.length === next.length && prev.every((id) => merged.has(id)) ? prev : next;
+          });
+        }
+      } catch {
+        // Non-fatal: directory listener fallback
+      }
+    };
+
+    void loadDirectoryAndSettings();
+    return () => {
+      cancelled = true;
+    };
+  }, [cloudAuthActive, state.isAuthenticated, state.currentUserId]);
+
+  // 2) Real-time workspace_records listener (single bounded query, zero echo writes)
+  useEffect(() => {
+    if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId) {
+      cloudHydratedRef.current = false;
+      return;
+    }
+
+    const unsubscribe = subscribeWorkspaceRecords(
+      (envelopes: WorkspaceRecordEnvelope[]) => {
+        const byKindActive = new Map<WorkspaceRecordKind, Map<string, unknown>>();
+        const byKindDeleted = new Map<WorkspaceRecordKind, Set<string>>();
+
+        for (const env of envelopes) {
+          const sigKey = `${env.kind}::${env.entityId}`;
+          if (env.deleted) {
+            lastSyncedSigRef.current.set(sigKey, '__DELETED__');
+            if (!byKindDeleted.has(env.kind)) byKindDeleted.set(env.kind, new Set());
+            byKindDeleted.get(env.kind)!.add(env.entityId);
+            continue;
+          }
+          try {
+            const parsed = JSON.parse(env.payload) as unknown;
+            const normalizedSig = serializeWorkspaceItem(env.kind, parsed);
+            lastSyncedSigRef.current.set(sigKey, normalizedSig);
+            if (!byKindActive.has(env.kind)) byKindActive.set(env.kind, new Map());
+            byKindActive.get(env.kind)!.set(env.entityId, parsed);
+          } catch {
+            // Skip malformed record
+          }
+        }
+
+        cloudHydratedRef.current = true;
+
+        setState((prev) => {
+          let changed = false;
+          const nextState: BusinessOsState = { ...prev };
+
+          for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [
+            SyncedStateKey,
+            WorkspaceRecordKind,
+          ][]) {
+            const activeMap = byKindActive.get(kind);
+            const deletedSet = byKindDeleted.get(kind);
+            if (!activeMap && !deletedSet) continue;
+
+            const currentList = (Array.isArray(prev[stateKey]) ? prev[stateKey] : []) as unknown[];
+            const merged = new Map<string, unknown>();
+
+            for (const item of currentList) {
+              const id = getEntityId(kind, item);
+              if (!id) continue;
+              if (deletedSet?.has(id)) {
+                changed = true;
+                continue;
+              }
+              merged.set(id, item);
+            }
+
+            if (activeMap) {
+              for (const [id, remoteItem] of activeMap.entries()) {
+                const localItem = merged.get(id);
+                if (!localItem) {
+                  merged.set(id, remoteItem);
+                  changed = true;
+                } else {
+                  const localSig = serializeWorkspaceItem(kind, localItem);
+                  const remoteSig = serializeWorkspaceItem(kind, remoteItem);
+                  if (localSig !== remoteSig) {
+                    merged.set(id, remoteItem);
+                    changed = true;
+                  }
+                }
+              }
+            }
+
+            const nextArr = Array.from(merged.values());
+            if (kind === 'chat_message') {
+              (nextArr as ChatMessage[]).sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
+            }
+            (nextState as unknown as Record<string, unknown>)[stateKey] = nextArr;
+          }
+
+          return changed ? nextState : prev;
+        });
+      },
+      (status) => {
+        if (status === 'CONNECTED') {
+          setConnectConnectionStatus(navigator.onLine ? 'CONNECTED' : 'OFFLINE');
+        } else {
+          setConnectConnectionStatus(navigator.onLine ? 'RECONNECTING' : 'OFFLINE');
+        }
+      }
+    );
+
+    return () => {
+      unsubscribe();
+      cloudHydratedRef.current = false;
+    };
+  }, [cloudAuthActive, state.isAuthenticated, state.currentUserId]);
+
+  // 3) Debounced diff uploader (pushes only changed/deleted records allowed for caller's role)
+  useEffect(() => {
+    if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId || !cloudHydratedRef.current) {
+      return;
+    }
+
+    const timer = window.setTimeout(() => {
+      const snap = latestStateRef.current;
+      const actor = snap.users.find((u) => u.id === snap.currentUserId);
+      if (!actor) return;
+
+      const diffs: WorkspaceDiffEntry[] = [];
+      const seenKeys = new Set<string>();
+
+      for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [
+        SyncedStateKey,
+        WorkspaceRecordKind,
+      ][]) {
+        const list = (Array.isArray(snap[stateKey]) ? snap[stateKey] : []) as unknown[];
+        const canWrite = canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', kind);
+
+        for (const item of list) {
+          const id = getEntityId(kind, item);
+          if (!id) continue;
+          const sigKey = `${kind}::${id}`;
+          seenKeys.add(sigKey);
+          if (!canWrite) continue;
+          const payload = serializeWorkspaceItem(kind, item);
+          const prevSig = lastSyncedSigRef.current.get(sigKey);
+          if (prevSig !== payload) {
+            lastSyncedSigRef.current.set(sigKey, payload);
+            diffs.push({ kind, entityId: id, payload, deleted: false });
+          }
+        }
+      }
+
+      // Detect deletions against previously synced keys (write tombstones)
+      for (const [sigKey, prevSig] of Array.from(lastSyncedSigRef.current.entries())) {
+        if (prevSig === '__DELETED__' || seenKeys.has(sigKey)) continue;
+        const sepIdx = sigKey.indexOf('::');
+        if (sepIdx <= 0) continue;
+        const kind = sigKey.slice(0, sepIdx) as WorkspaceRecordKind;
+        const entityId = sigKey.slice(sepIdx + 2);
+        if (!canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', kind)) continue;
+        lastSyncedSigRef.current.set(sigKey, '__DELETED__');
+        diffs.push({ kind, entityId, payload: '{}', deleted: true });
+      }
+
+      if (diffs.length > 0) {
+        const endSync = beginSync();
+        void flushWorkspaceDiffs(diffs, {
+          uid: actor.id,
+          name: actor.name,
+          role: actor.role,
+          isAdmin: actor.role === 'super_admin',
+        }).finally(endSync);
+      }
+    }, 1200);
+
+    return () => window.clearTimeout(timer);
+  }, [cloudAuthActive, state, beginSync]);
+
+  // Local cross-tab BroadcastChannel sync for workspace messages
+  useEffect(() => {
+    if (typeof BroadcastChannel === 'undefined') return;
+    const bc = new BroadcastChannel('sunrise_os_local_chat');
+    bc.onmessage = (ev: MessageEvent) => {
+      const payload = ev.data;
+      if (!payload || typeof payload !== 'object') return;
+      if (payload.type === 'CHAT_MESSAGE' && payload.message) {
+        const incoming = payload.message as ChatMessage;
+        setState((prev) => {
+          const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+          const thread = (prev.chatThreads || []).find((t) => t.id === incoming.channel);
+          if (thread && !canUserAccessThread(actor, thread)) return prev;
+          if (
+            prev.chatMessages.some(
+              (m) =>
+                m.id === incoming.id ||
+                (incoming.clientMessageId && m.clientMessageId === incoming.clientMessageId)
+            )
+          ) {
+            return prev;
+          }
+          return { ...prev, chatMessages: [...prev.chatMessages, incoming] };
+        });
+      } else if (payload.type === 'CHAT_CHANNEL' && payload.thread) {
+        const thread = payload.thread as ChatThreadMeta;
+        setState((prev) => {
+          const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+          if (!canUserAccessThread(actor, thread)) return prev;
+          const existing = prev.chatThreads || DEFAULT_CHAT_THREADS;
+          if (existing.some((t) => t.id === thread.id)) return prev;
+          return { ...prev, chatThreads: [...existing, thread] };
+        });
+      }
+    };
+    return () => bc.close();
+  }, []);
+
+  const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
+    const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
+    setToasts((prev) => [...prev.slice(-3), { ...toast, id }]);
+    window.setTimeout(() => {
+      setToasts((prev) => prev.filter((t) => t.id !== id));
+    }, 4200);
+  }, []);
+
+  const dismissToast = useCallback((id: string) => {
+    setToasts((prev) => prev.filter((t) => t.id !== id));
+  }, []);
+
+  const can = useCallback(
+    (perm: Permission) => hasPermission(currentUser.role, perm),
+    [currentUser.role]
+  );
+
+  const appendAudit = useCallback(
+    (
+      prev: BusinessOsState,
+      module: AuditLog['module'],
+      action: string,
+      summary: string,
+      entityId?: string,
+      severity: AuditLog['severity'] = 'INFO'
+    ): AuditLog[] => {
+      const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+      const entry: AuditLog = {
+        id: `aud-${Date.now().toString(36)}`,
+        timestamp: new Date().toISOString(),
+        userId: actor.id,
+        userName: actor.name,
+        role: actor.role,
+        module,
+        action,
+        entityId,
+        summary,
+        severity,
+        ipAddress: '118.69.184.22',
+      };
+      return [entry, ...prev.auditLogs].slice(0, 150);
+    },
+    []
+  );
+
+  const logAudit = useCallback(
+    (
+      module: AuditLog['module'],
+      action: string,
+      summary: string,
+      entityId?: string,
+      severity: AuditLog['severity'] = 'INFO'
+    ) => {
+      setState((prev) => ({
+        ...prev,
+        auditLogs: appendAudit(prev, module, action, summary, entityId, severity),
+      }));
+    },
+    [appendAudit]
+  );
+
+  const switchUserById = useCallback(
+    (userId: string) => {
+      setState((prev) => {
+        const target = prev.users.find((u) => u.id === userId);
+        if (!target) return prev;
+        const next: BusinessOsState = {
+          ...prev,
+          currentUserId: target.id,
+          isAuthenticated: true,
+          sessionToken: null, // Trigger fresh HMAC preview-token fetch for switched persona
+        };
+        next.auditLogs = appendAudit(
+          next,
+          'auth',
+          'ROLE_SWITCH',
+          `Chuyển phiên làm việc sang ${target.name} (${target.role})`,
+          target.id,
+          'INFO'
+        );
+        return next;
+      });
+      pushToast({
+        title: prefs.lang === 'vi' ? 'Đã chuyển tài khoản kiểm thử' : 'Switched active persona',
+        tone: 'info',
+      });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const signOut = useCallback(() => {
+    cloudAuthActiveRef.current = false;
+    setCloudAuthActive(false);
+    try {
+      sessionStorage.removeItem('sunrise_session_token_v1');
+    } catch {
+      // ignore
+    }
+    setState((prev) => ({
+      ...prev,
+      isAuthenticated: false,
+      sessionToken: null,
+      auditLogs: appendAudit(prev, 'auth', 'SIGN_OUT', 'Đăng xuất phiên làm việc hiện tại'),
+    }));
+  }, [appendAudit]);
+
+  const signInWithCredentials = useCallback(
+    async (email: string, password: string): Promise<{ ok: boolean; error?: string }> => {
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ email, password }),
+        });
+        const data = await res.json();
+        if (!res.ok) {
+          return { ok: false, error: data.error || 'Authentication failed' };
+        }
+        try {
+          if (typeof data.token === 'string') {
+            sessionStorage.setItem('sunrise_session_token_v1', data.token);
+          }
+        } catch {
+          // ignore
+        }
+        setState((prev) => {
+          const matched = prev.users.find((u) => u.email.toLowerCase() === email.trim().toLowerCase()) || prev.users[0];
+          const next: BusinessOsState = {
+            ...prev,
+            currentUserId: matched.id,
+            isAuthenticated: true,
+            sessionToken: data.token,
+          };
+          next.auditLogs = appendAudit(
+            next,
+            'auth',
+            'SIGN_IN',
+            `Đăng nhập thành công (${matched.email})`,
+            matched.id,
+            'INFO'
+          );
+          return next;
+        });
+        return { ok: true };
+      } catch {
+        return { ok: false, error: 'Unable to reach authentication server' };
+      }
+    },
+    [appendAudit]
+  );
+
+  const syncCloudUser = useCallback(
+    (cloudUser: {
+      uid: string;
+      name: string;
+      email: string;
+      role: RoleId;
+      departmentId: string;
+      managerId?: string;
+      title?: string;
+      photoUrl?: string;
+    }) => {
+      cloudAuthActiveRef.current = true;
+      setCloudAuthActive(true);
+      setState((prev) => {
+        const existingIdx = prev.users.findIndex((u) => u.id === cloudUser.uid);
+        const mappedAccount: UserAccount =
+          existingIdx >= 0
+            ? {
+                ...prev.users[existingIdx],
+                name: cloudUser.name,
+                email: cloudUser.email,
+                role: cloudUser.role,
+                departmentId: cloudUser.departmentId,
+                managerId: cloudUser.managerId !== undefined ? cloudUser.managerId || undefined : prev.users[existingIdx].managerId,
+                title: cloudUser.title || prev.users[existingIdx].title,
+                avatarUrl: cloudUser.photoUrl || prev.users[existingIdx].avatarUrl,
+              }
+            : {
+                id: cloudUser.uid,
+                name: cloudUser.name,
+                email: cloudUser.email,
+                role: cloudUser.role,
+                departmentId: cloudUser.departmentId,
+                ...(cloudUser.managerId ? { managerId: cloudUser.managerId } : {}),
+                title: cloudUser.title || 'Staff',
+                avatarUrl:
+                  cloudUser.photoUrl ||
+                  `https://ui-avatars.com/api/?name=${encodeURIComponent(cloudUser.name)}&background=0b6fa4&color=fff`,
+                phone: '',
+                mfaEnabled: true,
+                status: 'ACTIVE',
+                lastLoginAt: new Date().toISOString(),
+                commissionRate: 0.08,
+              };
+
+        let alreadyPurged = false;
+        try {
+          alreadyPurged = localStorage.getItem(DEMO_USERS_PURGED_KEY) === '1';
+        } catch {
+          alreadyPurged = false;
+        }
+        const isRealCloudEmail = !DEMO_TEST_USER_EMAILS.has(cloudUser.email.trim().toLowerCase());
+        const shouldPurgeDemo = isRealCloudEmail && !alreadyPurged && prev.users.some((u) => isDemoTestUser(u));
+
+        const alreadySynced =
+          prev.isAuthenticated &&
+          prev.currentUserId === cloudUser.uid &&
+          existingIdx >= 0 &&
+          prev.users[existingIdx].role === cloudUser.role &&
+          prev.users[existingIdx].name === cloudUser.name &&
+          prev.users[existingIdx].managerId === mappedAccount.managerId &&
+          !shouldPurgeDemo;
+        if (alreadySynced) return prev;
+
+        const baseUsers = shouldPurgeDemo
+          ? prev.users.filter((u) => !isDemoTestUser(u) || u.id === cloudUser.uid)
+          : [...prev.users];
+        if (shouldPurgeDemo) {
+          try {
+            localStorage.setItem(DEMO_USERS_PURGED_KEY, '1');
+          } catch {
+            // ignore storage write error
+          }
+        }
+        const nextIdx = baseUsers.findIndex((u) => u.id === cloudUser.uid);
+        if (nextIdx >= 0) baseUsers[nextIdx] = mappedAccount;
+        else baseUsers.unshift(mappedAccount);
+
+        return {
+          ...prev,
+          users: baseUsers,
+          currentUserId: cloudUser.uid,
+          isAuthenticated: true,
+        };
+      });
+    },
+    []
+  );
+
+  const revokeSession = useCallback(
+    (sessionId: string) => {
+      setState((prev) => ({
+        ...prev,
+        sessions: prev.sessions.filter((s) => s.id !== sessionId),
+        auditLogs: appendAudit(prev, 'auth', 'SESSION_REVOKED', `Thu hồi phiên đăng nhập ${sessionId}`, sessionId, 'WARNING'),
+      }));
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã thu hồi phiên làm việc' : 'Session revoked', tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const setDisplayCurrency = useCallback((displayCurrency: CurrencyCode) => {
+    setState((prev) => ({
+      ...prev,
+      company: { ...prev.company, displayCurrency },
+    }));
+  }, []);
+
+  const addCustomer = useCallback(
+    (customer: Omit<Customer, 'id' | 'code' | 'createdAt' | 'activities' | 'contracts'>) => {
+      setState((prev) => {
+        const code = `CUS-${String(prev.customers.length + 1).padStart(3, '0')}`;
+        const newCust: Customer = {
+          ...customer,
+          id: `cust-${Date.now().toString(36)}`,
+          code,
+          createdAt: new Date().toISOString().slice(0, 10),
+          activities: [],
+          contracts: [],
+        };
+        return {
+          ...prev,
+          customers: [newCust, ...prev.customers],
+          auditLogs: appendAudit(prev, 'crm', 'CUSTOMER_CREATED', `Tạo hồ sơ khách hàng ${code} — ${newCust.companyName}`, code),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã thêm khách hàng mới' : 'Customer created', tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const updateCustomerStage = useCallback(
+    (customerId: string, stage: LeadStage) => {
+      setState((prev) => {
+        const target = prev.customers.find((c) => c.id === customerId);
+        return {
+          ...prev,
+          customers: prev.customers.map((c) =>
+            c.id === customerId ? { ...c, stage, isLead: stage !== 'WON' } : c
+          ),
+          auditLogs: appendAudit(
+            prev,
+            'crm',
+            'PIPELINE_UPDATED',
+            `Cập nhật giai đoạn ${target?.companyName || customerId} → ${stage}`,
+            target?.code
+          ),
+        };
+      });
+    },
+    [appendAudit]
+  );
+
+  const reassignCustomerOwner = useCallback(
+    (customerId: string, newOwnerId: string) => {
+      const snap = latestStateRef.current;
+      const actor = snap.users.find((u) => u.id === snap.currentUserId);
+      const target = snap.customers.find((c) => c.id === customerId);
+      const newOwner = snap.users.find((u) => u.id === newOwnerId);
+      if (!actor || !target || !newOwner) return;
+      if (!canReassignCustomerOwner(actor, target.ownerId, newOwnerId, snap.users)) {
+        pushToast({
+          title:
+            prefs.lang === 'vi'
+              ? 'Không đủ quyền chuyển khách hàng ra ngoài team phụ trách'
+              : 'Cannot reassign customer outside your managed team',
+          tone: 'error',
+        });
+        return;
+      }
+      setState((prev) => ({
+        ...prev,
+        customers: prev.customers.map((c) =>
+          c.id === customerId ? { ...c, ownerId: newOwner.id, ownerName: newOwner.name } : c
+        ),
+        auditLogs: appendAudit(
+          prev,
+          'crm',
+          'CUSTOMER_REASSIGNED',
+          `Chuyển khách hàng ${target.companyName} (${target.ownerName}) → ${newOwner.name}`,
+          target.code,
+          'INFO'
+        ),
+      }));
+      pushToast({
+        title:
+          prefs.lang === 'vi'
+            ? `Đã chuyển ${target.companyName} cho ${newOwner.name}`
+            : `Reassigned ${target.companyName} to ${newOwner.name}`,
+        tone: 'success',
+      });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const addCustomerActivity = useCallback(
+    (customerId: string, activity: Omit<CustomerActivity, 'id' | 'authorName'>) => {
+      setState((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const newAct: CustomerActivity = {
+          ...activity,
+          id: `act-${Date.now().toString(36)}`,
+          authorName: actor.name,
+        };
+        return {
+          ...prev,
+          customers: prev.customers.map((c) =>
+            c.id === customerId
+              ? {
+                  ...c,
+                  nextFollowUpDate: activity.nextFollowUpDate || c.nextFollowUpDate,
+                  activities: [newAct, ...c.activities],
+                }
+              : c
+          ),
+          auditLogs: appendAudit(prev, 'crm', 'ACTIVITY_LOGGED', `Ghi nhận hoạt động ${activity.type} cho khách hàng ${customerId}`, customerId),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu lịch sử tương tác' : 'Activity logged', tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const addRate = useCallback(
+    (rate: Omit<FreightRate, 'id' | 'code'>) => {
+      setState((prev) => {
+        const prefix =
+          rate.mode === 'OCEAN_LCL'
+            ? 'RT-LCL'
+            : rate.mode === 'TRUCKING' || rate.mode === 'INLAND'
+            ? 'RT-TRK'
+            : 'RT-FCL';
+        const code = `${prefix}-${String(prev.rates.length + 1).padStart(3, '0')}`;
+        const newRate: FreightRate = { ...rate, id: `rt-${Date.now().toString(36)}`, code };
+        return {
+          ...prev,
+          rates: [newRate, ...prev.rates],
+          auditLogs: appendAudit(prev, 'pricing', 'RATE_CREATED', `Thêm biểu giá ${code} (${rate.pol} → ${rate.pod})`, code),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu biểu giá mới' : 'Freight rate saved', tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const importRatesBatch = useCallback(
+    (rates: Omit<FreightRate, 'id' | 'code'>[]) => {
+      setState((prev) => {
+        const start = prev.rates.length + 1;
+        const created: FreightRate[] = rates.map((r, i) => ({
+          ...r,
+          id: `rt-imp-${Date.now().toString(36)}-${i}`,
+          code: `RT-IMP-${String(start + i).padStart(3, '0')}`,
+        }));
+        return {
+          ...prev,
+          rates: [...created, ...prev.rates],
+          auditLogs: appendAudit(prev, 'pricing', 'EXCEL_IMPORT', `Nhập ${created.length} biểu giá từ file Excel`),
+        };
+      });
+      pushToast({
+        title: prefs.lang === 'vi' ? `Đã nhập ${rates.length} biểu giá từ Excel` : `Imported ${rates.length} rates from Excel`,
+        tone: 'success',
+      });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const addRfq = useCallback(
+    (rfq: Omit<RfqRequest, 'id' | 'rfqNo' | 'createdAt' | 'status'>) => {
+      setState((prev) => {
+        const rfqNo = `RFQ-2026-${String(prev.rfqs.length + 90).padStart(3, '0')}`;
+        const item: RfqRequest = {
+          ...rfq,
+          id: `rfq-${Date.now().toString(36)}`,
+          rfqNo,
+          status: 'OPEN',
+          createdAt: new Date().toISOString().slice(0, 10),
+        };
+        return {
+          ...prev,
+          rfqs: [item, ...prev.rfqs],
+          auditLogs: appendAudit(prev, 'pricing', 'RFQ_CREATED', `Tạo yêu cầu báo giá ${rfqNo} (${rfq.pol} → ${rfq.pod})`, rfqNo),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã tạo yêu cầu RFQ' : 'RFQ submitted', tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const updateRfqStatus = useCallback((rfqId: string, status: RfqRequest['status']) => {
+    setState((prev) => ({
+      ...prev,
+      rfqs: prev.rfqs.map((r) => (r.id === rfqId ? { ...r, status } : r)),
+    }));
+  }, []);
+
+  const createQuotation = useCallback(
+    (quoteInput: Omit<Quotation, 'id' | 'quoteNo' | 'version' | 'versions' | 'createdAt' | 'updatedAt'>): Quotation => {
+      const today = new Date().toISOString().slice(0, 10);
+      const quoteNo = `QT-2026-${String(state.quotations.length + 414).padStart(4, '0')}`;
+      const selectedOpt = quoteInput.options.find((o) => o.id === quoteInput.selectedOptionId) || quoteInput.options[0];
+      const fin = calculateQuotationOptionFinancials(selectedOpt, quoteInput, state.company);
+      // Quotations no longer require mandatory manager approval; keep requested status (e.g. DRAFT or SENT)
+      const initialStatus: Quotation['status'] =
+        quoteInput.status === 'PENDING_APPROVAL' ? 'DRAFT' : quoteInput.status;
+
+      const created: Quotation = {
+        ...quoteInput,
+        id: `qt-${Date.now().toString(36)}`,
+        quoteNo,
+        version: 1,
+        status: initialStatus,
+        createdAt: today,
+        updatedAt: today,
+        versions: [
+          {
+            version: 1,
+            savedAt: today,
+            savedBy: currentUser.name,
+            changeNote: 'Initial quotation created',
+            totalSellUsd: fin.netSellUsd,
+            grossProfitUsd: fin.grossProfitUsd,
+            netProfitUsd: fin.netProfitUsd,
+          },
+        ],
+      };
+
+      setState((prev) => {
+        const nextNotifications = fin.marginWatchFlagged
+          ? [
+              {
+                id: `not-${Date.now().toString(36)}`,
+                title: prefs.lang === 'vi' ? 'Theo dõi biên lợi nhuận báo giá' : 'Quotation Margin Watch Alert',
+                message: `${quoteNo} (${created.customerName}) · GP ${fin.grossMarginPct.toFixed(1)}% — ${fin.approvalReasons[0] || 'Advisory watch'}`,
+                module: 'quotations' as const,
+                severity: 'WARNING' as const,
+                timestamp: new Date().toISOString(),
+                read: false,
+              },
+              ...prev.notifications,
+            ]
+          : prev.notifications;
+
+        return {
+          ...prev,
+          quotations: [created, ...prev.quotations],
+          notifications: nextNotifications,
+          auditLogs: appendAudit(
+            prev,
+            'quotations',
+            'QUOTATION_CREATED',
+            `Tạo báo giá ${quoteNo} (${created.customerName}, Sell $${fin.netSellUsd}, GP $${fin.grossProfitUsd}${fin.marginWatchFlagged ? ' — Margin Watch' : ''})`,
+            quoteNo,
+            fin.marginWatchFlagged ? 'WARNING' : 'INFO'
+          ),
+        };
+      });
+
+      pushToast({
+        title: fin.marginWatchFlagged
+          ? prefs.lang === 'vi'
+            ? `Đã tạo ${quoteNo} — Đang bật theo dõi biên LN cho Manager`
+            : `Created ${quoteNo} — Advisory Margin Watch active`
+          : prefs.lang === 'vi'
+          ? `Đã tạo báo giá ${quoteNo}`
+          : `Created quotation ${quoteNo}`,
+        tone: fin.marginWatchFlagged ? 'warning' : 'success',
+      });
+      return created;
+    },
+    [appendAudit, currentUser.name, prefs.lang, pushToast, state.company, state.quotations.length]
+  );
+
+  const updateQuotation = useCallback(
+    (quote: Quotation, changeNote: string) => {
+      setState((prev) => {
+        const selectedOpt = quote.options.find((o) => o.id === quote.selectedOptionId) || quote.options[0];
+        const fin = calculateQuotationOptionFinancials(selectedOpt, quote, prev.company);
+        const nextVersion = quote.version + 1;
+        const today = new Date().toISOString().slice(0, 10);
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const updated: Quotation = {
+          ...quote,
+          version: nextVersion,
+          updatedAt: today,
+          status: quote.status === 'PENDING_APPROVAL' ? 'SENT' : quote.status,
+          versions: [
+            ...quote.versions,
+            {
+              version: nextVersion,
+              savedAt: today,
+              savedBy: actor.name,
+              changeNote,
+              totalSellUsd: fin.netSellUsd,
+              grossProfitUsd: fin.grossProfitUsd,
+              netProfitUsd: fin.netProfitUsd,
+            },
+          ],
+        };
+        return {
+          ...prev,
+          quotations: prev.quotations.map((q) => (q.id === quote.id ? updated : q)),
+          auditLogs: appendAudit(
+            prev,
+            'quotations',
+            'QUOTATION_REVISED',
+            `Cập nhật ${quote.quoteNo} lên v${nextVersion}: ${changeNote}`,
+            quote.quoteNo,
+            fin.marginWatchFlagged ? 'WARNING' : 'INFO'
+          ),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu phiên bản báo giá mới' : 'Saved new quotation revision', tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const approveQuotation = useCallback(
+    (quoteId: string, approve: boolean, note?: string) => {
+      if (!can('quotation:approve')) {
+        pushToast({ title: prefs.lang === 'vi' ? 'Không đủ quyền ghi nhận đánh giá báo giá' : 'Permission denied for manager quotation review', tone: 'error' });
+        return;
+      }
+      setState((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const target = prev.quotations.find((q) => q.id === quoteId);
+        const today = new Date().toISOString().slice(0, 10);
+        return {
+          ...prev,
+          quotations: prev.quotations.map((q) =>
+            q.id === quoteId
+              ? {
+                  ...q,
+                  status: approve ? 'APPROVED' : 'REJECTED',
+                  approvedBy: actor.name,
+                  approvedAt: today,
+                  approvalNote: note || (approve ? 'Approved by management' : 'Rejected — revise margin'),
+                  managerReviewedBy: actor.name,
+                  managerReviewedAt: today,
+                  managerWatchNote: note || q.managerWatchNote,
+                }
+              : q
+          ),
+          auditLogs: appendAudit(
+            prev,
+            'quotations',
+            approve ? 'QUOTATION_APPROVED' : 'QUOTATION_REJECTED',
+            `${approve ? 'Xác nhận' : 'Đánh dấu điều chỉnh'} báo giá ${target?.quoteNo || quoteId}`,
+            target?.quoteNo,
+            approve ? 'INFO' : 'WARNING'
+          ),
+        };
+      });
+      pushToast({
+        title: approve
+          ? prefs.lang === 'vi' ? 'Đã xác nhận báo giá' : 'Quotation endorsed'
+          : prefs.lang === 'vi' ? 'Đã yêu cầu điều chỉnh báo giá' : 'Quotation flagged for revision',
+        tone: approve ? 'success' : 'warning',
+      });
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const reviewQuotation = useCallback(
+    (quoteId: string, note?: string) => {
+      if (!can('quotation:approve')) {
+        pushToast({
+          title: prefs.lang === 'vi' ? 'Chỉ Manager / Ban Giám đốc mới có thể ghi nhận rà soát' : 'Only managers can log continuous review notes',
+          tone: 'error',
+        });
+        return;
+      }
+      const cleanNote = (note || '').trim();
+      setState((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const target = prev.quotations.find((q) => q.id === quoteId);
+        const today = new Date().toISOString().slice(0, 10);
+        const finalNote =
+          cleanNote ||
+          (prefs.lang === 'vi' ? 'Manager đã rà soát & đang theo dõi liên tục' : 'Reviewed & monitored by management');
+        return {
+          ...prev,
+          quotations: prev.quotations.map((q) =>
+            q.id === quoteId
+              ? {
+                  ...q,
+                  managerReviewedBy: actor.name,
+                  managerReviewedAt: today,
+                  managerWatchNote: finalNote,
+                }
+              : q
+          ),
+          auditLogs: appendAudit(
+            prev,
+            'quotations',
+            'QUOTATION_MANAGER_REVIEWED',
+            `Manager rà soát liên tục ${target?.quoteNo || quoteId}: ${finalNote}`,
+            target?.quoteNo,
+            'INFO'
+          ),
+        };
+      });
+      pushToast({
+        title: prefs.lang === 'vi' ? 'Đã ghi nhận theo dõi báo giá của Manager' : 'Manager review logged',
+        tone: 'success',
+      });
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const markQuotationStatus = useCallback(
+    (quoteId: string, status: Quotation['status']) => {
+      setState((prev) => {
+        const target = prev.quotations.find((q) => q.id === quoteId);
+        return {
+          ...prev,
+          quotations: prev.quotations.map((q) =>
+            q.id === quoteId ? { ...q, status, updatedAt: new Date().toISOString().slice(0, 10) } : q
+          ),
+          auditLogs: appendAudit(prev, 'quotations', 'STATUS_CHANGED', `Đổi trạng thái ${target?.quoteNo} → ${status}`, target?.quoteNo),
+        };
+      });
+    },
+    [appendAudit]
+  );
+
+  const convertQuotationToShipment = useCallback(
+    (quoteId: string) => {
+      const quote = state.quotations.find((q) => q.id === quoteId);
+      if (!quote) return { error: 'Quotation not found' };
+      if (!['DRAFT', 'WON', 'APPROVED', 'SENT'].includes(quote.status)) {
+        return { error: 'Only Draft, Sent, Approved, or Won quotations can be converted' };
+      }
+
+      const opsUser = state.users.find((u) => u.role === 'pricing_ops')?.name || currentUser.name;
+      const { shipment, duplicate } = buildShipmentFromQuotation(quote, state.shipments, opsUser);
+
+      if (duplicate) {
+        pushToast({
+          title: prefs.lang === 'vi' ? `Bảo vệ trùng lặp (Idempotency): Đã tồn tại ${shipment.jobNo}` : `Duplicate prevented: ${shipment.jobNo} already exists`,
+          tone: 'warning',
+        });
+        return { shipment, duplicate: true };
+      }
+
+      setState((prev) => ({
+        ...prev,
+        shipments: [shipment, ...prev.shipments],
+        quotations: prev.quotations.map((q) =>
+          q.id === quote.id ? { ...q, status: 'WON', convertedShipmentId: shipment.id } : q
+        ),
+        auditLogs: appendAudit(
+          prev,
+          'shipments',
+          'QUOTE_CONVERTED_TO_SHIPMENT',
+          `Chuyển đổi ${quote.quoteNo} → Lô hàng ${shipment.jobNo} (Key: ${shipment.idempotencyKey})`,
+          shipment.jobNo,
+          'INFO'
+        ),
+      }));
+
+      pushToast({
+        title: prefs.lang === 'vi' ? `Đã tạo lô hàng ${shipment.jobNo} từ ${quote.quoteNo}` : `Created shipment ${shipment.jobNo} from ${quote.quoteNo}`,
+        tone: 'success',
+      });
+      return { shipment, duplicate: false };
+    },
+    [appendAudit, currentUser.name, prefs.lang, pushToast, state.quotations, state.shipments, state.users]
+  );
+
+  const advanceShipmentMilestone = useCallback(
+    (shipmentId: string, milestoneId: string, status: ShipmentStatus) => {
+      const today = new Date().toISOString().slice(0, 10);
+      setState((prev) => {
+        const target = prev.shipments.find((s) => s.id === shipmentId);
+        return {
+          ...prev,
+          shipments: prev.shipments.map((s) => {
+            if (s.id !== shipmentId) return s;
+            return {
+              ...s,
+              status,
+              atd: status === 'DEPARTED' ? today : s.atd,
+              ata: status === 'ARRIVED' ? today : s.ata,
+              milestones: s.milestones.map((m) =>
+                m.id === milestoneId ? { ...m, completed: true, actualDate: today } : m
+              ),
+            };
+          }),
+          auditLogs: appendAudit(
+            prev,
+            'shipments',
+            'MILESTONE_UPDATED',
+            `Cập nhật tiến độ lô hàng ${target?.jobNo || shipmentId} → ${status}`,
+            target?.jobNo
+          ),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật mốc vận chuyển' : 'Milestone updated', tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const updateShipmentActualCost = useCallback(
+    (shipmentId: string, costLineId: string, actualBuy: number, actualSell: number) => {
+      setState((prev) => {
+        const target = prev.shipments.find((s) => s.id === shipmentId);
+        return {
+          ...prev,
+          shipments: prev.shipments.map((s) =>
+            s.id === shipmentId
+              ? {
+                  ...s,
+                  profitApproved: false, // Re-open profit approval when actuals change!
+                  costLines: s.costLines.map((cl) =>
+                    cl.id === costLineId ? { ...cl, actualBuy, actualSell } : cl
+                  ),
+                }
+              : s
+          ),
+          auditLogs: appendAudit(
+            prev,
+            'shipments',
+            'COST_RECONCILED',
+            `Điều chỉnh chi phí thực tế lô ${target?.jobNo} (đặt lại trạng thái duyệt Profit)`,
+            target?.jobNo,
+            'WARNING'
+          ),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật đối soát chi phí' : 'Cost reconciliation saved', tone: 'info' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const addContainerToShipment = useCallback(
+    (shipmentId: string, container: Shipment['containers'][number]) => {
+      setState((prev) => ({
+        ...prev,
+        shipments: prev.shipments.map((s) => {
+          if (s.id !== shipmentId) return s;
+          const containers = [...s.containers, container];
+          const teu = containers.reduce((sum, c) => sum + (c.type.startsWith('20') ? 1 : 2), 0);
+          return { ...s, containers, teu };
+        }),
+      }));
+      pushToast({ title: prefs.lang === 'vi' ? `Đã thêm container ${container.containerNo}` : `Added container ${container.containerNo}`, tone: 'success' });
+    },
+    [prefs.lang, pushToast]
+  );
+
+  const approveShipmentProfit = useCallback(
+    (shipmentId: string) => {
+      const target = state.shipments.find((s) => s.id === shipmentId);
+      if (!target) return { ok: false, reason: 'Shipment not found' };
+
+      const check = canApproveShipmentProfit(
+        currentUser,
+        target.salesOwnerId,
+        state.company.enforceMakerCheckerProfit
+      );
+      if (!check.allowed) {
+        pushToast({ title: check.reason || 'Permission denied', tone: 'error' });
+        return { ok: false, reason: check.reason };
+      }
+
+      const fin = calculateShipmentReconciliation(target, state.company.usdToCurrency);
+      setState((prev) => ({
+        ...prev,
+        shipments: prev.shipments.map((s) =>
+          s.id === shipmentId
+            ? {
+                ...s,
+                profitApproved: true,
+                profitApprovedBy: currentUser.name,
+                profitApprovedAt: new Date().toISOString(),
+              }
+            : s
+        ),
+        auditLogs: appendAudit(
+          prev,
+          'finance',
+          'PROFIT_APPROVED',
+          `Phê duyệt lợi nhuận ${target.jobNo} — GP: $${fin.actualGrossProfitUsd}, Commission: $${fin.commissionUsd}`,
+          target.jobNo,
+          'INFO'
+        ),
+      }));
+      pushToast({
+        title: prefs.lang === 'vi' ? `Đã duyệt lợi nhuận lô ${target.jobNo}` : `Approved profit for ${target.jobNo}`,
+        tone: 'success',
+      });
+      return { ok: true };
+    },
+    [appendAudit, currentUser, prefs.lang, pushToast, state.company, state.shipments]
+  );
+
+  const recordInvoicePayment = useCallback(
+    (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>) => {
+      setState((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const target = prev.invoices.find((i) => i.id === invoiceId);
+        return {
+          ...prev,
+          invoices: prev.invoices.map((inv) => {
+            if (inv.id !== invoiceId) return inv;
+            const newPaid = roundCurrency(Math.min(inv.amountUsd, inv.paidUsd + payment.amountUsd), 'USD');
+            const status: Invoice['status'] =
+              newPaid >= inv.amountUsd - 0.01 ? 'PAID' : newPaid > 0 ? 'PARTIAL' : inv.status;
+            return {
+              ...inv,
+              paidUsd: newPaid,
+              status,
+              payments: [
+                ...inv.payments,
+                { ...payment, id: `pay-${Date.now().toString(36)}`, recordedBy: actor.name },
+              ],
+            };
+          }),
+          auditLogs: appendAudit(
+            prev,
+            'finance',
+            'PAYMENT_RECORDED',
+            `Ghi nhận thanh toán $${payment.amountUsd} cho hóa đơn ${target?.invoiceNo || invoiceId}`,
+            target?.invoiceNo
+          ),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã ghi nhận thanh toán' : 'Payment recorded', tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const createInvoiceForShipment = useCallback(
+    (shipmentId: string, type: 'AR' | 'AP') => {
+      const shipment = state.shipments.find((s) => s.id === shipmentId);
+      if (!shipment) return;
+      const fin = calculateShipmentReconciliation(shipment, state.company.usdToCurrency);
+      const amount = type === 'AR' ? fin.actualSellUsd : fin.actualBuyUsd;
+      const today = new Date();
+      const due = new Date(today.getTime() + 30 * 86400_000);
+      const invoiceNo = `${type}-2026-${String(state.invoices.length + 895).padStart(4, '0')}`;
+      const invoice: Invoice = {
+        id: `inv-${Date.now().toString(36)}`,
+        invoiceNo,
+        type,
+        shipmentId: shipment.id,
+        shipmentJobNo: shipment.jobNo,
+        counterpartyName: type === 'AR' ? shipment.customerName : shipment.carrierName,
+        currency: 'USD',
+        amountOriginal: amount,
+        amountUsd: amount,
+        paidUsd: 0,
+        issueDate: today.toISOString().slice(0, 10),
+        dueDate: due.toISOString().slice(0, 10),
+        status: 'ISSUED',
+        payments: [],
+      };
+      setState((prev) => ({
+        ...prev,
+        invoices: [invoice, ...prev.invoices],
+        auditLogs: appendAudit(prev, 'finance', 'INVOICE_ISSUED', `Phát hành hóa đơn ${invoiceNo} ($${amount}) cho ${shipment.jobNo}`, invoiceNo),
+      }));
+      pushToast({ title: prefs.lang === 'vi' ? `Đã phát hành ${invoiceNo}` : `Issued ${invoiceNo}`, tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast, state.company.usdToCurrency, state.invoices.length, state.shipments]
+  );
+
+  const updateKpiTarget = useCallback((target: KpiTarget) => {
+    setState((prev) => ({
+      ...prev,
+      kpiTargets: prev.kpiTargets.map((k) => (k.id === target.id ? target : k)),
+    }));
+    pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật chỉ tiêu KPI' : 'KPI target updated', tone: 'success' });
+  }, [prefs.lang, pushToast]);
+
+  const addTask = useCallback(
+    (task: Omit<TeamTask, 'id'>) => {
+      setState((prev) => ({
+        ...prev,
+        tasks: [{ ...task, id: `tsk-${Date.now().toString(36)}` }, ...prev.tasks],
+      }));
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã giao công việc mới' : 'Task created', tone: 'success' });
+    },
+    [prefs.lang, pushToast]
+  );
+
+  const updateTaskStatus = useCallback(
+    (taskId: string, status: TeamTask['status']) => {
+      let blockedReason: string | undefined;
+      setState((prev) => {
+        const task = prev.tasks.find((t) => t.id === taskId);
+        if (!task) return prev;
+        if (status === 'DONE') {
+          const check = canCompleteTaskWithBusinessGuard(task, prev, prefs.lang);
+          if (!check.allowed) {
+            blockedReason = check.reason;
+            return prev;
+          }
+        }
+        return {
+          ...prev,
+          tasks: prev.tasks.map((t) => (t.id === taskId ? { ...t, status } : t)),
+        };
+      });
+      if (blockedReason) {
+        pushToast({
+          title: prefs.lang === 'vi' ? 'Chưa đủ điều kiện hoàn thành công việc' : 'Business prerequisite blocked',
+          description: blockedReason,
+          tone: 'warning',
+        });
+      }
+    },
+    [prefs.lang, pushToast]
+  );
+
+  const notificationPrefs = state.notificationPrefs || DEFAULT_NOTIFICATION_PREFS;
+
+  const sendChatMessage = useCallback(
+    (
+      channel: string,
+      text: string,
+      options?: {
+        replyToId?: string;
+        parentMessageId?: string;
+        linkedRef?: ChatLinkedRef;
+        attachments?: ChatAttachment[];
+        important?: boolean;
+        clientMessageId?: string;
+      }
+    ) => {
+      const clean = sanitizeChatText(text);
+      const attachments = options?.attachments || [];
+      if (!clean && attachments.length === 0) return;
+
+      // Client-side attachment security check
+      for (const att of attachments) {
+        const check = validateAttachmentUpload(att.fileName, att.mimeType, att.fileSizeKb * 1024);
+        if (!check.valid) {
+          pushToast({
+            title: prefs.lang === 'vi' ? 'Tệp đính kèm không hợp lệ' : 'Invalid attachment',
+            description: check.reason,
+            tone: 'error',
+          });
+          return;
+        }
+      }
+
+      const now = new Date().toISOString();
+      const clientMessageId =
+        options?.clientMessageId ||
+        `cmsg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`;
+      let optimisticMsg: ChatMessage | null = null;
+      let accessDenied = false;
+
+      setState((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const thread = (prev.chatThreads || []).find((t) => t.id === channel);
+        if (thread && !canUserAccessThread(actor, thread)) {
+          accessDenied = true;
+          return prev;
+        }
+        // Prevent duplicate clientMessageId insertion
+        if (prev.chatMessages.some((m) => m.clientMessageId === clientMessageId)) {
+          return prev;
+        }
+
+        const replyTarget = options?.replyToId
+          ? prev.chatMessages.find((m) => m.id === options.replyToId)
+          : undefined;
+        const mentions = extractMentionsFromText(clean, prev.users);
+
+        const msg: ChatMessage = {
+          id: `msg-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 5)}`,
+          clientMessageId,
+          channel,
+          parentMessageId: options?.parentMessageId,
+          senderId: actor.id,
+          senderName: actor.name,
+          senderRole: actor.title,
+          text: clean,
+          timestamp: now,
+          replyToId: replyTarget?.id,
+          replyPreview: replyTarget
+            ? `${replyTarget.senderName}: ${replyTarget.text.slice(0, 72)}${replyTarget.text.length > 72 ? '...' : ''}`
+            : undefined,
+          mentions,
+          important: Boolean(options?.important),
+          deliveryStatus: tokenRef.current?.includes('.') ? 'SENDING' : 'SENT',
+          readBy: { [actor.id]: now },
+          linkedRef: options?.linkedRef,
+          attachments:
+            attachments.length > 0
+              ? attachments.map((a) => ({ ...a, uploadStatus: 'UPLOADED' as const }))
+              : undefined,
+        };
+        optimisticMsg = msg;
+
+        const notifPrefs = prev.notificationPrefs || DEFAULT_NOTIFICATION_PREFS;
+        const isMuted = notifPrefs.doNotDisturb || notifPrefs.mutedThreads.includes(channel);
+        const mentionsCurrentOrOther = mentions.filter((id) => id !== actor.id);
+        let nextNotifications = prev.notifications;
+        if (!isMuted && mentionsCurrentOrOther.length > 0) {
+          const newNotif: NotificationItem = {
+            id: `not-${Date.now().toString(36)}`,
+            title: prefs.lang === 'vi' ? 'Nhắc tên trong Sunrise Connect' : 'New @Mention in Sunrise Connect',
+            message: `${actor.name} đã nhắc đồng nghiệp trong #${thread?.name || channel}: "${clean.slice(0, 80)}"`,
+            module: 'connect',
+            category: 'MENTION',
+            threadId: channel,
+            severity: options?.important ? 'WARNING' : 'INFO',
+            timestamp: now,
+            read: false,
+          };
+          nextNotifications = [newNotif, ...prev.notifications];
+        }
+
+        return {
+          ...prev,
+          chatMessages: [...prev.chatMessages, msg],
+          chatReadAt: { ...(prev.chatReadAt || {}), [channel]: now },
+          notifications: nextNotifications,
+        };
+      });
+
+      if (accessDenied) {
+        pushToast({
+          title: prefs.lang === 'vi' ? 'RBAC từ chối quyền gửi tin vào kênh này' : 'Access denied to thread',
+          tone: 'error',
+        });
+        return;
+      }
+
+      if (!optimisticMsg) return;
+      const sentLocalMsg: ChatMessage = optimisticMsg;
+
+      // Broadcast across local tabs immediately
+      if (typeof BroadcastChannel !== 'undefined') {
+        try {
+          const bc = new BroadcastChannel('sunrise_os_local_chat');
+          bc.postMessage({ type: 'CHAT_MESSAGE', message: sentLocalMsg });
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
+
+      // Sync to authoritative Express backend if real HMAC token is active
+      const authToken = tokenRef.current;
+      if (authToken && authToken.includes('.')) {
+        void (async () => {
+          try {
+            const res = await fetch('/api/connect/messages', {
+              method: 'POST',
+              headers: {
+                'Content-Type': 'application/json',
+                Authorization: `Bearer ${authToken}`,
+              },
+              body: JSON.stringify({
+                channel,
+                text: clean,
+                clientMessageId,
+                parentMessageId: options?.parentMessageId,
+                replyToId: options?.replyToId,
+                important: Boolean(options?.important),
+                linkedRef: options?.linkedRef,
+                attachments: attachments.map((a) => ({
+                  id: a.id,
+                  fileName: a.fileName,
+                  mimeType: a.mimeType,
+                  fileSizeKb: a.fileSizeKb,
+                  category: a.category,
+                  accessLevel: a.accessLevel,
+                  previewSnippet: a.previewSnippet,
+                  localDataBase64: a.localDataBase64,
+                })),
+              }),
+            });
+            if (res.ok) {
+              const data = await res.json();
+              if (data.message) {
+                const serverMsg = data.message as ChatMessage;
+                setState((prev) => ({
+                  ...prev,
+                  chatMessages: prev.chatMessages.map((m) =>
+                    m.clientMessageId === clientMessageId || m.id === sentLocalMsg.id ? serverMsg : m
+                  ),
+                }));
+              }
+            } else {
+              const errData = await res.json().catch(() => ({}));
+              setState((prev) => ({
+                ...prev,
+                chatMessages: prev.chatMessages.map((m) =>
+                  m.clientMessageId === clientMessageId
+                    ? { ...m, deliveryStatus: 'FAILED' as const }
+                    : m
+                ),
+              }));
+              pushToast({
+                title: prefs.lang === 'vi' ? 'Gửi tin nhắn thất bại' : 'Message send failed',
+                description: errData.error || `HTTP ${res.status}`,
+                tone: 'error',
+              });
+            }
+          } catch {
+            setState((prev) => ({
+              ...prev,
+              chatMessages: prev.chatMessages.map((m) =>
+                m.clientMessageId === clientMessageId
+                  ? { ...m, deliveryStatus: 'FAILED' as const }
+                  : m
+              ),
+            }));
+          }
+        })();
+      }
+    },
+    [prefs.lang, pushToast]
+  );
+
+  const retryFailedMessage = useCallback(
+    async (messageId: string) => {
+      const target = state.chatMessages.find((m) => m.id === messageId);
+      if (!target) return;
+      const clientMessageId = target.clientMessageId || `cmsg-retry-${target.id}`;
+      setState((prev) => ({
+        ...prev,
+        chatMessages: prev.chatMessages.map((m) =>
+          m.id === messageId ? { ...m, clientMessageId, deliveryStatus: 'SENDING' as const } : m
+        ),
+      }));
+
+      const authToken = tokenRef.current;
+      if (!authToken || !authToken.includes('.')) {
+        setState((prev) => ({
+          ...prev,
+          chatMessages: prev.chatMessages.map((m) =>
+            m.id === messageId ? { ...m, deliveryStatus: 'SENT' as const } : m
+          ),
+        }));
+        return;
+      }
+
+      try {
+        const res = await fetch('/api/connect/messages', {
+          method: 'POST',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({
+            channel: target.channel,
+            text: target.text,
+            clientMessageId,
+            parentMessageId: target.parentMessageId,
+            replyToId: target.replyToId,
+            important: target.important,
+            linkedRef: target.linkedRef,
+            attachments: target.attachments,
+          }),
+        });
+        if (res.ok) {
+          const data = await res.json();
+          setState((prev) => ({
+            ...prev,
+            chatMessages: prev.chatMessages.map((m) =>
+              m.id === messageId || m.clientMessageId === clientMessageId ? data.message : m
+            ),
+          }));
+          pushToast({
+            title: prefs.lang === 'vi' ? 'Đã gửi lại thành công (chống trùng lặp)' : 'Retry succeeded cleanly',
+            tone: 'success',
+          });
+        } else {
+          setState((prev) => ({
+            ...prev,
+            chatMessages: prev.chatMessages.map((m) =>
+              m.id === messageId ? { ...m, deliveryStatus: 'FAILED' as const } : m
+            ),
+          }));
+        }
+      } catch {
+        setState((prev) => ({
+          ...prev,
+          chatMessages: prev.chatMessages.map((m) =>
+            m.id === messageId ? { ...m, deliveryStatus: 'FAILED' as const } : m
+          ),
+        }));
+      }
+    },
+    [prefs.lang, pushToast, state.chatMessages]
+  );
+
+  // Automatic retry when connection recovers to CONNECTED
+  useEffect(() => {
+    if (connectConnectionStatus !== 'CONNECTED') return;
+    const failedMsgs = state.chatMessages.filter((m) => m.deliveryStatus === 'FAILED');
+    if (failedMsgs.length === 0) return;
+    failedMsgs.forEach((m) => {
+      void retryFailedMessage(m.id);
+    });
+  }, [connectConnectionStatus]);
+
+  const editChatMessage = useCallback(
+    async (messageId: string, newText: string): Promise<boolean> => {
+      const clean = sanitizeChatText(newText);
+      if (!clean) return false;
+      const now = new Date().toISOString();
+      let allowed = false;
+      setState((prev) => {
+        const target = prev.chatMessages.find((m) => m.id === messageId);
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        if (!target || target.deletedAt) return prev;
+        if (target.senderId !== actor.id && actor.role !== 'super_admin') return prev;
+        allowed = true;
+        return {
+          ...prev,
+          chatMessages: prev.chatMessages.map((m) => {
+            if (m.id !== messageId) return m;
+            return {
+              ...m,
+              text: clean,
+              editedAt: now,
+              mentions: extractMentionsFromText(clean, prev.users),
+              editHistory: [
+                ...(m.editHistory || []),
+                { editedAt: now, editedBy: actor.name, previousText: m.text },
+              ],
+            };
+          }),
+        };
+      });
+
+      if (!allowed) {
+        pushToast({
+          title: prefs.lang === 'vi' ? 'Chỉ người gửi mới được chỉnh sửa tin nhắn này' : 'Only sender can edit',
+          tone: 'error',
+        });
+        return false;
+      }
+
+      const authToken = tokenRef.current;
+      if (authToken && authToken.includes('.')) {
+        void fetch(`/api/connect/messages/${encodeURIComponent(messageId)}`, {
+          method: 'PATCH',
+          headers: {
+            'Content-Type': 'application/json',
+            Authorization: `Bearer ${authToken}`,
+          },
+          body: JSON.stringify({ text: clean }),
+        });
+      }
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật & lưu lịch sử chỉnh sửa' : 'Message updated with history', tone: 'success' });
+      return true;
+    },
+    [prefs.lang, pushToast]
+  );
+
+  const createConnectChannel = useCallback(
+    async (input: CreateConnectChannelInput): Promise<string | null> => {
+      const slug = sanitizeChatText(input.name)
+        .toLowerCase()
+        .replace(/^#/, '')
+        .replace(/[^a-z0-9-_]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      if (!slug) return null;
+
+      const baseId = input.linkedCode
+        ? `${(input.channelKind || 'GROUP').toLowerCase()}-${input.linkedCode.toLowerCase().replace(/[^a-z0-9-]/g, '')}`
+        : slug;
+
+      let createdThread: ChatThreadMeta | null = null;
+      setState((prev) => {
+        const existing = prev.chatThreads || DEFAULT_CHAT_THREADS;
+        if (existing.some((t) => t.id === baseId)) {
+          createdThread = existing.find((t) => t.id === baseId) || null;
+          return prev;
+        }
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const thread: ChatThreadMeta = {
+          id: baseId,
+          type: 'CHANNEL',
+          channelKind: input.channelKind || 'GROUP',
+          name: slug,
+          description: sanitizeChatText(input.description || '') || undefined,
+          companyId: 'sunrise-vn',
+          departmentId: input.departmentId,
+          visibility: input.visibility || 'PUBLIC',
+          participantIds: Array.from(new Set([actor.id, ...(input.participantIds || [])])),
+          adminIds: [actor.id],
+          linkedEntityType: input.linkedEntityType,
+          linkedEntityId: input.linkedEntityId,
+          linkedCode: input.linkedCode ? sanitizeChatText(input.linkedCode) : undefined,
+          createdBy: actor.id,
+          createdAt: new Date().toISOString().slice(0, 10),
+        };
+        createdThread = thread;
+        return {
+          ...prev,
+          chatThreads: [...existing, thread],
+          chatReadAt: { ...(prev.chatReadAt || {}), [baseId]: new Date().toISOString() },
+        };
+      });
+
+      const authToken = tokenRef.current;
+      if (authToken && authToken.includes('.')) {
+        try {
+          const res = await fetch('/api/connect/channels', {
+            method: 'POST',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify(input),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            if (data.thread) {
+              createdThread = data.thread as ChatThreadMeta;
+              setState((prev) => {
+                const list = prev.chatThreads || [];
+                const exists = list.some((t) => t.id === data.thread.id);
+                return {
+                  ...prev,
+                  chatThreads: exists
+                    ? list.map((t) => (t.id === data.thread.id ? data.thread : t))
+                    : [...list, data.thread],
+                };
+              });
+            }
+          }
+        } catch {
+          // fallback to optimistic local thread
+        }
+      }
+
+      if (createdThread && typeof BroadcastChannel !== 'undefined') {
+        try {
+          const bc = new BroadcastChannel('sunrise_os_local_chat');
+          bc.postMessage({ type: 'CHAT_CHANNEL', thread: createdThread });
+          bc.close();
+        } catch {
+          // ignore
+        }
+      }
+
+      pushToast({
+        title: prefs.lang === 'vi' ? `Đã mở kênh #${slug}` : `Opened channel #${slug}`,
+        tone: 'success',
+      });
+      return (createdThread as ChatThreadMeta | null)?.id || baseId;
+    },
+    [prefs.lang, pushToast]
+  );
+
+  const createChatChannel = useCallback(
+    (name: string, description?: string): string | null => {
+      const slug = name
+        .trim()
+        .toLowerCase()
+        .replace(/^#/, '')
+        .replace(/[^a-z0-9-_]+/g, '-')
+        .replace(/^-+|-+$/g, '');
+      if (!slug) return null;
+      void createConnectChannel({ name: slug, description, channelKind: 'GROUP', visibility: 'PUBLIC' });
+      return slug;
+    },
+    [createConnectChannel]
+  );
+
+  const updateConnectChannelMembers = useCallback(
+    async (
+      threadId: string,
+      payload: { participantIds?: string[]; adminIds?: string[]; visibility?: 'PUBLIC' | 'PRIVATE' }
+    ): Promise<boolean> => {
+      setState((prev) => ({
+        ...prev,
+        chatThreads: (prev.chatThreads || []).map((t) =>
+          t.id === threadId ? { ...t, ...payload } : t
+        ),
+      }));
+      const authToken = tokenRef.current;
+      if (authToken && authToken.includes('.')) {
+        try {
+          const res = await fetch(`/api/connect/channels/${encodeURIComponent(threadId)}/members`, {
+            method: 'PATCH',
+            headers: {
+              'Content-Type': 'application/json',
+              Authorization: `Bearer ${authToken}`,
+            },
+            body: JSON.stringify(payload),
+          });
+          if (!res.ok) {
+            const err = await res.json().catch(() => ({}));
+            pushToast({ title: err.error || 'Failed to update channel members', tone: 'error' });
+            return false;
+          }
+        } catch {
+          // keep local update
+        }
+      }
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật thành viên & phân quyền kênh' : 'Channel membership updated', tone: 'success' });
+      return true;
+    },
+    [prefs.lang, pushToast]
+  );
+
+  const togglePinChatMessage = useCallback((messageId: string) => {
+    setState((prev) => ({
+      ...prev,
+      chatMessages: prev.chatMessages.map((m) =>
+        m.id === messageId ? { ...m, pinned: !m.pinned } : m
+      ),
+    }));
+    const authToken = tokenRef.current;
+    if (authToken && authToken.includes('.')) {
+      void fetch(`/api/connect/messages/${encodeURIComponent(messageId)}/flag`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ flag: 'pinned' }),
+      });
+    }
+  }, []);
+
+  const toggleImportantChatMessage = useCallback((messageId: string) => {
+    setState((prev) => ({
+      ...prev,
+      chatMessages: prev.chatMessages.map((m) =>
+        m.id === messageId ? { ...m, important: !m.important } : m
+      ),
+    }));
+    const authToken = tokenRef.current;
+    if (authToken && authToken.includes('.')) {
+      void fetch(`/api/connect/messages/${encodeURIComponent(messageId)}/flag`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ flag: 'important' }),
+      });
+    }
+  }, []);
+
+  const toggleChatReaction = useCallback((messageId: string, emoji: string) => {
+    setState((prev) => {
+      const actorId = prev.currentUserId;
+      return {
+        ...prev,
+        chatMessages: prev.chatMessages.map((m) => {
+          if (m.id !== messageId) return m;
+          const currentReactions = { ...(m.reactions || {}) };
+          const users = currentReactions[emoji] || [];
+          if (users.includes(actorId)) {
+            const nextUsers = users.filter((id) => id !== actorId);
+            if (nextUsers.length === 0) delete currentReactions[emoji];
+            else currentReactions[emoji] = nextUsers;
+          } else {
+            currentReactions[emoji] = [...users, actorId];
+          }
+          return { ...m, reactions: currentReactions };
+        }),
+      };
+    });
+    const authToken = tokenRef.current;
+    if (authToken && authToken.includes('.')) {
+      void fetch(`/api/connect/messages/${encodeURIComponent(messageId)}/reactions`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ emoji }),
+      });
+    }
+  }, []);
+
+  const deleteChatMessage = useCallback(
+    (messageId: string) => {
+      let deleted = false;
+      setState((prev) => {
+        const target = prev.chatMessages.find((m) => m.id === messageId);
+        if (!target) return prev;
+        const actor = prev.users.find((u) => u.id === prev.currentUserId);
+        const thread = (prev.chatThreads || []).find((t) => t.id === target.channel);
+        const canDelete =
+          target.senderId === prev.currentUserId ||
+          actor?.role === 'super_admin' ||
+          actor?.role === 'executive_director' ||
+          (thread?.adminIds?.includes(prev.currentUserId) ?? false);
+        if (!canDelete) return prev;
+        deleted = true;
+        return {
+          ...prev,
+          chatMessages: prev.chatMessages.map((m) =>
+            m.id === messageId
+              ? {
+                  ...m,
+                  deletedAt: new Date().toISOString(),
+                  deletedBy: actor?.name || 'System',
+                  text: '[Tin nhắn đã được thu hồi theo chính sách / Message deleted by policy]',
+                  attachments: undefined,
+                }
+              : m
+          ),
+        };
+      });
+      if (!deleted) {
+        pushToast({
+          title: prefs.lang === 'vi' ? 'Chính sách không cho phép xóa tin nhắn của người khác' : 'Policy denies deleting others messages',
+          tone: 'error',
+        });
+        return;
+      }
+      const authToken = tokenRef.current;
+      if (authToken && authToken.includes('.')) {
+        void fetch(`/api/connect/messages/${encodeURIComponent(messageId)}`, {
+          method: 'DELETE',
+          headers: { Authorization: `Bearer ${authToken}` },
+        });
+      }
+      pushToast({
+        title: prefs.lang === 'vi' ? 'Đã thu hồi tin nhắn theo chính sách' : 'Message soft-deleted by policy',
+        tone: 'info',
+      });
+    },
+    [prefs.lang, pushToast]
+  );
+
+  const sendTypingSignal = useCallback((threadId: string, isTyping: boolean) => {
+    const authToken = tokenRef.current;
+    if (!authToken || !authToken.includes('.')) return;
+    void fetch('/api/connect/typing', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+      body: JSON.stringify({ threadId, isTyping }),
+    }).catch(() => {});
+  }, []);
+
+  const markChatThreadRead = useCallback((threadId: string) => {
+    const now = new Date().toISOString();
+    let readReceiptsEnabled = true;
+    setState((prev) => {
+      const prefsObj = prev.notificationPrefs || DEFAULT_NOTIFICATION_PREFS;
+      readReceiptsEnabled = prefsObj.readReceiptsEnabled;
+      return {
+        ...prev,
+        chatReadAt: { ...(prev.chatReadAt || {}), [threadId]: now },
+        chatMessages: readReceiptsEnabled
+          ? prev.chatMessages.map((m) =>
+              m.channel === threadId && m.senderId !== prev.currentUserId && !m.readBy?.[prev.currentUserId]
+                ? { ...m, readBy: { ...(m.readBy || {}), [prev.currentUserId]: now } }
+                : m
+            )
+          : prev.chatMessages,
+      };
+    });
+    const authToken = tokenRef.current;
+    if (authToken && authToken.includes('.')) {
+      void fetch('/api/connect/read', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+        body: JSON.stringify({ threadId, readReceiptsEnabled }),
+      }).catch(() => {});
+    }
+  }, []);
+
+  const convertMessageToTask = useCallback(
+    (input: ConvertMessageToTaskInput) => {
+      setState((prev) => {
+        const assignee = prev.users.find((u) => u.id === input.assigneeId) || prev.users[0];
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const linkedEntity =
+          input.linkedEntity ||
+          input.message.linkedRef?.label.split(/[·(\s]/)[0].trim() ||
+          undefined;
+        const newTask: TeamTask = {
+          id: `tsk-${Date.now().toString(36)}`,
+          title: sanitizeChatText(input.title) || input.message.text.slice(0, 72),
+          description: sanitizeChatText(input.description || input.message.text),
+          assigneeId: assignee.id,
+          assigneeName: assignee.name,
+          departmentId: assignee.departmentId,
+          linkedEntity,
+          taskType: input.taskType,
+          sourceThreadId: input.message.channel,
+          sourceMessageId: input.message.id,
+          priority: input.priority,
+          status: 'TODO',
+          dueDate: input.dueDate,
+        };
+        const notifPrefs = prev.notificationPrefs || DEFAULT_NOTIFICATION_PREFS;
+        const nextNotifs = notifPrefs.doNotDisturb
+          ? prev.notifications
+          : [
+              {
+                id: `not-${Date.now().toString(36)}`,
+                title: prefs.lang === 'vi' ? 'Công việc mới từ Sunrise Connect' : 'New Task from Sunrise Connect',
+                message: `${actor.name} giao "${newTask.title}" cho ${assignee.name}${linkedEntity ? ` (${linkedEntity})` : ''}`,
+                module: 'connect' as const,
+                category: 'NEW_TASK' as const,
+                threadId: input.message.channel,
+                severity: newTask.priority === 'URGENT' ? ('WARNING' as const) : ('INFO' as const),
+                timestamp: new Date().toISOString(),
+                read: false,
+              },
+              ...prev.notifications,
+            ];
+        return {
+          ...prev,
+          tasks: [newTask, ...prev.tasks],
+          notifications: nextNotifs,
+          auditLogs: appendAudit(
+            prev,
+            'connect',
+            'CHAT_CONVERTED_TO_TASK',
+            `Chuyển tin nhắn ${input.message.id} thành công việc [${input.taskType}]: ${newTask.title}`,
+            linkedEntity
+          ),
+        };
+      });
+      pushToast({
+        title: prefs.lang === 'vi' ? 'Đã tạo công việc liên kết từ tin nhắn' : 'Task created from message',
+        tone: 'success',
+      });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const downloadPrivateAttachment = useCallback(
+    async (
+      attachment: ChatAttachment
+    ): Promise<{ ok: boolean; blobUrl?: string; previewText?: string; error?: string }> => {
+      if (!canUserAccessAttachment(currentUser, attachment)) {
+        return {
+          ok: false,
+          error:
+            prefs.lang === 'vi'
+              ? 'RBAC từ chối quyền tải/xem tệp chứng từ mật này.'
+              : 'RBAC policy denies access to this confidential attachment.',
+        };
+      }
+      const authToken = tokenRef.current;
+      if (authToken && authToken.includes('.')) {
+        try {
+          const res = await fetch(`/api/connect/attachments/${encodeURIComponent(attachment.id)}`, {
+            headers: { Authorization: `Bearer ${authToken}` },
+          });
+          if (res.ok) {
+            const blob = await res.blob();
+            const blobUrl = URL.createObjectURL(blob);
+            return {
+              ok: true,
+              blobUrl,
+              previewText: attachment.previewSnippet,
+            };
+          }
+          if (res.status === 403) {
+            const err = await res.json().catch(() => ({}));
+            return { ok: false, error: err.error || 'Forbidden' };
+          }
+        } catch {
+          // Fall back to local memory preview if available
+        }
+      }
+      if (attachment.localDataBase64) {
+        const byteString = atob(attachment.localDataBase64);
+        const bytes = new Uint8Array(byteString.length);
+        for (let i = 0; i < byteString.length; i++) bytes[i] = byteString.charCodeAt(i);
+        const blob = new Blob([bytes], { type: attachment.mimeType || 'application/octet-stream' });
+        return { ok: true, blobUrl: URL.createObjectURL(blob), previewText: attachment.previewSnippet };
+      }
+      return {
+        ok: true,
+        previewText: attachment.previewSnippet || attachment.fileName,
+      };
+    },
+    [currentUser, prefs.lang]
+  );
+
+  const purgeConnectRetention = useCallback(
+    async (retentionDays: number): Promise<number> => {
+      if (!can('admin:manage')) {
+        pushToast({ title: prefs.lang === 'vi' ? 'Chỉ Admin mới có quyền dọn dữ liệu lưu giữ' : 'Admin permission required', tone: 'error' });
+        return 0;
+      }
+      const cutoffMs = Date.now() - Math.max(1, retentionDays) * 86400_000;
+      let purged = 0;
+      setState((prev) => {
+        const before = prev.chatMessages.length;
+        const filtered = prev.chatMessages.filter(
+          (m) => m.pinned || new Date(m.timestamp).getTime() >= cutoffMs
+        );
+        purged = before - filtered.length;
+        return {
+          ...prev,
+          chatMessages: filtered,
+          auditLogs: appendAudit(
+            prev,
+            'connect',
+            'RETENTION_PURGE',
+            `Áp dụng chính sách lưu giữ ${retentionDays} ngày cho Sunrise Connect (${purged} tin hết hạn)`,
+            'RETENTION',
+            'WARNING'
+          ),
+        };
+      });
+      const authToken = tokenRef.current;
+      if (authToken && authToken.includes('.')) {
+        try {
+          const res = await fetch('/api/connect/retention/purge', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${authToken}` },
+            body: JSON.stringify({ retentionDays }),
+          });
+          if (res.ok) {
+            const data = await res.json();
+            purged = Math.max(purged, Number(data.purgedCount || 0));
+          }
+        } catch {
+          // ignore network errors
+        }
+      }
+      pushToast({
+        title:
+          prefs.lang === 'vi'
+            ? `Đã kiểm tra lưu giữ ${retentionDays} ngày (${purged} tin nhắn hết hạn đã dọn)`
+            : `Retention ${retentionDays}d enforced (${purged} purged)`,
+        tone: 'info',
+      });
+      return purged;
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const updateNotificationPrefs = useCallback((partial: Partial<NotificationPreferences>) => {
+    setState((prev) => ({
+      ...prev,
+      notificationPrefs: {
+        ...DEFAULT_NOTIFICATION_PREFS,
+        ...(prev.notificationPrefs || {}),
+        ...partial,
+      },
+    }));
+  }, []);
+
+  const toggleMuteThread = useCallback((threadId: string) => {
+    setState((prev) => {
+      const cur = prev.notificationPrefs || DEFAULT_NOTIFICATION_PREFS;
+      const muted = cur.mutedThreads.includes(threadId)
+        ? cur.mutedThreads.filter((id) => id !== threadId)
+        : [...cur.mutedThreads, threadId];
+      return { ...prev, notificationPrefs: { ...cur, mutedThreads: muted } };
+    });
+  }, []);
+
+  const toggleMentionsOnlyThread = useCallback((threadId: string) => {
+    setState((prev) => {
+      const cur = prev.notificationPrefs || DEFAULT_NOTIFICATION_PREFS;
+      const next = cur.mentionsOnlyThreads.includes(threadId)
+        ? cur.mentionsOnlyThreads.filter((id) => id !== threadId)
+        : [...cur.mentionsOnlyThreads, threadId];
+      return { ...prev, notificationPrefs: { ...cur, mentionsOnlyThreads: next } };
+    });
+  }, []);
+
+  const markAllNotificationsRead = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      notifications: prev.notifications.map((n) => ({ ...n, read: true })),
+    }));
+  }, []);
+
+  const uploadDocument = useCallback(
+    (
+      doc: Omit<DocumentRecord, 'id' | 'createdAt' | 'currentVersion' | 'versions'>,
+      fileSizeKb: number,
+      notes: string
+    ) => {
+      const hash = `${Date.now().toString(16)}a91f...${Math.random().toString(16).slice(2, 6)}`;
+      setState((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        const created: DocumentRecord = {
+          ...doc,
+          id: `doc-${Date.now().toString(36)}`,
+          createdAt: new Date().toISOString().slice(0, 10),
+          currentVersion: 1,
+          versions: [
+            {
+              version: 1,
+              uploadedAt: new Date().toISOString(),
+              uploadedBy: actor.name,
+              fileSizeKb: Math.max(1, Math.round(fileSizeKb)),
+              checksumSha256: hash,
+              notes: notes || 'Initial upload',
+            },
+          ],
+        };
+        return {
+          ...prev,
+          documents: [created, ...prev.documents],
+          auditLogs: appendAudit(prev, 'documents', 'DOCUMENT_UPLOADED', `Tải lên chứng từ ${doc.name} (${doc.linkedRef})`, doc.linkedRef),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu chứng từ an toàn' : 'Document uploaded', tone: 'success' });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const addDocumentVersion = useCallback(
+    (docId: string, fileSizeKb: number, notes: string) => {
+      setState((prev) => {
+        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
+        return {
+          ...prev,
+          documents: prev.documents.map((d) => {
+            if (d.id !== docId) return d;
+            const nextV = d.currentVersion + 1;
+            return {
+              ...d,
+              currentVersion: nextV,
+              versions: [
+                ...d.versions,
+                {
+                  version: nextV,
+                  uploadedAt: new Date().toISOString(),
+                  uploadedBy: actor.name,
+                  fileSizeKb: Math.max(1, Math.round(fileSizeKb)),
+                  checksumSha256: `${Date.now().toString(16)}e42c...${Math.random().toString(16).slice(2, 6)}`,
+                  notes,
+                },
+              ],
+            };
+          }),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã thêm phiên bản chứng từ' : 'New document version added', tone: 'success' });
+    },
+    [prefs.lang, pushToast]
+  );
+
+  const updateUserRole = useCallback(
+    (userId: string, role: RoleId) => {
+      if (!can('admin:manage')) return;
+      setState((prev) => {
+        const target = prev.users.find((u) => u.id === userId);
+        return {
+          ...prev,
+          users: prev.users.map((u) => {
+            if (u.id === userId) {
+              return {
+                ...u,
+                role,
+                ...(role !== 'sales_executive' ? { managerId: undefined } : {}),
+              };
+            }
+            // Clear dangling pointer if a sales_manager moves to another role
+            if (u.managerId === userId && role !== 'sales_manager') {
+              return { ...u, managerId: undefined };
+            }
+            return u;
+          }),
+          auditLogs: appendAudit(
+            prev,
+            'admin',
+            'RBAC_ROLE_CHANGED',
+            `Cập nhật quyền người dùng ${target?.name || userId} → ${role}`,
+            userId,
+            'CRITICAL'
+          ),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật vai trò RBAC' : 'RBAC role updated', tone: 'success' });
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const updateUserManager = useCallback(
+    (userId: string, managerId?: string) => {
+      const snap = latestStateRef.current;
+      const actor = snap.users.find((u) => u.id === snap.currentUserId);
+      if (!actor || !canAssignManager(actor)) {
+        pushToast({
+          title:
+            prefs.lang === 'vi'
+              ? 'Chỉ Admin hoặc Giám đốc được phân bổ Sale vào team'
+              : 'Only Admin or Director can assign sales managers',
+          tone: 'error',
+        });
+        return;
+      }
+      const target = snap.users.find((u) => u.id === userId);
+      if (!target) return;
+      const cleanManagerId = managerId?.trim() || undefined;
+      const validManager = cleanManagerId
+        ? snap.users.find((u) => u.id === cleanManagerId && u.role === 'sales_manager' && u.id !== userId)
+        : undefined;
+      const finalManagerId = validManager ? validManager.id : undefined;
+      const prevManagerId = target.managerId;
+
+      setState((prev) => ({
+        ...prev,
+        users: prev.users.map((u) =>
+          u.id === userId ? { ...u, managerId: finalManagerId } : u
+        ),
+        auditLogs: appendAudit(
+          prev,
+          'admin',
+          'TEAM_MANAGER_ASSIGNED',
+          `Phân bổ ${target.name} → Sale Manager: ${validManager?.name || 'Chưa phân team'}`,
+          userId,
+          'INFO'
+        ),
+      }));
+
+      if (cloudAuthActiveRef.current) {
+        void assignUserManagerInCloud({ targetUid: userId, managerId: finalManagerId }).catch((err) => {
+          setState((prev) => ({
+            ...prev,
+            users: prev.users.map((u) =>
+              u.id === userId ? { ...u, managerId: prevManagerId } : u
+            ),
+          }));
+          pushToast({
+            title:
+              prefs.lang === 'vi'
+                ? 'Lưu phân bổ team lên Cloud thất bại — đã hoàn tác'
+                : 'Failed to save manager assignment to Cloud — reverted',
+            description: err instanceof Error ? err.message : undefined,
+            tone: 'error',
+          });
+        });
+      }
+
+      pushToast({
+        title:
+          prefs.lang === 'vi'
+            ? validManager
+              ? `Đã gán ${target.name} vào team ${validManager.name}`
+              : `Đã gỡ ${target.name} khỏi team quản lý`
+            : validManager
+            ? `Assigned ${target.name} to ${validManager.name}'s team`
+            : `Unassigned ${target.name} from team`,
+        tone: 'success',
+      });
+    },
+    [appendAudit, prefs.lang, pushToast]
+  );
+
+  const updateUserProfile = useCallback(
+    (userId: string, patch: { name?: string; title?: string; departmentId?: string; phone?: string }) => {
+      if (!can('admin:manage')) return;
+      setState((prev) => {
+        const target = prev.users.find((u) => u.id === userId);
+        return {
+          ...prev,
+          users: prev.users.map((u) =>
+            u.id === userId
+              ? {
+                  ...u,
+                  ...(patch.name !== undefined && patch.name.trim() ? { name: patch.name.trim() } : {}),
+                  ...(patch.title !== undefined ? { title: patch.title.trim() } : {}),
+                  ...(patch.departmentId ? { departmentId: patch.departmentId } : {}),
+                  ...(patch.phone !== undefined ? { phone: patch.phone.trim() } : {}),
+                }
+              : u
+          ),
+          auditLogs: appendAudit(
+            prev,
+            'admin',
+            'USER_PROFILE_UPDATED',
+            `Cập nhật thông tin / chức vụ cho ${patch.name?.trim() || target?.name || userId} (${patch.title?.trim() || target?.title || ''})`,
+            userId,
+            'INFO'
+          ),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu tên & chức vụ nhân sự' : 'User title & profile saved', tone: 'success' });
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const addLocalStaffMember = useCallback(
+    (input: { name: string; email: string; title: string; departmentId: string; role: RoleId; managerId?: string; phone?: string }) => {
+      if (!can('admin:manage')) return;
+      const cleanName = input.name.trim();
+      const cleanEmail = input.email.trim().toLowerCase();
+      if (!cleanName || !cleanEmail) return;
+      const newId = `usr-${Date.now()}`;
+      setState((prev) => {
+        if (prev.users.some((u) => u.email.toLowerCase() === cleanEmail)) {
+          return prev;
+        }
+        const nextUser: UserAccount = {
+          id: newId,
+          name: cleanName,
+          email: cleanEmail,
+          title: input.title.trim() || 'Nhân viên',
+          departmentId: input.departmentId || prev.departments[0]?.id || 'dept-sales',
+          ...(input.role === 'sales_executive' && input.managerId ? { managerId: input.managerId } : {}),
+          role: input.role,
+          phone: input.phone?.trim() || '',
+          status: 'ACTIVE',
+          commissionRate: input.role === 'sales_executive' ? 0.1 : input.role === 'sales_manager' ? 0.08 : 0.04,
+          lastLoginAt: new Date().toISOString(),
+          mfaEnabled: false,
+        };
+        return {
+          ...prev,
+          users: [...prev.users, nextUser],
+          auditLogs: appendAudit(
+            prev,
+            'admin',
+            'STAFF_MEMBER_ADDED',
+            `Thêm nhân sự nội bộ ${cleanName} (${cleanEmail})`,
+            newId,
+            'INFO'
+          ),
+        };
+      });
+      pushToast({
+        title: prefs.lang === 'vi' ? 'Đã thêm nhân sự vào danh bạ nội bộ' : 'Staff member added',
+        tone: 'success',
+      });
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const removeLocalStaffMember = useCallback(
+    (userId: string) => {
+      if (!can('admin:manage')) return;
+      let removedName = '';
+      let blockedReason: 'self' | 'last' | null = null;
+      setState((prev) => {
+        if (prev.users.length <= 1) {
+          blockedReason = 'last';
+          return prev;
+        }
+        if (prev.currentUserId === userId) {
+          blockedReason = 'self';
+          return prev;
+        }
+        const target = prev.users.find((u) => u.id === userId);
+        if (!target) return prev;
+        removedName = target.name;
+        return {
+          ...prev,
+          users: prev.users.filter((u) => u.id !== userId),
+          auditLogs: appendAudit(
+            prev,
+            'admin',
+            'STAFF_MEMBER_DELETED',
+            `Đã xóa tài khoản ${target.name} (${target.email}) khỏi danh sách nhân sự`,
+            userId,
+            'WARNING'
+          ),
+        };
+      });
+      if (blockedReason === 'self') {
+        pushToast({
+          title: prefs.lang === 'vi' ? 'Không thể tự xóa tài khoản đang đăng nhập' : 'Cannot delete active signed-in account',
+          tone: 'warning',
+        });
+        return;
+      }
+      if (blockedReason === 'last') {
+        pushToast({
+          title: prefs.lang === 'vi' ? 'Cần giữ ít nhất 1 tài khoản quản trị' : 'At least one account must remain',
+          tone: 'warning',
+        });
+        return;
+      }
+      if (removedName) {
+        setOnlineUserIds((ids) => ids.filter((id) => id !== userId));
+        pushToast({
+          title: prefs.lang === 'vi' ? `Đã xóa tài khoản ${removedName}` : `Removed account ${removedName}`,
+          tone: 'success',
+        });
+      }
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const purgeDemoTestUsers = useCallback(() => {
+    if (!can('admin:manage')) return 0;
+    let removedCount = 0;
+    setState((prev) => {
+      const remaining = prev.users.filter((u) => !isDemoTestUser(u) || u.id === prev.currentUserId);
+      if (remaining.length === 0) return prev;
+      removedCount = prev.users.length - remaining.length;
+      if (removedCount === 0) return prev;
+      try {
+        localStorage.setItem(DEMO_USERS_PURGED_KEY, '1');
+      } catch {
+        // ignore storage error
+      }
+      return {
+        ...prev,
+        users: remaining,
+        auditLogs: appendAudit(
+          prev,
+          'admin',
+          'DEMO_TEST_USERS_CLEARED',
+          `Đã xóa ${removedCount} tài khoản test (@sunriselogistics.vn) khỏi danh sách nhân sự.`,
+          'demo-users',
+          'WARNING'
+        ),
+      };
+    });
+    if (removedCount > 0) {
+      setOnlineUserIds((ids) => ids.filter((id) => !DEMO_TEST_USER_IDS.has(id)));
+      pushToast({
+        title:
+          prefs.lang === 'vi'
+            ? `Đã xóa ${removedCount} tài khoản test khỏi danh sách`
+            : `Removed ${removedCount} test account(s)`,
+        tone: 'success',
+      });
+    }
+    return removedCount;
+  }, [appendAudit, can, prefs.lang, pushToast]);
+
+  const updateDepartment = useCallback(
+    (deptId: string, patch: { name?: string; code?: string; monthlyTargetUsd?: number }) => {
+      if (!can('admin:manage')) return;
+      setState((prev) => {
+        const target = prev.departments.find((d) => d.id === deptId);
+        const cleanName = patch.name !== undefined ? patch.name.trim() : target?.name || '';
+        const cleanCode = patch.code !== undefined ? patch.code.trim().toUpperCase() : target?.code || '';
+        return {
+          ...prev,
+          departments: prev.departments.map((d) =>
+            d.id === deptId
+              ? {
+                  ...d,
+                  name: cleanName || d.name,
+                  code: cleanCode || d.code,
+                  monthlyTargetUsd:
+                    patch.monthlyTargetUsd !== undefined && Number.isFinite(patch.monthlyTargetUsd)
+                      ? Math.max(0, patch.monthlyTargetUsd)
+                      : d.monthlyTargetUsd,
+                }
+              : d
+          ),
+          auditLogs: appendAudit(
+            prev,
+            'admin',
+            'DEPARTMENT_UPDATED',
+            `Cập nhật phòng ban ${target?.name || deptId} → ${cleanName || target?.name}`,
+            deptId,
+            'INFO'
+          ),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật phòng ban' : 'Department updated', tone: 'success' });
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const addDepartment = useCallback(
+    (dept: { code: string; name: string; monthlyTargetUsd?: number }) => {
+      if (!can('admin:manage')) return;
+      const cleanName = dept.name.trim();
+      const cleanCode = dept.code.trim().toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
+      if (!cleanName || !cleanCode) return;
+      const id = `dept-${cleanCode.toLowerCase()}-${Date.now().toString(36).slice(-4)}`;
+      setState((prev) => ({
+        ...prev,
+        departments: [
+          ...prev.departments,
+          {
+            id,
+            code: cleanCode,
+            name: cleanName,
+            headUserId: prev.currentUserId,
+            memberCount: 0,
+            monthlyTargetUsd: Math.max(0, Number(dept.monthlyTargetUsd) || 0),
+          },
+        ],
+        auditLogs: appendAudit(prev, 'admin', 'DEPARTMENT_CREATED', `Tạo phòng ban mới ${cleanCode} · ${cleanName}`, id, 'INFO'),
+      }));
+      pushToast({ title: prefs.lang === 'vi' ? `Đã thêm phòng ban ${cleanName}` : `Added department ${cleanName}`, tone: 'success' });
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const updateCompanySettings = useCallback(
+    (partial: Partial<BusinessOsState['company']>) => {
+      if (!can('admin:manage')) return;
+      setState((prev) => {
+        const nextCompany = { ...prev.company, ...partial };
+        if (cloudAuthActiveRef.current) {
+          void saveCompanySettingsToCloud({
+            companyName: nextCompany.companyName,
+            minMarginApprovalPct: nextCompany.minMarginApprovalPct,
+            maxDiscountNoApprovalPct: nextCompany.maxDiscountNoApprovalPct,
+            enforceMakerCheckerProfit: nextCompany.enforceMakerCheckerProfit,
+            usdToVnd: nextCompany.usdToCurrency.VND,
+            usdToEur: nextCompany.usdToCurrency.EUR,
+            usdToCny: nextCompany.usdToCurrency.CNY,
+            usdToSgd: nextCompany.usdToCurrency.SGD,
+            usdToJpy: nextCompany.usdToCurrency.JPY,
+            updatedBy: prev.currentUserId,
+          }).catch((err) => console.error('Failed to persist company settings to Firestore:', err));
+        }
+        return {
+          ...prev,
+          company: nextCompany,
+          auditLogs: appendAudit(prev, 'admin', 'SETTINGS_UPDATED', 'Cập nhật cấu hình công ty & tỷ giá hệ thống', 'COMPANY', 'WARNING'),
+        };
+      });
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu cấu hình hệ thống' : 'System settings saved', tone: 'success' });
+    },
+    [appendAudit, can, prefs.lang, pushToast]
+  );
+
+  const exportBackupJson = useCallback(() => {
+    const { sessionToken: _token, ...clean } = state;
+    return JSON.stringify(
+      { exportedAt: new Date().toISOString(), schemaVersion: 'sunrise-rebuild-1.0', data: clean },
+      null,
+      2
+    );
+  }, [state]);
+
+  const clearPendingEmailDraft = useCallback(() => setPendingEmailDraft(null), []);
+
+  const openEmailComposer = useCallback((seed: EmailComposeSeed) => {
+    setPendingEmailDraft(seed);
+    setActiveModule('email');
+  }, []);
+
+  const saveWorkspaceEmail = useCallback(
+    (payload: Omit<WorkspaceEmailMessage, 'id' | 'createdAt' | 'fromName' | 'fromEmail'> & { id?: string }): WorkspaceEmailMessage => {
+      const msg: WorkspaceEmailMessage = {
+        ...payload,
+        id: payload.id || `em-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+        fromName: currentUser.name,
+        fromEmail: currentUser.email,
+        createdAt: new Date().toISOString(),
+      };
+      setState((prev) => {
+        const list = prev.emails || [];
+        const exists = payload.id && list.some((e) => e.id === payload.id);
+        const nextEmails = exists ? list.map((e) => (e.id === payload.id ? msg : e)) : [msg, ...list];
+
+        // Log customer activity when sending an email linked to a customer
+        const nextCustomers =
+          msg.folder === 'SENT' && msg.linkedCustomerId
+            ? prev.customers.map((c) =>
+                c.id === msg.linkedCustomerId
+                  ? {
+                      ...c,
+                      activities: [
+                        {
+                          id: `act-em-${Date.now().toString(36)}`,
+                          type: 'EMAIL' as const,
+                          summary: `[Email] ${msg.subject} → ${msg.to.join(', ')}`,
+                          date: new Date().toISOString().slice(0, 10),
+                          authorName: currentUser.name,
+                        },
+                        ...c.activities,
+                      ],
+                    }
+                  : c
+              )
+            : prev.customers;
+
+        return {
+          ...prev,
+          emails: nextEmails,
+          customers: nextCustomers,
+          auditLogs:
+            msg.folder === 'SENT'
+              ? appendAudit(prev, 'crm', 'EMAIL_SENT', `Gửi email "${msg.subject}" tới ${msg.to.join(', ')}`, msg.id)
+              : prev.auditLogs,
+        };
+      });
+      return msg;
+    },
+    [appendAudit, currentUser.email, currentUser.name]
+  );
+
+  const updateWorkspaceEmail = useCallback(
+    (emailId: string, patch: Partial<Pick<WorkspaceEmailMessage, 'isRead' | 'isStarred' | 'folder'>>) => {
+      setState((prev) => ({
+        ...prev,
+        emails: (prev.emails || []).map((e) => (e.id === emailId ? { ...e, ...patch } : e)),
+      }));
+    },
+    []
+  );
+
+  const deleteWorkspaceEmail = useCallback((emailId: string) => {
+    setState((prev) => ({
+      ...prev,
+      emails: (prev.emails || []).filter((e) => e.id !== emailId),
+    }));
+  }, []);
+
+  const clearAllBusinessData = useCallback(() => {
+    setState((prev) => ({
+      ...prev,
+      customers: [],
+      rates: [],
+      rfqs: [],
+      quotations: [],
+      shipments: [],
+      invoices: [],
+      tasks: [],
+      chatMessages: [],
+      chatReadAt: {},
+      notifications: [],
+      calendarEvents: [],
+      documents: [],
+      kpiTargets: [],
+      emails: [],
+      auditLogs: [
+        {
+          id: `aud-${Date.now()}`,
+          timestamp: new Date().toISOString(),
+          userId: prev.currentUserId,
+          userName: prev.users.find((u) => u.id === prev.currentUserId)?.name || 'Admin',
+          role: prev.users.find((u) => u.id === prev.currentUserId)?.role || 'super_admin',
+          module: 'admin' as const,
+          action: 'CLEAR_TEST_DATA',
+          summary: 'Cleared all transactional test data to start fresh data entry (kept users, company settings, FX, departments, ports, carriers).',
+          severity: 'WARNING' as const,
+          ipAddress: 'local',
+        },
+        ...prev.auditLogs,
+      ].slice(0, 100),
+    }));
+    pushToast({
+      title:
+        prefs.lang === 'vi'
+          ? 'Đã xóa toàn bộ dữ liệu thử nghiệm trên giao diện'
+          : 'Cleared all test business data',
+      tone: 'success',
+    });
+  }, [prefs.lang, pushToast]);
+
+  const resetDemoWorkspace = useCallback(() => {
+    const fresh = createInitialSeedState();
+    setState(fresh);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...fresh, sessionToken: null }));
+    pushToast({ title: prefs.lang === 'vi' ? 'Đã nạp lại dữ liệu mẫu QA' : 'QA synthetic workspace loaded', tone: 'info' });
+  }, [prefs.lang, pushToast]);
+
+  return (
+    <OsContext.Provider
+      value={{
+        state,
+        currentUser,
+        activeModule,
+        setActiveModule,
+        lang: prefs.lang,
+        setLang: (lang) => setPrefs((p) => ({ ...p, lang })),
+        theme: prefs.theme,
+        setTheme: (theme) => setPrefs((p) => ({ ...p, theme })),
+        season: prefs.season,
+        resolvedSeason,
+        setSeason: (season) => setPrefs((p) => ({ ...p, season })),
+        highContrast: prefs.highContrast,
+        setHighContrast: (highContrast) => setPrefs((p) => ({ ...p, highContrast })),
+        reducedMotion: prefs.reducedMotion,
+        setReducedMotion: (reducedMotion) => setPrefs((p) => ({ ...p, reducedMotion })),
+        can,
+        toasts,
+        pushToast,
+        dismissToast,
+        syncPendingCount,
+        beginSync,
+        cloudAuthActive,
+        switchUserById,
+        signOut,
+        signInWithCredentials,
+        syncCloudUser,
+        revokeSession,
+        setDisplayCurrency,
+        addCustomer,
+        updateCustomerStage,
+        reassignCustomerOwner,
+        addCustomerActivity,
+        addRate,
+        importRatesBatch,
+        addRfq,
+        updateRfqStatus,
+        createQuotation,
+        updateQuotation,
+        approveQuotation,
+        reviewQuotation,
+        markQuotationStatus,
+        convertQuotationToShipment,
+        advanceShipmentMilestone,
+        updateShipmentActualCost,
+        addContainerToShipment,
+        approveShipmentProfit,
+        recordInvoicePayment,
+        createInvoiceForShipment,
+        updateKpiTarget,
+        addTask,
+        updateTaskStatus,
+        connectConnectionStatus,
+        onlineUserIds,
+        typingByThread,
+        sendChatMessage,
+        retryFailedMessage,
+        editChatMessage,
+        createChatChannel,
+        createConnectChannel,
+        updateConnectChannelMembers,
+        togglePinChatMessage,
+        toggleImportantChatMessage,
+        toggleChatReaction,
+        deleteChatMessage,
+        sendTypingSignal,
+        markChatThreadRead,
+        convertMessageToTask,
+        downloadPrivateAttachment,
+        purgeConnectRetention,
+        notificationPrefs,
+        updateNotificationPrefs,
+        toggleMuteThread,
+        toggleMentionsOnlyThread,
+        markAllNotificationsRead,
+        uploadDocument,
+        addDocumentVersion,
+        pendingEmailDraft,
+        clearPendingEmailDraft,
+        openEmailComposer,
+        saveWorkspaceEmail,
+        updateWorkspaceEmail,
+        deleteWorkspaceEmail,
+        updateUserRole,
+        updateUserManager,
+        updateUserProfile,
+        addLocalStaffMember,
+        removeLocalStaffMember,
+        purgeDemoTestUsers,
+        updateDepartment,
+        addDepartment,
+        updateCompanySettings,
+        exportBackupJson,
+        clearAllBusinessData,
+        resetDemoWorkspace,
+        logAudit,
+      }}
+    >
+      {children}
+    </OsContext.Provider>
+  );
+};
+
+export function useOs() {
+  const ctx = useContext(OsContext);
+  if (!ctx) throw new Error('useOs must be used within OsProvider');
+  return ctx;
+}

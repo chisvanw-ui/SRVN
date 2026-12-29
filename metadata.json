@@ -1,0 +1,8 @@
+{
+  "name": "Sunrise Business OS",
+  "description": "Enterprise Logistics Forwarding Operating System integrating ERP, CRM, TMS, Pricing, Quotations, Finance, BI, and Gemini AI Assistant.",
+  "requestFramePermissions": [],
+  "majorCapabilities": [
+    "MAJOR_CAPABILITY_SERVER_SIDE_GEMINI_API"
+  ]
+}

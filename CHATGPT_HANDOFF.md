@@ -1,0 +1,205 @@
+# Sunrise Business OS — Tài liệu bàn giao mã nguồn (ChatGPT / Developer Handoff)
+
+Tài liệu này mô tả đầy đủ kiến trúc, cấu trúc mã nguồn, dữ liệu, phân quyền, API, biến môi trường và cách chạy **Sunrise Business OS** để tiếp tục phát triển trên **ChatGPT**, **Codex**, **VS Code** hoặc **Cursor**.
+
+---
+
+## 1. Tổng quan dự án
+
+- **Tên ứng dụng:** Sunrise Business OS (`Sunrise OS`)
+- **Lĩnh vực:** Hệ điều hành doanh nghiệp Logistics / Freight Forwarding (ERP, CRM, TMS, Pricing, Quotations, Finance, BI, Chat nội bộ, Lịch tàu & Tracking, AI Assistant).
+- **Quy mô vận hành:** Thiết kế cho đội ngũ **~15 nhân sự** đồng bộ dữ liệu thời gian thực qua Firebase Firestore + Firebase Authentication.
+- **Ngôn ngữ giao diện:** Song ngữ Việt / Anh (`src/domain/i18n.ts`).
+- **Giao diện & Theme:** React 19 + Tailwind CSS v4 (`@custom-variant dark`), thiết kế hiện đại hỗ trợ 4 mùa (`spring`, `summer`, `autumn`, `winter`) + chế độ `default` + hiệu ứng thời tiết.
+- **Cài đặt Desktop/Mobile (PWA):** `vite-plugin-pwa` + trình tạo file cài đặt Windows (`.bat`, `.url`), macOS (`.command`, `.webloc`), hướng dẫn iOS/Android tại `src/components/shell/AppInstallerModal.tsx`.
+
+---
+
+## 2. Công nghệ & Stack chính
+
+| Tầng | Công nghệ |
+|------|-----------|
+| Frontend | React 19, TypeScript, Vite 8, Tailwind CSS v4, TanStack Query v5, Recharts, Framer Motion, GSAP, Lucide Icons |
+| PDF / Export | `jspdf`, `html-to-image`, `src/domain/excelUtils.ts`, `src/domain/pdfTemplateEngine.ts` |
+| Backend | Node.js + Express (`server.ts`, chạy bằng `tsx server.ts` ở dev / `node server.ts` khi build) |
+| Database & Auth | Firebase Authentication (Google Sign-In) + Cloud Firestore (Enterprise edition) |
+| AI SDK | `@google/genai` (server-side qua `ai.interactions.create`, model chính `gemini-3.5-flash-lite`, fallback `gemini-helium` cho search grounding) |
+| Realtime Chat nội bộ | Express SSE (`/api/connect/stream`) + `server/connectStore.ts` |
+| Email gửi khách | `nodemailer` qua biến môi trường SMTP |
+| Testing & Lint | `vitest`, `tsc --noEmit`, ESLint (`@firebase/eslint-plugin-security-rules` cho `firestore.rules`) |
+
+---
+
+## 3. Lệnh chạy & kiểm tra
+
+```bash
+# Cài dependencies
+npm install
+
+# Chạy môi trường phát triển (Express + Vite middleware trên cổng 3000)
+npm run dev
+
+# Build bản production (ra thư mục dist/)
+npm run build
+
+# Chạy bản production
+NODE_ENV=production npm start
+
+# Kiểm tra TypeScript
+npm run lint
+
+# Chạy Unit & Security test
+npm test
+
+# Kiểm tra quy tắc bảo mật Firestore
+npx eslint firestore.rules
+```
+
+> Lưu ý: `vite.config.ts` có plugin `copy-unbundled-src-assets` tự copy `src/assets` sang `dist/src/assets` khi build để đảm bảo các đường dẫn `/src/assets/images/...` hoạt động ổn định trên production.
+
+---
+
+## 4. Biến môi trường (`.env`)
+
+Sao chép `.env.example` thành `.env` (KHÔNG commit `.env` lên Git):
+
+```env
+# Bắt buộc nếu dùng tính năng AI (tra lịch tàu online, phân tích tin nhắn/file báo giá, trợ lý AI, AI Copilot chat)
+GEMINI_API_KEY="YOUR_GEMINI_API_KEY"
+
+# URL công khai của ứng dụng
+APP_URL="http://localhost:3000"
+
+# Khuyến nghị cho môi trường production (ký token phiên làm việc nội bộ)
+SESSION_SECRET="RANDOM_LONG_SECRET"
+
+# Mật khẩu demo cho tài khoản QA nội bộ (chỉ dùng nội bộ/dev)
+QA_DEMO_PASSWORD="YOUR_STRONG_PASSWORD"
+
+# Tùy chọn: Cấu hình SMTP để gửi email báo giá thật
+SMTP_HOST=""
+SMTP_PORT="587"
+SMTP_SECURE="false"
+SMTP_USER=""
+SMTP_PASS=""
+SMTP_FROM=""
+```
+
+### Cấu hình Firebase Client
+File `firebase-applet-config.json` chứa cấu hình Web SDK công khai của project Firebase hiện tại (`projectId`, `apiKey`, `authDomain`, `firestoreDatabaseId`, ...).
+- Database ID đang dùng: `ai-studio-sunrisebusinesso-5a9401b5-4acd-4f3d-8f92-be132c253b1f`
+- Nếu chuyển sang project Firebase riêng mới, cập nhật `firebase-applet-config.json`, cập nhật `BOOTSTRAPPED_ADMIN_EMAIL` trong `src/lib/firebase.ts` và deploy `firestore.rules` lên project mới.
+
+---
+
+## 5. Cấu trúc thư mục quan trọng
+
+```text
+.
+├── server.ts                         # Express server: API auth, Connect SSE chat, AI Gemini, schedules, tracking, email
+├── server/
+│   └── connectStore.ts               # State/RBAC/audit store cho Sunrise Connect chat nội bộ
+├── firestore.rules                   # Quy tắc bảo mật Firestore (đồng bộ 1:1 với firebase-blueprint.json)
+├── firebase-blueprint.json           # JSON Schema định nghĩa các collection & giới hạn dữ liệu
+├── firebase-applet-config.json       # Cấu hình Firebase Web SDK (client)
+├── src/
+│   ├── App.tsx                       # Root app, điều hướng module
+│   ├── main.tsx                      # Entry point & PWA registration
+│   ├── index.css                     # Tailwind CSS v4 + dark variant + theme tokens
+│   ├── lib/
+│   │   ├── firebase.ts               # Khởi tạo Firebase App/Auth/Firestore + handleFirestoreError
+│   │   ├── cloudStore.ts             # CRUD users, invites, audit logs, assignUserManagerInCloud
+│   │   └── workspaceCloudSync.ts     # Đồng bộ dữ liệu nghiệp vụ lên Firestore workspace_records
+│   ├── store/
+│   │   ├── FirebaseAuthContext.tsx   # Trạng thái đăng nhập Google & profile
+│   │   ├── OsContext.tsx             # Store trung tâm (customers, rates, quotations, shipments, tasks, users...)
+│   │   └── WeatherContext.tsx        # Thời tiết & hiệu ứng theo mùa
+│   ├── domain/
+│   │   ├── types.ts                  # Toàn bộ TypeScript interfaces/types
+│   │   ├── rbac.ts                   # Phân quyền 4 cấp, helper quản lý team sales & Maker-Checker
+│   │   ├── logisticsEngine.ts        # Logic tính cước, biên lợi nhuận, quy đổi tiền tệ
+│   │   ├── truckingSurcharges.ts     # Bảng giá & phụ phí Trucking các tỉnh Việt Nam
+│   │   ├── installerGenerator.ts     # Tạo file cài đặt Windows/macOS & hướng dẫn triển khai
+│   │   ├── pdfTemplateEngine.ts      # Xuất mẫu báo giá PDF
+│   │   ├── portNormalizer.ts         # Chuẩn hóa mã cảng UN/LOCODE
+│   │   ├── sailingScheduleReference.ts # Dữ liệu tuyến tàu tham khảo dự phòng
+│   │   └── __tests__/                # Vitest unit & security tests
+│   ├── modules/
+│   │   ├── DashboardModule.tsx       # Tổng quan KPI (đã gỡ nút Giá Trucking)
+│   │   ├── CrmModule.tsx             # Khách hàng 360° (lọc theo team + đổi người phụ trách)
+│   │   ├── PricingModule.tsx         # Kho giá cước & phụ phí + AI parse tin nhắn/file
+│   │   ├── QuotationsModule.tsx      # Báo giá 4 bước + Tab Giá & Báo giá Trucking tích hợp
+│   │   ├── ShipmentsModule.tsx       # Lô hàng & Vận tải (lọc theo team)
+│   │   ├── ScheduleTrackingModule.tsx # Lịch tàu trực tuyến (AI) + Tracking tàu/container
+│   │   ├── FinanceModule.tsx         # Công nợ & Duyệt lãi Maker-Checker
+│   │   ├── BiModule.tsx              # Phân tích giá & thị trường
+│   │   ├── TeamModule.tsx            # Quản lý nhóm + Tab Cơ cấu & Team Sales
+│   │   ├── AdminModule.tsx           # Quản trị hệ thống + OrgStructureCard + CloudRbacPanel
+│   │   ├── DocumentsModule.tsx       # Kho chứng từ
+│   │   ├── EmailModule.tsx           # Email nội bộ & khách hàng
+│   │   ├── AiAssistantModule.tsx     # Trợ lý AI đọc dữ liệu workspace (read-only)
+│   │   └── ProfileModule.tsx         # Tài khoản cá nhân
+│   └── components/
+│       ├── admin/
+│       │   ├── OrgStructureCard.tsx  # Sơ đồ tổ chức 4 cấp Admin → Giám đốc → Sale Manager → Sale
+│       │   └── CloudRbacPanel.tsx    # Quản lý người dùng & lời mời trên Firestore
+│       ├── quotations/
+│       │   └── QuotationWizardModal.tsx # Wizard 4 bước, có công tắc Bật/Tắt mục Trucking
+│       └── shell/
+│           ├── AppShell.tsx          # Layout sidebar/header/mobile navigation
+│           └── AppInstallerModal.tsx # Trung tâm tải bộ cài PWA & gói mã nguồn (.zip)
+└── docs/                             # Tài liệu SQL tham khảo, bảo mật và bàn giao chat nội bộ
+```
+
+---
+
+## 6. Cơ cấu quản lý & Phân quyền (4 cấp)
+
+Định nghĩa tại `src/domain/rbac.ts`, `src/lib/cloudStore.ts` và bảo vệ phía server bằng `firestore.rules`:
+
+1. **Admin (`super_admin`, Tier 5):** Toàn quyền hệ thống, quản lý vai trò, lời mời và gán `managerId`.
+2. **Giám đốc (`executive_director`, Tier 4):** Xem toàn bộ dữ liệu công ty, duyệt Maker-Checker, được gán/đổi `managerId` cho `sales_executive` và `sales_manager` (không thể tự nâng quyền lên Admin hoặc đổi trạng thái khóa tài khoản).
+3. **Sale Manager (`sales_manager`, Tier 3):** Chỉ quản lý nhân sự thuộc team mình (`u.managerId === manager.id`) trên CRM, Báo giá, Lô hàng; được chuyển quyền phụ trách khách hàng trong nội bộ team.
+4. **Sale Executive (`sales_executive`, Tier 1):** Chỉ xem và thao tác trên dữ liệu mình phụ trách (`ownerId` / `salesOwnerId === user.id`).
+
+---
+
+## 7. Danh sách API Backend (`server.ts`)
+
+- **Hệ thống & Auth:** `GET /api/health`, `POST /api/auth/login`, `POST /api/auth/preview-token` (tắt ở production)
+- **Sunrise Connect (Chat nội bộ, yêu cầu Bearer token):**
+  `GET /api/connect/state`, `GET /api/connect/stream`, `POST /api/connect/channels`, `PATCH /api/connect/channels/:threadId/members`, `POST /api/connect/messages`, `PATCH /api/connect/messages/:messageId`, `DELETE /api/connect/messages/:messageId`, `POST /api/connect/messages/:messageId/reactions`, `POST /api/connect/messages/:messageId/flag`, `POST /api/connect/typing`, `POST /api/connect/read`, `GET /api/connect/attachments/:attachmentId`, `POST /api/connect/retention/purge`, `GET /api/connect/audit`, `POST /api/connect/ai`
+- **AI & Nghiệp vụ:**
+  `POST /api/ai/assist`, `POST /api/ai/parse-pricing-message`, `POST /api/ai/parse-quote-file`, `GET /api/schedules/status`, `POST /api/schedules/search`, `POST /api/tracking/vessel`, `POST /api/tracking/cargo`
+- **Email SMTP:** `GET /api/email/status`, `POST /api/email/send`
+
+---
+
+## 8. Những cập nhật gần nhất đã hoàn thành
+
+1. **Chuyển dữ liệu tập trung sang Firebase Firestore:** `users`, `invites`, `workspace_records`, `sailing_schedules`, `quote_templates`, `settings/company`, `audit_logs` kèm `firestore.rules` đã deploy.
+2. **Phân bố cơ cấu quản lý 4 cấp:** Thêm `managerId`, sơ đồ tổ chức `OrgStructureCard`, gán quản lý trực tiếp trong `AdminModule`/`CloudRbacPanel`, tab `Cơ cấu & Team Sales` trong `TeamModule`, và lọc dữ liệu theo team trong CRM / Báo giá / Lô hàng.
+3. **Di chuyển báo giá Trucking từ Dashboard sang menu Báo giá:**
+   - Gỡ nút `"Giá Trucking"` và các tham chiếu Trucking khỏi `DashboardModule`.
+   - Thêm tab **Giá & Báo giá Trucking** trực tiếp trong `QuotationsModule` (lọc miền, tìm kiếm, `20DC`/`40HC`, tạo báo giá Trucking 1 click).
+   - Thêm công tắc bật/tắt (`role="switch"`) phần **Trucking** ngay trong `QuotationWizardModal` (tắt sẽ tự dọn các dòng phụ phí Trucking tự động).
+4. **Cập nhật AI model & xử lý timeout:** Dùng `gemini-3.5-flash-lite` cho các endpoint chính và có fallback `gemini-helium` + tuyến chuẩn tham khảo khi AI search timeout/hết quota.
+5. **Trung tâm Bộ cài Phần mềm:** Tạo script Windows/macOS, PWA icons, và bổ sung tải gói mã nguồn `.zip` ngay trong `AppInstallerModal`.
+
+---
+
+## 9. Mẫu lưu ý & Prompt khởi đầu khi chuyển sang ChatGPT
+
+Khi upload file `sunrise-business-os-code-only.zip` vào ChatGPT, bạn có thể dán prompt mẫu sau:
+
+```text
+Đây là mã nguồn dự án Sunrise Business OS (React 19, Vite, TypeScript, Tailwind CSS v4, Express server.ts, Firebase Firestore + Auth, Gemini @google/genai).
+Hãy đọc file CHATGPT_HANDOFF.md, package.json, firestore.rules, src/domain/types.ts và src/domain/rbac.ts trước để nắm toàn bộ kiến trúc và quy ước.
+Lưu ý:
+- Giữ nguyên logic RBAC 4 cấp (Admin -> Giám đốc -> Sale Manager -> Sale Executive) và cơ chế đồng bộ Firestore.
+- Không hardcode API key/secrets trong mã nguồn.
+- Giữ nguyên chức năng bật/tắt Trucking trong menu Báo giá và Wizard 4 bước.
+- Luôn phản hồi bằng tiếng Việt ngắn gọn, sửa đúng phạm vi được yêu cầu.
+
+Yêu cầu tiếp theo của tôi là: [MÔ TẢ TÍNH NĂNG HOẶC LỖI BẠN MUỐN LÀM TIẾP]
+```

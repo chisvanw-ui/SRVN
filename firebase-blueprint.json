@@ -1,0 +1,336 @@
+{
+  "entities": {
+    "UserProfile": {
+      "title": "UserProfile",
+      "description": "Public internal directory profile and 5-tier RBAC status (PII excluded and stored in private subcollection).",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "displayName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "title": { "type": "string", "maxLength": 120 },
+        "departmentId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "managerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": {
+          "type": "string",
+          "enum": ["super_admin", "executive_director", "sales_manager", "pricing_ops", "sales_executive", "finance_controller"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "ACTIVE", "SUSPENDED"]
+        },
+        "photoUrl": { "type": "string", "maxLength": 500 },
+        "inviteId": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "displayName", "departmentId", "role", "status", "createdAt", "updatedAt"]
+    },
+    "UserPrivateInfo": {
+      "title": "UserPrivateInfo",
+      "description": "Isolated PII and registration details readable strictly by the account owner or Admin.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "phone": { "type": "string", "maxLength": 40 },
+        "requestedRole": {
+          "type": "string",
+          "enum": ["super_admin", "executive_director", "sales_manager", "pricing_ops", "sales_executive", "finance_controller"]
+        },
+        "note": { "type": "string", "maxLength": 500 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "email", "requestedRole", "updatedAt"]
+    },
+    "AdminMarker": {
+      "title": "AdminMarker",
+      "description": "Trusted marker document granting Tier-5 super_admin authority.",
+      "type": "object",
+      "properties": {
+        "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "grantedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["uid", "grantedBy", "createdAt"]
+    },
+    "CompanySettings": {
+      "title": "CompanySettings",
+      "description": "Corporate FX rates, margin watch thresholds, and Maker-Checker policy.",
+      "type": "object",
+      "properties": {
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "minMarginApprovalPct": { "type": "number" },
+        "maxDiscountNoApprovalPct": { "type": "number" },
+        "enforceMakerCheckerProfit": { "type": "boolean" },
+        "usdToVnd": { "type": "number" },
+        "usdToEur": { "type": "number" },
+        "usdToCny": { "type": "number" },
+        "usdToSgd": { "type": "number" },
+        "usdToJpy": { "type": "number" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["companyName", "minMarginApprovalPct", "maxDiscountNoApprovalPct", "enforceMakerCheckerProfit", "usdToVnd", "updatedBy", "updatedAt"]
+    },
+    "CustomerRecord": {
+      "title": "CustomerRecord",
+      "description": "CRM customer account persisted in Cloud Firestore.",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "companyName": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "taxCode": { "type": "string", "maxLength": 60 },
+        "industry": { "type": "string", "maxLength": 100 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "ownerName": { "type": "string", "maxLength": 120 },
+        "stage": {
+          "type": "string",
+          "enum": ["LEAD", "QUALIFIED", "QUOTED", "NEGOTIATION", "WON", "LOST"]
+        },
+        "tier": {
+          "type": "string",
+          "enum": ["ENTERPRISE", "SME", "KEY_ACCOUNT", "STANDARD"]
+        },
+        "currency": {
+          "type": "string",
+          "enum": ["USD", "VND", "EUR", "CNY", "SGD", "JPY"]
+        },
+        "paymentTermDays": { "type": "number" },
+        "creditLimitUsd": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "companyName", "ownerId", "stage", "tier", "currency", "paymentTermDays", "creditLimitUsd", "createdBy", "createdAt", "updatedAt"]
+    },
+    "FreightRateRecord": {
+      "title": "FreightRateRecord",
+      "description": "Carrier cost rate card stored in Cloud Firestore (Pricing/Admin write-only).",
+      "type": "object",
+      "properties": {
+        "code": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "mode": { "type": "string", "enum": ["OCEAN_FCL", "OCEAN_LCL", "TRUCKING", "INLAND"] },
+        "carrierId": { "type": "string", "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "carrierName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "pol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "pod": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "containerType": { "type": "string", "maxLength": 20 },
+        "transitDays": { "type": "number" },
+        "frequency": { "type": "string", "maxLength": 60 },
+        "currency": { "type": "string", "enum": ["USD", "VND", "EUR", "CNY", "SGD", "JPY"] },
+        "baseBuyRate": { "type": "number" },
+        "validFrom": { "type": "string", "maxLength": 20 },
+        "validTo": { "type": "string", "maxLength": 20 },
+        "freeTimeDemDet": { "type": "string", "maxLength": 80 },
+        "localChargeCount": { "type": "number" },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["code", "mode", "carrierName", "pol", "pod", "transitDays", "currency", "baseBuyRate", "validFrom", "validTo", "createdBy", "createdAt", "updatedAt"]
+    },
+    "QuotationRecord": {
+      "title": "QuotationRecord",
+      "description": "Commercial quotation summary stored in Cloud Firestore.",
+      "type": "object",
+      "properties": {
+        "quoteNo": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "customerName": { "type": "string", "minLength": 1, "maxLength": 180 },
+        "salesOwnerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "salesOwnerName": { "type": "string", "maxLength": 120 },
+        "mode": { "type": "string", "enum": ["OCEAN_FCL", "OCEAN_LCL", "TRUCKING", "INLAND"] },
+        "pol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "pod": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "incoterm": { "type": "string", "maxLength": 16 },
+        "commodity": { "type": "string", "maxLength": 200 },
+        "status": {
+          "type": "string",
+          "enum": ["DRAFT", "SENT", "APPROVED", "REJECTED", "EXPIRED", "CONVERTED"]
+        },
+        "currency": { "type": "string", "enum": ["USD", "VND", "EUR", "CNY", "SGD", "JPY"] },
+        "totalSellUsd": { "type": "number" },
+        "totalCostUsd": { "type": "number" },
+        "marginPct": { "type": "number" },
+        "validUntil": { "type": "string", "maxLength": 20 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["quoteNo", "customerId", "customerName", "salesOwnerId", "mode", "pol", "pod", "status", "currency", "totalSellUsd", "totalCostUsd", "marginPct", "validUntil", "createdAt", "updatedAt"]
+    },
+    "UserInvite": {
+      "title": "UserInvite",
+      "description": "Single-use Admin invitation binding a company email to a pre-approved RBAC role and department.",
+      "type": "object",
+      "properties": {
+        "inviteId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "inviteCode": { "type": "string", "minLength": 4, "maxLength": 24, "pattern": "^[A-Z0-9\\-]+$" },
+        "email": { "type": "string", "format": "email", "maxLength": 200 },
+        "displayName": { "type": "string", "maxLength": 120 },
+        "departmentId": { "type": "string", "minLength": 1, "maxLength": 64, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "managerId": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "role": {
+          "type": "string",
+          "enum": ["executive_director", "sales_manager", "pricing_ops", "sales_executive", "finance_controller"]
+        },
+        "status": {
+          "type": "string",
+          "enum": ["PENDING", "ACCEPTED", "REVOKED"]
+        },
+        "invitedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "invitedByName": { "type": "string", "maxLength": 120 },
+        "note": { "type": "string", "maxLength": 400 },
+        "acceptedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "expiresAt": { "type": "string", "format": "date-time" },
+        "createdAt": { "type": "string", "format": "date-time" },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["inviteId", "inviteCode", "email", "departmentId", "role", "status", "invitedBy", "expiresAt", "createdAt", "updatedAt"]
+    },
+    "AuditLogRecord": {
+      "title": "AuditLogRecord",
+      "description": "Immutable system security and governance audit trail.",
+      "type": "object",
+      "properties": {
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "actorName": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "actorRole": { "type": "string", "maxLength": 40 },
+        "module": { "type": "string", "maxLength": 40 },
+        "action": { "type": "string", "minLength": 1, "maxLength": 80 },
+        "summary": { "type": "string", "minLength": 1, "maxLength": 600 },
+        "severity": { "type": "string", "enum": ["INFO", "WARNING", "CRITICAL"] },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["actorUid", "actorName", "actorRole", "module", "action", "summary", "severity", "createdAt"]
+    },
+    "SailingScheduleRecord": {
+      "title": "SailingScheduleRecord",
+      "description": "Shared internal sailing schedule bank entry synced across all active staff.",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "carrier": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "serviceName": { "type": "string", "maxLength": 120 },
+        "vesselVoyage": { "type": "string", "maxLength": 160 },
+        "pol": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "pod": { "type": "string", "minLength": 1, "maxLength": 40 },
+        "etd": { "type": "string", "maxLength": 60 },
+        "eta": { "type": "string", "maxLength": 60 },
+        "transitDays": { "type": "number" },
+        "isDirect": { "type": "boolean" },
+        "tsHub": { "type": "string", "maxLength": 60 },
+        "cyCutoff": { "type": "string", "maxLength": 60 },
+        "siCutoff": { "type": "string", "maxLength": 60 },
+        "notes": { "type": "string", "maxLength": 1000 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedByName": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "carrier", "pol", "pod", "isDirect", "updatedBy", "updatedAt"]
+    },
+    "QuotePdfTemplateRecord": {
+      "title": "QuotePdfTemplateRecord",
+      "description": "Shared quotation PDF letterhead/layout template (payload JSON capped at 180KB).",
+      "type": "object",
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "name": { "type": "string", "minLength": 1, "maxLength": 160 },
+        "payload": { "type": "string", "minLength": 2, "maxLength": 180000 },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedByName": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "payload", "updatedBy", "updatedAt"]
+    },
+    "WorkspaceRecord": {
+      "title": "WorkspaceRecord",
+      "description": "Unified real-time operational record envelope synced across all 15 staff devices with role-based write checks and soft-delete tombstones.",
+      "type": "object",
+      "properties": {
+        "kind": {
+          "type": "string",
+          "enum": [
+            "customer",
+            "carrier",
+            "rate",
+            "rfq",
+            "quotation",
+            "shipment",
+            "invoice",
+            "task",
+            "chat_thread",
+            "chat_message",
+            "calendar_event",
+            "document",
+            "port",
+            "kpi_target",
+            "email",
+            "email_log",
+            "notification",
+            "notice"
+          ]
+        },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "payload": { "type": "string", "minLength": 2, "maxLength": 120000 },
+        "deleted": { "type": "boolean" },
+        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "updatedByName": { "type": "string", "maxLength": 120 },
+        "updatedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["kind", "entityId", "payload", "deleted", "updatedBy", "updatedAt"]
+    }
+  },
+  "firestore": {
+    "/users/{userId}": {
+      "schema": { "$ref": "#/entities/UserProfile" },
+      "description": "Workspace user directory profiles with RBAC role and approval status (no PII)."
+    },
+    "/users/{userId}/private/{docId}": {
+      "schema": { "$ref": "#/entities/UserPrivateInfo" },
+      "description": "Private PII (email, phone, requested role note) isolated to owner and Admin."
+    },
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminMarker" },
+      "description": "Authoritative Tier-5 Admin marker collection."
+    },
+    "/settings/{settingId}": {
+      "schema": { "$ref": "#/entities/CompanySettings" },
+      "description": "Corporate configuration, FX rates, and Maker-Checker policy."
+    },
+    "/customers/{customerId}": {
+      "schema": { "$ref": "#/entities/CustomerRecord" },
+      "description": "CRM customer accounts synced to Firestore."
+    },
+    "/rates/{rateId}": {
+      "schema": { "$ref": "#/entities/FreightRateRecord" },
+      "description": "Carrier cost rate cards (Pricing and Admin write-only)."
+    },
+    "/quotations/{quotationId}": {
+      "schema": { "$ref": "#/entities/QuotationRecord" },
+      "description": "Commercial quotations with terminal lock once CONVERTED."
+    },
+    "/invites/{inviteId}": {
+      "schema": { "$ref": "#/entities/UserInvite" },
+      "description": "Single-use Admin invitations binding company emails to pre-approved roles."
+    },
+    "/audit_logs/{logId}": {
+      "schema": { "$ref": "#/entities/AuditLogRecord" },
+      "description": "Append-only security and business audit logs."
+    },
+    "/sailing_schedules/{scheduleId}": {
+      "schema": { "$ref": "#/entities/SailingScheduleRecord" },
+      "description": "Shared internal sailing schedule bank for all active staff."
+    },
+    "/quote_templates/{templateId}": {
+      "schema": { "$ref": "#/entities/QuotePdfTemplateRecord" },
+      "description": "Shared custom quotation PDF layout templates."
+    },
+    "/workspace_records/{recordId}": {
+      "schema": { "$ref": "#/entities/WorkspaceRecord" },
+      "description": "Unified real-time ERP operational records synced across all active staff devices."
+    }
+  }
+}

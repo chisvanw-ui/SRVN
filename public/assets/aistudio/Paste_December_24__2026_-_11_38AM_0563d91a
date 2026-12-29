@@ -1,0 +1,3727 @@
+# MARLOW: full code
+
+A complete admin dashboard for an online shop, seven pages with fake data that feels live. Store home greets you with this week at a glance: big coloured tiles with stitched cross-stitch numbers that tilt under the cursor, shipping by channel with a live on-time bar per channel, the products selling fastest and a to-do list you can tick off. Orders has filters, a sortable table, bulk actions and a side drawer with each order's timeline. Products shows photo cards with stock health and one-click restock; Customers has segment tiles, a searchable list and a profile panel; Fulfilment is a drag-and-drop pick-and-pack board with a courier countdown; Analytics has an animated sales chart, a checkout funnel and a sales-source ring; Settings has tabs, a brand-colour picker and an unsaved-changes bar. Textile icons that animate on hover, a warm cream page, a dark navy sidebar and a phone layout. The 12 product photos are pictures; every order, customer and number comes from one data file. Comes as a Next.js project and as plain HTML that opens straight from disk.
+
+Below is the complete source of the Store home page of the dashboard (the other six pages, Orders, Products, Customers, Fulfilment, Analytics and Settings, come with the download) at https://smartduke.studio/templates/marlow. Create these files **exactly as written**. Do not restyle, rename, simplify or "improve" anything: every number in them is tuned.
+
+## 1. Set up the project
+
+Create a Next.js app (App Router, TypeScript, Tailwind CSS v4, `src/` folder):
+
+```bash
+npx create-next-app@latest marlow --ts --app --src-dir --tailwind --eslint --import-alias "@/*" --use-npm
+cd marlow
+npm install framer-motion@12.42.2 lucide-react@1.24.0
+```
+
+It needs Next.js 16 and React 19 (what create-next-app installs today), plus framer-motion, lucide-react.
+
+Then replace or create the 18 files in section 3. Delete anything else create-next-app put in `src/app/` (for example `page.module.css`) except `favicon.ico`.
+
+Run `npm run dev` and open http://localhost:3000.
+
+## 2. Pictures, films and fonts
+
+Every picture and film is already hosted at https://smartduke.studio/demo/marlow/ and those exact URLs are written into the files below: do not download, rename or re-host them. Fonts load through `next/font` in `layout.tsx`.
+
+## 3. The files
+
+### `next.config.ts`
+
+````ts
+import type { NextConfig } from "next";
+
+const nextConfig: NextConfig = {};
+
+export default nextConfig;
+````
+
+### `src/app/(admin)/layout.tsx`
+
+````tsx
+import { Shell } from "@/components/shell";
+
+export default function AdminLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  return <Shell>{children}</Shell>;
+}
+````
+
+### `src/app/(admin)/page.tsx`
+
+````tsx
+import { Overview } from "@/components/overview";
+
+export default function Page() {
+  return <Overview />;
+}
+````
+
+### `src/app/(admin)/template.tsx`
+
+````tsx
+"use client";
+
+import { motion } from "framer-motion";
+
+/** Re-mounts on every navigation, so each page eases in. */
+export default function Template({ children }: { children: React.ReactNode }) {
+  return (
+    <motion.div
+      initial={{ opacity: 0, y: 10 }}
+      animate={{ opacity: 1, y: 0 }}
+      transition={{ duration: 0.45, ease: [0.16, 1, 0.3, 1] }}
+    >
+      {children}
+    </motion.div>
+  );
+}
+````
+
+### `src/app/globals.css`
+
+````css
+@import "tailwindcss";
+
+/* One palette for the whole admin. */
+@theme {
+  --font-sans: var(--font-schibsted), ui-sans-serif, system-ui, sans-serif;
+  --font-mono: var(--font-plex-mono), ui-monospace, monospace;
+
+  --color-ink: #121316;
+  --color-ink-2: #55575e;
+  --color-ink-3: #8d8f96;
+  --color-line: #e3ddd2;
+  --color-line-2: #ede7dd;
+  --color-page: #efe9df;
+  --color-card: #fbf8f3;
+  --color-lime: #f7c948;
+  --color-indigo: #2c3a8c;
+  --color-thread: #e2553c;
+  --color-go: #34d058;
+  --color-go-ink: #0b3d18;
+  --color-amber: #f29a38;
+  --color-alert: #ef6f5e;
+  --color-alert-soft: #fbe0dc;
+  --color-rose-row: #fbe4e6;
+}
+
+html,
+body {
+  overflow-x: clip;
+}
+
+body {
+  background: var(--color-page);
+  color: var(--color-ink);
+  -webkit-font-smoothing: antialiased;
+}
+
+.tabular {
+  font-variant-numeric: tabular-nums;
+}
+
+/* warm colour wash that drifts behind the page */
+.wash {
+  position: fixed;
+  inset: -20% -10% auto auto;
+  width: 75vw;
+  height: 80vh;
+  pointer-events: none;
+  background:
+    radial-gradient(
+      40% 45% at 72% 28%,
+      rgba(247, 201, 72, 0.38),
+      transparent 70%
+    ),
+    radial-gradient(
+      35% 40% at 38% 18%,
+      rgba(120, 136, 226, 0.28),
+      transparent 70%
+    ),
+    radial-gradient(
+      30% 35% at 88% 62%,
+      rgba(226, 85, 60, 0.16),
+      transparent 70%
+    );
+  filter: blur(10px);
+  animation: drift 18s ease-in-out infinite alternate;
+}
+@keyframes drift {
+  to {
+    transform: translate3d(-6vw, 4vh, 0) scale(1.08);
+  }
+}
+
+/* linen weave on the dyed tiles: fine warp + weft threads and a little slub */
+.grain::after {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: inherit;
+  pointer-events: none;
+  opacity: 0.5;
+  mix-blend-mode: soft-light;
+  background-image:
+    repeating-linear-gradient(
+      0deg,
+      rgba(255, 255, 255, 0.22) 0 1px,
+      transparent 1px 3px
+    ),
+    repeating-linear-gradient(
+      90deg,
+      rgba(0, 0, 0, 0.16) 0 1px,
+      transparent 1px 3px
+    ),
+    url("data:image/svg+xml;utf8,<svg xmlns='http://www.w3.org/2000/svg' width='160' height='160'><filter id='n'><feTurbulence type='fractalNoise' baseFrequency='.02 .9' numOctaves='2' stitchTiles='stitch'/></filter><rect width='100%' height='100%' filter='url(%23n)'/></svg>");
+}
+
+/* cross-stitch numbers: each X is sewn, first stroke then the crossing one */
+.stitch line {
+  stroke-dasharray: 1;
+}
+[data-sew="wait"] .stitch line {
+  stroke-dashoffset: 1;
+}
+[data-sew="go"] .stitch line {
+  stroke-dashoffset: 1;
+  animation: sew 0.22s ease-out forwards;
+  animation-delay: var(--d);
+}
+[data-sew="go"] .stitch line + line {
+  animation-delay: calc(var(--d) + 110ms);
+}
+@keyframes sew {
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+/* textile glyphs */
+.thread-run {
+  stroke-dasharray: 7 5;
+  animation: run 1.6s linear infinite;
+}
+@keyframes run {
+  to {
+    stroke-dashoffset: -24;
+  }
+}
+.spool-wind {
+  animation: wind 1.2s linear infinite;
+}
+@keyframes wind {
+  to {
+    transform: translateY(-6px);
+  }
+}
+.check-pulse {
+  animation: check 3.6s ease-in-out infinite;
+}
+@keyframes check {
+  0%,
+  100% {
+    opacity: 0.25;
+  }
+  50% {
+    opacity: 0.95;
+  }
+}
+
+/* cards: a thin edge of light that follows the cursor */
+.spot::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  z-index: 1;
+  border-radius: inherit;
+  padding: 1.5px;
+  background: radial-gradient(
+    260px circle at var(--mx, 50%) var(--my, 50%),
+    rgba(44, 58, 140, 0.55),
+    rgba(247, 201, 72, 0.35) 40%,
+    transparent 70%
+  );
+  -webkit-mask:
+    linear-gradient(#000 0 0) content-box,
+    linear-gradient(#000 0 0);
+  -webkit-mask-composite: xor;
+  mask-composite: exclude;
+  opacity: 0;
+  transition: opacity 0.35s;
+  pointer-events: none;
+}
+.spot:hover::before {
+  opacity: 1;
+}
+
+@keyframes bell-ring {
+  0%,
+  82%,
+  100% {
+    transform: rotate(0);
+  }
+  85% {
+    transform: rotate(14deg);
+  }
+  90% {
+    transform: rotate(-12deg);
+  }
+  95% {
+    transform: rotate(6deg);
+  }
+}
+
+.tile-bg {
+  background-size: 140% 140%;
+  background-position: 0% 0%;
+  transition: background-position 0.9s cubic-bezier(0.16, 1, 0.3, 1);
+}
+.group:hover .tile-bg,
+.tile-bg:hover {
+  background-position: 100% 100%;
+}
+
+/* live dot pulse */
+.pulse {
+  position: relative;
+}
+.pulse::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  border-radius: 9999px;
+  background: currentColor;
+  animation: ring 1.8s cubic-bezier(0.2, 0.6, 0.3, 1) infinite;
+}
+@keyframes ring {
+  0% {
+    transform: scale(1);
+    opacity: 0.5;
+  }
+  100% {
+    transform: scale(3);
+    opacity: 0;
+  }
+}
+.blink {
+  animation: blink 2.4s ease-in-out infinite;
+}
+@keyframes blink {
+  50% {
+    opacity: 0.35;
+  }
+}
+
+/* glyph animations */
+.spin-slow {
+  animation: spin 22s linear infinite;
+  transform-origin: center;
+  transform-box: fill-box;
+}
+.spin-hand {
+  animation: spin 6s linear infinite;
+  transform-origin: 0 0;
+}
+@keyframes spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+.ray {
+  animation: ray 2.6s ease-in-out infinite;
+  transform-origin: 70px 36px;
+}
+@keyframes ray {
+  50% {
+    transform: scale(0.72);
+    opacity: 0.55;
+  }
+}
+.arc-draw {
+  stroke-dasharray: 200;
+  animation: arc 4.8s cubic-bezier(0.65, 0, 0.35, 1) infinite;
+}
+@keyframes arc {
+  0% {
+    stroke-dashoffset: 200;
+  }
+  45%,
+  80% {
+    stroke-dashoffset: 0;
+  }
+  100% {
+    stroke-dashoffset: -200;
+  }
+}
+.wave-scroll {
+  animation: wave 3.2s linear infinite;
+}
+@keyframes wave {
+  to {
+    transform: translateX(-48px);
+  }
+}
+.beat {
+  stroke-dasharray: 30 250;
+  animation: beat 2.2s linear infinite;
+}
+@keyframes beat {
+  from {
+    stroke-dashoffset: 280;
+  }
+  to {
+    stroke-dashoffset: 0;
+  }
+}
+
+.no-scrollbar::-webkit-scrollbar {
+  display: none;
+}
+.no-scrollbar {
+  scrollbar-width: none;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  *,
+  *::before,
+  *::after {
+    animation-duration: 0.01ms !important;
+    animation-iteration-count: 1 !important;
+    transition-duration: 0.01ms !important;
+  }
+}
+
+/* page: warm oat */
+````
+
+### `src/app/layout.tsx`
+
+````tsx
+import type { Metadata } from "next";
+import { IBM_Plex_Mono, Schibsted_Grotesk } from "next/font/google";
+import "./globals.css";
+
+const schibsted = Schibsted_Grotesk({
+  subsets: ["latin"],
+  variable: "--font-schibsted",
+  display: "swap",
+});
+const plexMono = IBM_Plex_Mono({
+  subsets: ["latin"],
+  weight: ["400", "500"],
+  variable: "--font-plex-mono",
+  display: "swap",
+});
+
+export const metadata: Metadata = {
+  title: "Marlow — Store admin",
+  description:
+    "A motion-rich store admin dashboard. Built from the SmartDuke Studio prompt.",
+};
+
+export default function RootLayout({
+  children,
+}: {
+  children: React.ReactNode;
+}) {
+  return (
+    <html lang="en" className={`${schibsted.variable} ${plexMono.variable}`}>
+      <body className="font-sans text-[14px]">{children}</body>
+    </html>
+  );
+}
+````
+
+### `src/data/photos.ts`
+
+````ts
+/* Written by `npm run photos` (scripts/photos.mjs) from public/photos/. Do not edit by hand. */
+import type { Photo } from "@/lib/photos";
+
+export const PHOTOS: Record<string, Photo> = {
+  "BA-201": {
+    src: "https://smartduke.studio/demo/marlow/photos/BA-201.webp",
+    edge: ["rgb(240,231,221)", "rgb(233,224,210)"],
+  },
+  "BA-207": {
+    src: "https://smartduke.studio/demo/marlow/photos/BA-207.webp",
+    edge: ["rgb(243,233,224)", "rgb(233,223,211)"],
+  },
+  "BD-101": {
+    src: "https://smartduke.studio/demo/marlow/photos/BD-101.webp",
+    edge: ["rgb(241,233,224)", "rgb(236,228,217)"],
+  },
+  "BD-102": {
+    src: "https://smartduke.studio/demo/marlow/photos/BD-102.webp",
+    edge: ["rgb(237,229,220)", "rgb(216,206,194)"],
+  },
+  "BD-118": {
+    src: "https://smartduke.studio/demo/marlow/photos/BD-118.webp",
+    edge: ["rgb(225,215,203)", "rgb(238,231,220)"],
+  },
+  "KI-301": {
+    src: "https://smartduke.studio/demo/marlow/photos/KI-301.webp",
+    edge: ["rgb(241,231,221)", "rgb(231,220,209)"],
+  },
+  "KI-309": {
+    src: "https://smartduke.studio/demo/marlow/photos/KI-309.webp",
+    edge: ["rgb(242,234,225)", "rgb(237,228,219)"],
+  },
+  "KI-312": {
+    src: "https://smartduke.studio/demo/marlow/photos/KI-312.webp",
+    edge: ["rgb(242,235,226)", "rgb(238,231,222)"],
+  },
+  "LI-501": {
+    src: "https://smartduke.studio/demo/marlow/photos/LI-501.webp",
+    edge: ["rgb(241,233,224)", "rgb(232,223,212)"],
+  },
+  "LI-506": {
+    src: "https://smartduke.studio/demo/marlow/photos/LI-506.webp",
+    edge: ["rgb(238,229,219)", "rgb(228,217,206)"],
+  },
+  "LV-401": {
+    src: "https://smartduke.studio/demo/marlow/photos/LV-401.webp",
+    edge: ["rgb(238,230,221)", "rgb(235,227,218)"],
+  },
+  "LV-404": {
+    src: "https://smartduke.studio/demo/marlow/photos/LV-404.webp",
+    edge: ["rgb(242,234,225)", "rgb(238,229,218)"],
+  },
+};
+````
+
+### `src/data/store.ts`
+
+````ts
+import { seeded } from "@/lib/format";
+
+/* ------------------------------------------------------------------
+   All demo data lives here. Swap these arrays for your API calls.
+   ------------------------------------------------------------------ */
+
+export const store = {
+  name: "Marlow Home",
+  domain: "marlowhome.co",
+  owner: { name: "Ava Lindqvist", email: "ava@marlowhome.co", initials: "AL" },
+  locations: "3 stores · 4 sales channels · Payout cycle Dec 1–31",
+};
+
+/* ================= Store home ================= */
+
+export type HomeRange = "today" | "7d" | "30d" | "quarter";
+export const homeRanges: { key: HomeRange; label: string; caption: string }[] =
+  [
+    { key: "today", label: "Today", caption: "Today" },
+    { key: "7d", label: "Last 7 days", caption: "Last 7 days" },
+    { key: "30d", label: "Last 30 days", caption: "Last 30 days" },
+    { key: "quarter", label: "This quarter", caption: "This quarter" },
+  ];
+
+export type TileKey =
+  "orders" | "conversion" | "returns" | "ship" | "repeat" | "rating";
+export type Tile = {
+  key: TileKey;
+  title: string;
+  note: string;
+  /** values per range, already formatted for the dot display */
+  values: Record<HomeRange, string>;
+  delta: Record<HomeRange, number>;
+  /** true when a falling number is good news (returns, ship time) */
+  lowerIsBetter?: boolean;
+  gradient: string;
+};
+
+export const tiles: Tile[] = [
+  {
+    key: "orders",
+    title: "Orders",
+    note: "Online, in store and marketplaces",
+    values: { today: "142", "7d": "2,842", "30d": "11,906", quarter: "31,480" },
+    delta: { today: 6.1, "7d": 4.7, "30d": 8.9, quarter: 12.4 },
+    gradient:
+      "linear-gradient(160deg,#23307a 0%,#34479f 40%,#5b6fc4 75%,#8e9be0 100%)",
+  },
+  {
+    key: "conversion",
+    title: "Conversion\nrate",
+    note: "Visitors who placed an order",
+    values: { today: "3.42%", "7d": "3.61%", "30d": "3.48%", quarter: "3.37%" },
+    delta: { today: 1.8, "7d": 2.6, "30d": 1.1, quarter: 0.7 },
+    gradient:
+      "linear-gradient(160deg,#b9820f 0%,#d79f1f 40%,#ecbd45 75%,#f6d77f 100%)",
+  },
+  {
+    key: "returns",
+    title: "Return %",
+    note: "Orders sent back within 30 days",
+    values: { today: "4.9%", "7d": "5.2%", "30d": "5.6%", quarter: "6.1%" },
+    delta: { today: -9.2, "7d": -14.8, "30d": -6.3, quarter: -3.9 },
+    lowerIsBetter: true,
+    gradient:
+      "linear-gradient(160deg,#9b2f22 0%,#bf4733 40%,#d96a52 75%,#eb9b84 100%)",
+  },
+  {
+    key: "ship",
+    title: "Time to\nship",
+    note: "From order placed to label printed",
+    values: { today: "16h", "7d": "19h", "30d": "21h", quarter: "23h" },
+    delta: { today: -18.2, "7d": -14.7, "30d": -9.1, quarter: -5.5 },
+    lowerIsBetter: true,
+    gradient:
+      "linear-gradient(160deg,#3e5a40 0%,#557556 40%,#7a9877 75%,#a9c0a2 100%)",
+  },
+  {
+    key: "repeat",
+    title: "Repeat\ncustomers",
+    note: "Bought again within 90 days",
+    values: { today: "31.8%", "7d": "35.4%", "30d": "34.1%", quarter: "33.0%" },
+    delta: { today: 7.4, "7d": 11.0, "30d": 6.2, quarter: 4.8 },
+    gradient:
+      "linear-gradient(160deg,#5a2a4d 0%,#7c3e6a 40%,#a2628e 75%,#c897b5 100%)",
+  },
+  {
+    key: "rating",
+    title: "Average\nrating",
+    note: "Product reviews, 1–5. Above 4.5 is great",
+    values: { today: "4.81", "7d": "4.72", "30d": "4.69", quarter: "4.66" },
+    delta: { today: 1.4, "7d": 1.0, "30d": 0.6, quarter: 0.4 },
+    gradient:
+      "linear-gradient(160deg,#6e4529 0%,#8d5d3a 40%,#b48058 75%,#d6aa83 100%)",
+  },
+];
+
+export type StatusTone = "ok" | "warn" | "off";
+export const systemStatus: {
+  name: string;
+  detail: string;
+  tone: StatusTone;
+}[] = [
+  { name: "Online store", detail: "Connected", tone: "ok" },
+  {
+    name: "Checkout",
+    detail: "Connected · Gift cards in review",
+    tone: "warn",
+  },
+  { name: "Payments", detail: "Connected", tone: "ok" },
+  { name: "Shipping labels", detail: "Not set up", tone: "off" },
+  { name: "Marketplaces", detail: "2 of 3 connected", tone: "warn" },
+  { name: "POS readers", detail: "5 of 7 online", tone: "warn" },
+  { name: "Domains", detail: "2 active", tone: "ok" },
+];
+
+export type Attention = {
+  id: string;
+  tone: "alert" | "info";
+  title: string;
+  body: string;
+  action: string;
+};
+export const attention: Attention[] = [
+  {
+    id: "stock",
+    tone: "alert",
+    title: "Linen duvet set is at 8% stock",
+    body: "Queen · Oat sells about 14 a day. At this pace it sells out on Dec 17, three days before the holiday shipping cut-off.",
+    action: "Reorder stock",
+  },
+  {
+    id: "brooklyn",
+    tone: "alert",
+    title: "Brooklyn pickup is behind its ship target",
+    body: "78.2% of orders labelled within 24 hours against a 90% target, with 5 orders waiting now.",
+    action: "Open orders",
+  },
+  {
+    id: "readers",
+    tone: "info",
+    title: "2 POS readers haven't checked in",
+    body: "Reader S1 at the SoHo counter and S2 at the weekend pop-up, offline since 7:42 AM.",
+    action: "Check devices",
+  },
+  {
+    id: "giftcards",
+    tone: "info",
+    title: "Gift card checkout is in review",
+    body: "Your payments provider is checking the new gift card flow. Usually 1–3 business days; card payments are not affected.",
+    action: "View review",
+  },
+  {
+    id: "staff",
+    tone: "info",
+    title: "3 staff accounts have no 2-step login",
+    body: "Jonas, Mira and the shared pop-up login can still refund orders without a second step.",
+    action: "Send reminder",
+  },
+];
+
+export type ChannelKind = "Online" | "Retail" | "Marketplace" | "Social";
+export type ChannelRow = {
+  name: string;
+  kind: ChannelKind;
+  staff: number;
+  toShip: number;
+  oldest: string;
+  avgShip: string;
+  returns: number;
+  onTime: number;
+};
+export const ONTIME_TARGET = 90;
+export const channels: ChannelRow[] = [
+  {
+    name: "Brooklyn pickup",
+    kind: "Retail",
+    staff: 4,
+    toShip: 5,
+    oldest: "1:32",
+    avgShip: "0:34",
+    returns: 6.8,
+    onTime: 78.2,
+  },
+  {
+    name: "Online store",
+    kind: "Online",
+    staff: 6,
+    toShip: 6,
+    oldest: "0:48",
+    avgShip: "0:22",
+    returns: 3.1,
+    onTime: 96.4,
+  },
+  {
+    name: "Mobile app",
+    kind: "Online",
+    staff: 6,
+    toShip: 3,
+    oldest: "0:31",
+    avgShip: "0:19",
+    returns: 2.4,
+    onTime: 97.9,
+  },
+  {
+    name: "SoHo store",
+    kind: "Retail",
+    staff: 3,
+    toShip: 2,
+    oldest: "0:52",
+    avgShip: "0:27",
+    returns: 4.2,
+    onTime: 93.1,
+  },
+  {
+    name: "Home marketplace",
+    kind: "Marketplace",
+    staff: 2,
+    toShip: 3,
+    oldest: "1:05",
+    avgShip: "0:31",
+    returns: 7.9,
+    onTime: 91.2,
+  },
+  {
+    name: "Instagram shop",
+    kind: "Social",
+    staff: 1,
+    toShip: 1,
+    oldest: "0:14",
+    avgShip: "0:24",
+    returns: 3.6,
+    onTime: 94.0,
+  },
+];
+
+/* ================= Catalogue ================= */
+
+export type Category = "Bedding" | "Bath" | "Kitchen" | "Living" | "Lighting";
+export type Product = {
+  sku: string;
+  name: string;
+  variant: string;
+  category: Category;
+  price: number;
+  stock: number;
+  /** stock level that counts as healthy, used for the stock meter */
+  par: number;
+  sold30: number;
+  active: boolean;
+  /** colourway swatch used in place of a photo — swap for your product images */
+  swatch: [string, string];
+};
+
+export const products: Product[] = [
+  {
+    sku: "BD-101",
+    name: "Linen duvet set",
+    variant: "Queen · Oat",
+    category: "Bedding",
+    price: 189,
+    stock: 6,
+    par: 80,
+    sold30: 412,
+    active: true,
+    swatch: ["#d9cbb4", "#efe6d6"],
+  },
+  {
+    sku: "BD-102",
+    name: "Percale sheet set",
+    variant: "King · Chalk",
+    category: "Bedding",
+    price: 214,
+    stock: 54,
+    par: 60,
+    sold30: 188,
+    active: true,
+    swatch: ["#e9e6df", "#f7f5f0"],
+  },
+  {
+    sku: "BD-118",
+    name: "Wool throw",
+    variant: "Moss",
+    category: "Living",
+    price: 98,
+    stock: 72,
+    par: 70,
+    sold30: 152,
+    active: true,
+    swatch: ["#7f8a63", "#b2b98f"],
+  },
+  {
+    sku: "BA-201",
+    name: "Waffle robe",
+    variant: "M · Clay",
+    category: "Bath",
+    price: 88,
+    stock: 0,
+    par: 40,
+    sold30: 96,
+    active: true,
+    swatch: ["#c58f6d", "#e2bba0"],
+  },
+  {
+    sku: "BA-207",
+    name: "Bath towel bundle",
+    variant: "Set of 4 · Sea",
+    category: "Bath",
+    price: 76,
+    stock: 118,
+    par: 90,
+    sold30: 141,
+    active: true,
+    swatch: ["#6f93a0", "#a9c3cb"],
+  },
+  {
+    sku: "KI-301",
+    name: "Stoneware mugs",
+    variant: "Set of 4 · Speckle",
+    category: "Kitchen",
+    price: 64,
+    stock: 21,
+    par: 100,
+    sold30: 141,
+    active: true,
+    swatch: ["#cfc6b8", "#ebe5da"],
+  },
+  {
+    sku: "KI-309",
+    name: "Walnut serving board",
+    variant: "Large",
+    category: "Kitchen",
+    price: 67.5,
+    stock: 33,
+    par: 30,
+    sold30: 58,
+    active: true,
+    swatch: ["#6b4a33", "#9c7457"],
+  },
+  {
+    sku: "KI-312",
+    name: "Linen napkins",
+    variant: "Set of 6 · Rust",
+    category: "Kitchen",
+    price: 42,
+    stock: 140,
+    par: 80,
+    sold30: 77,
+    active: false,
+    swatch: ["#b3593a", "#d98a68"],
+  },
+  {
+    sku: "LV-401",
+    name: "Oak side table",
+    variant: "Natural",
+    category: "Living",
+    price: 245.5,
+    stock: 12,
+    par: 20,
+    sold30: 58,
+    active: true,
+    swatch: ["#b89268", "#dcc09b"],
+  },
+  {
+    sku: "LV-404",
+    name: "Ceramic vase",
+    variant: "Tall · Bone",
+    category: "Living",
+    price: 72,
+    stock: 46,
+    par: 40,
+    sold30: 63,
+    active: true,
+    swatch: ["#e3dccd", "#f4efe4"],
+  },
+  {
+    sku: "LI-501",
+    name: "Rattan pendant lamp",
+    variant: "Ø 45 cm",
+    category: "Lighting",
+    price: 159,
+    stock: 9,
+    par: 25,
+    sold30: 44,
+    active: true,
+    swatch: ["#b7925a", "#dbc08d"],
+  },
+  {
+    sku: "LI-506",
+    name: "Candle trio",
+    variant: "Fig · Cedar · Smoke",
+    category: "Lighting",
+    price: 48,
+    stock: 0,
+    par: 60,
+    sold30: 120,
+    active: false,
+    swatch: ["#4b4a46", "#7d7b74"],
+  },
+];
+
+export const stockState = (p: Product) =>
+  p.stock === 0 ? "Sold out" : p.stock < p.par * 0.3 ? "Low" : "In stock";
+
+/* ================= Orders ================= */
+
+export type PayState = "Paid" | "Unpaid" | "Refunded";
+export type FulfilState = "Fulfilled" | "Unfulfilled" | "Returned";
+export type FullOrder = {
+  id: string;
+  date: string;
+  minutesAgo: number;
+  customer: string;
+  email: string;
+  city: string;
+  channel: ChannelKind;
+  items: { sku: string; qty: number }[];
+  total: number;
+  payment: PayState;
+  fulfilment: FulfilState;
+};
+
+const FIRST = [
+  "Noah",
+  "Priya",
+  "Lucas",
+  "Emma",
+  "Kenji",
+  "Sofia",
+  "Hannah",
+  "Mateo",
+  "Chloé",
+  "Daniel",
+  "Isla",
+  "Omar",
+  "Freya",
+  "Arjun",
+  "Lena",
+  "Theo",
+  "Maya",
+  "Jonas",
+  "Zara",
+  "Felix",
+  "Nora",
+  "Ravi",
+  "Elsa",
+  "Leo",
+];
+const LAST = [
+  "Bennett",
+  "Raman",
+  "Moreau",
+  "Clarke",
+  "Watanabe",
+  "Alvarez",
+  "Okafor",
+  "Rossi",
+  "Martin",
+  "Kim",
+  "Thompson",
+  "Haddad",
+  "Nilsson",
+  "Mehta",
+  "Fischer",
+  "Wright",
+  "Cohen",
+  "Berg",
+];
+const CITIES = [
+  "Brooklyn, NY",
+  "Austin, TX",
+  "Portland, OR",
+  "Chicago, IL",
+  "Toronto, ON",
+  "Seattle, WA",
+  "Denver, CO",
+  "Boston, MA",
+  "Oakland, CA",
+  "Miami, FL",
+];
+const KINDS: ChannelKind[] = [
+  "Online",
+  "Online",
+  "Online",
+  "Retail",
+  "Marketplace",
+  "Social",
+];
+
+export const orders: FullOrder[] = (() => {
+  const r = seeded(42);
+  const pick = <T>(a: T[]) => a[Math.floor(r() * a.length)];
+  let minutes = 2;
+  return Array.from({ length: 48 }, (_, i) => {
+    minutes += Math.floor(4 + r() * 38);
+    const first = pick(FIRST);
+    const last = pick(LAST);
+    const lines = 1 + Math.floor(r() * 3);
+    const items = Array.from({ length: lines }, () => ({
+      sku: pick(products).sku,
+      qty: 1 + Math.floor(r() * 2),
+    })).filter((it, j, arr) => arr.findIndex((x) => x.sku === it.sku) === j);
+    const total = items.reduce(
+      (a, it) => a + products.find((p) => p.sku === it.sku)!.price * it.qty,
+      0,
+    );
+    const roll = r();
+    const payment: PayState =
+      roll < 0.06 ? "Refunded" : roll < 0.13 ? "Unpaid" : "Paid";
+    const f = r();
+    const fulfilment: FulfilState =
+      payment === "Refunded"
+        ? "Returned"
+        : i < 9 || f < 0.25
+          ? "Unfulfilled"
+          : "Fulfilled";
+    const d = new Date(2026, 11, 14, 14, 30 - minutes);
+    return {
+      id: `#${4821 - i}`,
+      date:
+        d.toLocaleDateString("en-US", { month: "short", day: "numeric" }) +
+        ", " +
+        d.toLocaleTimeString("en-US", { hour: "numeric", minute: "2-digit" }),
+      minutesAgo: minutes,
+      customer: `${first} ${last}`,
+      email: `${first.toLowerCase().replace("é", "e")}.${last.toLowerCase()}@mail.com`,
+      city: pick(CITIES),
+      channel: pick(KINDS),
+      items,
+      total: Math.round(total * 100) / 100,
+      payment,
+      fulfilment,
+    };
+  });
+})();
+
+export const productBySku = (sku: string) =>
+  products.find((p) => p.sku === sku)!;
+
+/* ================= Customers ================= */
+
+export type Segment = "VIP" | "Loyal" | "New" | "At risk";
+export const segments: {
+  key: Segment;
+  count: number;
+  share: number;
+  note: string;
+  gradient: string;
+  delta: number;
+}[] = [
+  {
+    key: "VIP",
+    count: 412,
+    share: 6,
+    note: "Spent $1,000+ in the last year",
+    gradient: "linear-gradient(160deg,#23307a 0%,#3f52ad 55%,#8e9be0 100%)",
+    delta: 4.1,
+  },
+  {
+    key: "Loyal",
+    count: 1840,
+    share: 27,
+    note: "Three or more orders",
+    gradient: "linear-gradient(160deg,#b9820f 0%,#dea92f 55%,#f6d77f 100%)",
+    delta: 2.3,
+  },
+  {
+    key: "New",
+    count: 2961,
+    share: 43,
+    note: "First order in the last 90 days",
+    gradient: "linear-gradient(160deg,#3e5a40 0%,#6a8868 55%,#a9c0a2 100%)",
+    delta: 12.8,
+  },
+  {
+    key: "At risk",
+    count: 1664,
+    share: 24,
+    note: "No order for 6 months",
+    gradient: "linear-gradient(160deg,#9b2f22 0%,#c9533d 55%,#eb9b84 100%)",
+    delta: -5.4,
+  },
+];
+
+export type Customer = {
+  name: string;
+  email: string;
+  city: string;
+  segment: Segment;
+  orders: number;
+  spent: number;
+  lastOrder: string;
+  since: string;
+  tags: string[];
+  /** monthly spend over the last 12 months */
+  monthly: number[];
+};
+
+export const customers: Customer[] = (() => {
+  const r = seeded(77);
+  const segs: Segment[] = ["VIP", "Loyal", "Loyal", "New", "New", "At risk"];
+  const tagPool = [
+    "Newsletter",
+    "Wholesale",
+    "Gift buyer",
+    "Bedding fan",
+    "Reviewer",
+    "SMS",
+    "Pop-up visitor",
+  ];
+  return Array.from({ length: 16 }, (_, i) => {
+    const seg = segs[Math.floor(r() * segs.length)];
+    const ord =
+      seg === "VIP"
+        ? 9 + Math.floor(r() * 14)
+        : seg === "Loyal"
+          ? 3 + Math.floor(r() * 6)
+          : seg === "New"
+            ? 1
+            : 2 + Math.floor(r() * 3);
+    const avg = 70 + r() * 90;
+    const monthly = Array.from({ length: 12 }, (_, m) => {
+      const fade =
+        seg === "At risk"
+          ? m < 6
+            ? 1
+            : 0
+          : seg === "New"
+            ? m > 9
+              ? 1
+              : 0
+            : 1;
+      return r() < (ord / 14 + 0.15) * fade ? Math.round(avg * (0.6 + r())) : 0;
+    });
+    const first = FIRST[(i * 7) % FIRST.length];
+    const last = LAST[(i * 5) % LAST.length];
+    return {
+      name: `${first} ${last}`,
+      email: `${first.toLowerCase().replace("é", "e")}@${last.toLowerCase()}.co`,
+      city: CITIES[i % CITIES.length],
+      segment: seg,
+      orders: ord,
+      spent: Math.round(ord * avg),
+      lastOrder:
+        seg === "At risk"
+          ? `${6 + Math.floor(r() * 5)} months ago`
+          : `${1 + Math.floor(r() * 20)} days ago`,
+      since: `${["Mar", "Jun", "Sep", "Jan", "Oct"][i % 5]} ${seg === "New" ? 2026 : 2022 + (i % 4)}`,
+      tags: tagPool.filter(() => r() < 0.3).slice(0, 3),
+      monthly,
+    };
+  }).sort((a, b) => b.spent - a.spent);
+})();
+
+/* ================= Fulfilment ================= */
+
+export type Stage = "pick" | "pack" | "ready" | "shipped";
+export const stages: { key: Stage; label: string; hint: string }[] = [
+  { key: "pick", label: "To pick", hint: "Paid, waiting on the shelf" },
+  { key: "pack", label: "Packing", hint: "On the bench" },
+  { key: "ready", label: "Ready to ship", hint: "Label printed" },
+  { key: "shipped", label: "Picked up", hint: "With the carrier" },
+];
+export const CARRIER_PICKUP = {
+  carrier: "Parcel courier",
+  time: "17:00",
+  dock: "Dock B",
+};
+
+/* ================= Analytics ================= */
+
+export const revenueDaily = (() => {
+  const r = seeded(9);
+  return Array.from({ length: 30 }, (_, i) => {
+    const t = i / 29;
+    const weekend = [5, 6].includes((i + 1) % 7) ? 1.18 : 1;
+    return Math.round(
+      (7200 + t * 3600 + Math.sin(i * 0.7) * 900 + r() * 1400) * weekend,
+    );
+  });
+})();
+export const revenuePrev = (() => {
+  const r = seeded(19);
+  return Array.from({ length: 30 }, (_, i) =>
+    Math.round(
+      6600 + (i / 29) * 1800 + Math.sin(i * 0.6 + 1) * 800 + r() * 1200,
+    ),
+  );
+})();
+
+export const funnel = [
+  { step: "Store visits", value: 184_220 },
+  { step: "Viewed a product", value: 96_410 },
+  { step: "Added to cart", value: 21_870 },
+  { step: "Reached checkout", value: 11_342 },
+  { step: "Placed an order", value: 6_651 },
+];
+
+export const channelMix = [
+  { name: "Online store", share: 46, color: "#121316" },
+  { name: "Mobile app", share: 21, color: "#8b8fd8" },
+  { name: "Retail", share: 18, color: "#ec8a3e" },
+  { name: "Marketplace", share: 10, color: "#5fbfa9" },
+  { name: "Social", share: 5, color: "#ec7f9b" },
+];
+
+/** orders by weekday × hour (7 × 24) */
+export const hourly = (() => {
+  const r = seeded(5);
+  return Array.from({ length: 7 }, (_, d) =>
+    Array.from({ length: 24 }, (_, h) => {
+      const day =
+        Math.exp(-((h - 13) ** 2) / 14) +
+        0.8 * Math.exp(-((h - 20.5) ** 2) / 5);
+      const wk = d >= 5 ? 1.25 : 1;
+      return Math.round((day * 38 + r() * 8) * wk * (h < 6 ? 0.25 : 1));
+    }),
+  );
+})();
+
+/* ================= Settings ================= */
+
+export const team = [
+  {
+    name: "Ava Lindqvist",
+    email: "ava@marlowhome.co",
+    role: "Owner",
+    twoStep: true,
+  },
+  {
+    name: "Jonas Berg",
+    email: "jonas@marlowhome.co",
+    role: "Admin",
+    twoStep: false,
+  },
+  {
+    name: "Mira Haddad",
+    email: "mira@marlowhome.co",
+    role: "Staff",
+    twoStep: false,
+  },
+  {
+    name: "Theo Wright",
+    email: "theo@marlowhome.co",
+    role: "Staff",
+    twoStep: true,
+  },
+];
+
+/* ================= Store home: sales through the day ================= */
+
+/** Share of a day's sales in each hour (retail + online mix). */
+const HOUR_W = [
+  0.6, 0.4, 0.3, 0.2, 0.2, 0.3, 0.8, 1.6, 2.6, 3.6, 4.6, 5.4, 6.2, 6.4, 6.0,
+  5.6, 5.4, 5.6, 6.0, 6.6, 6.8, 5.6, 3.6, 1.8,
+];
+const W_TOTAL = HOUR_W.reduce((a, b) => a + b, 0);
+export const NOW_HOUR = 14.75; // 2:45 PM
+export const LAST_SUNDAY_TOTAL = 30660;
+export const TODAY_SO_FAR = 14216;
+
+const cumAt = (h: number) => {
+  let s = 0;
+  for (let i = 0; i < 24; i++) s += HOUR_W[i] * Math.max(0, Math.min(1, h - i));
+  return s / W_TOTAL;
+};
+
+/** Cumulative sales, one point per quarter hour. */
+export const salesCurve = (() => {
+  const r = seeded(14);
+  const pts: { h: number; last: number; today?: number }[] = [];
+  const ratio = TODAY_SO_FAR / (LAST_SUNDAY_TOTAL * cumAt(NOW_HOUR));
+  let wobble = 0;
+  for (let q = 0; q <= 96; q++) {
+    const h = q / 4;
+    wobble += (r() - 0.5) * 0.018;
+    const last = Math.round(LAST_SUNDAY_TOTAL * cumAt(h));
+    pts.push({
+      h,
+      last,
+      today:
+        h <= NOW_HOUR
+          ? Math.round(
+              last *
+                ratio *
+                (1 + wobble * Math.min(1, h / 6) * (1 - h / NOW_HOUR)),
+            )
+          : undefined,
+    });
+  }
+  return pts;
+})();
+export const projectedToday =
+  Math.round(TODAY_SO_FAR / cumAt(NOW_HOUR) / 10) * 10;
+
+/** Revenue headline for each range. */
+export const revenueByRange: Record<
+  HomeRange,
+  { value: string; words: string; versus: string }
+> = {
+  today: { value: "$14,216", words: "today", versus: "vs. last Sunday" },
+  "7d": { value: "$96,840", words: "this week", versus: "vs. the week before" },
+  "30d": { value: "$308,713", words: "in 30 days", versus: "vs. November" },
+  quarter: {
+    value: "$812,460",
+    words: "this quarter",
+    versus: "vs. last quarter",
+  },
+};
+
+/** The live ticker under the headline. */
+export const tickerEvents = [
+  { kind: "order", text: "#4821 · Isla Wright · Seattle", amount: "$531.00" },
+  {
+    kind: "review",
+    text: "★★★★★ Wool throw · “softer than the photos”",
+    amount: "",
+  },
+  {
+    kind: "order",
+    text: "#4820 · Freya Nilsson · Portland",
+    amount: "$348.00",
+  },
+  { kind: "stock", text: "Linen duvet set, Oat · 6 left", amount: "" },
+  { kind: "order", text: "#4819 · Zara Kim · SoHo counter", amount: "$196.00" },
+  {
+    kind: "return",
+    text: "Return received · Waffle robe · Brooklyn",
+    amount: "−$89.00",
+  },
+  {
+    kind: "order",
+    text: "#4818 · Priya Thompson · Seattle",
+    amount: "$196.00",
+  },
+  { kind: "signup", text: "New customer · Mateo Raman · Austin", amount: "" },
+  { kind: "order", text: "#4817 · Mateo Raman · Austin", amount: "$539.00" },
+] as const;
+````
+
+### `src/lib/format.ts`
+
+````ts
+export const money = (n: number, cents = true) =>
+  new Intl.NumberFormat("en-US", {
+    style: "currency",
+    currency: "USD",
+    minimumFractionDigits: cents ? 2 : 0,
+    maximumFractionDigits: cents ? 2 : 0,
+  }).format(n);
+
+export const num = (n: number) =>
+  new Intl.NumberFormat("en-US").format(Math.round(n));
+
+export const pct = (n: number) => `${n > 0 ? "+" : ""}${n.toFixed(1)}%`;
+
+/** Deterministic PRNG so server and client render the same fake data. */
+export function seeded(seed: number) {
+  let s = seed >>> 0;
+  return () => {
+    s = (s + 0x6d2b79f5) >>> 0;
+    let t = s;
+    t = Math.imul(t ^ (t >>> 15), t | 1);
+    t ^= t + Math.imul(t ^ (t >>> 7), t | 61);
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+export const cx = (...c: (string | false | null | undefined)[]) =>
+  c.filter(Boolean).join(" ");
+````
+
+### `src/lib/photos.tsx`
+
+````tsx
+import { PHOTOS } from "@/data/photos";
+
+/** A product photo and the studio colour at its left and right edges (used to fill wide frames). */
+export type Photo = { src: string; edge: [string, string] };
+
+/** The photo for a SKU, from public/photos/ (see `npm run photos`), or null for its swatch. */
+export const usePhoto = (sku: string): Photo | null => PHOTOS[sku] ?? null;
+````
+
+### `src/lib/tilt.tsx`
+
+````tsx
+"use client";
+
+import { useMotionValue, useSpring, useTransform } from "framer-motion";
+
+/**
+ * Soft 3D tilt toward the cursor plus a moving light glare.
+ * Spread `bind` on a motion element, put `<Glare />`-style span using `glare` inside it.
+ */
+export function useTilt(max = 7) {
+  const px = useMotionValue(0.5);
+  const py = useMotionValue(0.5);
+  const sx = useSpring(px, { stiffness: 220, damping: 22 });
+  const sy = useSpring(py, { stiffness: 220, damping: 22 });
+  const rotateY = useTransform(sx, [0, 1], [-max, max]);
+  const rotateX = useTransform(sy, [0, 1], [max, -max]);
+  const glare = useTransform(
+    [sx, sy],
+    ([x, y]: number[]) =>
+      `radial-gradient(420px circle at ${x * 100}% ${y * 100}%, rgba(255,255,255,.32), transparent 45%)`,
+  );
+
+  const bind = {
+    style: { rotateX, rotateY, transformPerspective: 900 },
+    onPointerMove: (e: React.PointerEvent<HTMLElement>) => {
+      if (e.pointerType !== "mouse") return;
+      const r = e.currentTarget.getBoundingClientRect();
+      px.set((e.clientX - r.left) / r.width);
+      py.set((e.clientY - r.top) / r.height);
+    },
+    onPointerLeave: () => {
+      px.set(0.5);
+      py.set(0.5);
+    },
+  };
+  return { bind, glare };
+}
+````
+
+### `src/components/dotmatrix.tsx`
+
+````tsx
+"use client";
+
+import { useInView } from "framer-motion";
+import { useRef } from "react";
+
+/* 5×7 stitch font. "1" = one cross-stitch. Narrow glyphs have shorter rows. */
+const FONT: Record<string, string[]> = {
+  "0": ["01110", "10001", "10011", "10101", "11001", "10001", "01110"],
+  "1": ["00100", "01100", "00100", "00100", "00100", "00100", "01110"],
+  "2": ["01110", "10001", "00001", "00010", "00100", "01000", "11111"],
+  "3": ["11110", "00001", "00001", "01110", "00001", "00001", "11110"],
+  "4": ["00010", "00110", "01010", "10010", "11111", "00010", "00010"],
+  "5": ["11111", "10000", "11110", "00001", "00001", "10001", "01110"],
+  "6": ["00110", "01000", "10000", "11110", "10001", "10001", "01110"],
+  "7": ["11111", "00001", "00010", "00100", "01000", "01000", "01000"],
+  "8": ["01110", "10001", "10001", "01110", "10001", "10001", "01110"],
+  "9": ["01110", "10001", "10001", "01111", "00001", "00010", "01100"],
+  ".": ["0", "0", "0", "0", "0", "0", "1"],
+  ",": ["00", "00", "00", "00", "00", "01", "10"],
+  ":": ["0", "0", "1", "0", "1", "0", "0"],
+  "%": ["11001", "11010", "00010", "00100", "01000", "01011", "10011"],
+  d: ["00001", "00001", "01101", "10011", "10001", "10011", "01101"],
+  h: ["10000", "10000", "10110", "11001", "10001", "10001", "10001"],
+  k: ["10000", "10000", "10010", "10100", "11000", "10100", "10010"],
+  $: ["00100", "01111", "10100", "01110", "00101", "11110", "00100"],
+  " ": ["00", "00", "00", "00", "00", "00", "00"],
+  "#": ["01010", "01010", "11111", "01010", "11111", "01010", "01010"],
+  "-": ["000", "000", "000", "111", "000", "000", "000"],
+};
+
+/**
+ * A number sewn in cross-stitch. Each stitch is an X; when the number first
+ * scrolls into view or changes, the stitches are sewn in left to right.
+ * The component name is kept so every page can use it the same way.
+ */
+export function DotMatrix({
+  text,
+  dot = 3.1,
+  pitch = 7,
+  className,
+  scramble = true,
+}: {
+  text: string;
+  dot?: number;
+  pitch?: number;
+  className?: string;
+  /** false for values that tick every second (clocks): no sewing animation */
+  scramble?: boolean;
+}) {
+  const ref = useRef<SVGSVGElement>(null);
+  const inView = useInView(ref, { once: true });
+
+  let x = 0;
+  const cells: { cx: number; cy: number }[] = [];
+  for (const ch of text) {
+    const g = FONT[ch] ?? FONT[" "];
+    const w = g[0].length;
+    g.forEach((row, r) =>
+      [...row].forEach((bit, c) => {
+        if (bit === "1")
+          cells.push({
+            cx: +((x + c) * pitch + pitch / 2).toFixed(2),
+            cy: +(r * pitch + pitch / 2).toFixed(2),
+          });
+      }),
+    );
+    x += w + 1;
+  }
+  const width = +Math.max(0, (x - 1) * pitch).toFixed(2);
+  const height = +(7 * pitch).toFixed(2);
+  const r = +(dot * 0.92).toFixed(2);
+  const sw = +Math.max(1.1, dot * 0.62).toFixed(2);
+
+  return (
+    <svg
+      key={scramble ? text : undefined}
+      ref={ref}
+      width={width}
+      height={height}
+      viewBox={`0 0 ${width} ${height}`}
+      className={className}
+      role="img"
+      aria-label={text}
+      data-sew={scramble ? (inView ? "go" : "wait") : undefined}
+    >
+      {cells.map((c, i) => (
+        <g
+          key={i}
+          stroke="currentColor"
+          strokeWidth={sw}
+          strokeLinecap="round"
+          className={scramble ? "stitch" : undefined}
+          style={
+            scramble
+              ? ({
+                  "--d": `${Math.round(c.cx * 2.2 + c.cy * 0.6)}ms`,
+                } as React.CSSProperties)
+              : undefined
+          }
+        >
+          <line
+            x1={+(c.cx - r).toFixed(2)}
+            y1={+(c.cy - r).toFixed(2)}
+            x2={+(c.cx + r).toFixed(2)}
+            y2={+(c.cy + r).toFixed(2)}
+            pathLength={1}
+          />
+          <line
+            x1={+(c.cx + r).toFixed(2)}
+            y1={+(c.cy - r).toFixed(2)}
+            x2={+(c.cx - r).toFixed(2)}
+            y2={+(c.cy + r).toFixed(2)}
+            pathLength={1}
+          />
+        </g>
+      ))}
+    </svg>
+  );
+}
+````
+
+### `src/components/glyphs.tsx`
+
+````tsx
+/* Small white thread drawings in the middle of each metric tile: a sewing-box set
+   (needle, weave, knit, spool, button, gingham) to match a linen-and-home store.
+   All motion is CSS / SMIL so they keep running without React re-renders. */
+
+const S = {
+  fill: "none",
+  stroke: "currentColor",
+  strokeWidth: 1.5,
+  strokeLinecap: "round" as const,
+  strokeLinejoin: "round" as const,
+};
+
+/** Orders: a needle pulling a running stitch along a wave. */
+export function Needle() {
+  const path = "M8 44 C 30 16, 52 16, 70 36 S 110 58, 132 28";
+  return (
+    <svg viewBox="0 0 140 72" className="h-[72px] w-[140px]">
+      <path d={path} {...S} strokeOpacity={0.25} />
+      <path d={path} {...S} strokeWidth={2.2} className="thread-run" />
+      <g>
+        <animateMotion
+          dur="5s"
+          repeatCount="indefinite"
+          rotate="auto"
+          path={path}
+        />
+        <path d="M-2 0 H16" {...S} strokeWidth={2.2} />
+        <ellipse cx="-4.5" cy="0" rx="3.2" ry="1.8" {...S} />
+      </g>
+    </svg>
+  );
+}
+
+/** Conversion: warp threads with weft rows being woven in, row by row. */
+export function Weave() {
+  const warp = [34, 48, 62, 76, 90, 104];
+  const rows = [16, 28, 40, 52];
+  return (
+    <svg viewBox="0 0 140 72" className="h-[72px] w-[140px]">
+      {warp.map((x) => (
+        <line
+          key={x}
+          x1={x}
+          x2={x}
+          y1="6"
+          y2="64"
+          {...S}
+          strokeOpacity={0.45}
+        />
+      ))}
+      {rows.map((y, i) => {
+        const d =
+          warp
+            .map(
+              (x, j) =>
+                `${j === 0 ? "M" : "L"}${x - 7} ${y + ((i + j) % 2 ? 3 : -3)}`,
+            )
+            .join(" ") + ` L${111} ${y}`;
+        return (
+          <path
+            key={y}
+            d={d}
+            {...S}
+            strokeWidth={2}
+            className="arc-draw"
+            style={{ animationDelay: `${i * 0.35}s` }}
+          />
+        );
+      })}
+    </svg>
+  );
+}
+
+/** Returns: a row of knit stitches drifting sideways, one loop pulled loose. */
+export function Knit() {
+  const loops = Array.from({ length: 9 }, (_, i) => -30 + i * 24);
+  return (
+    <svg viewBox="0 0 140 72" className="h-[72px] w-[140px] overflow-hidden">
+      <g className="wave-scroll">
+        {loops.map((x) => (
+          <g key={x}>
+            <path
+              d={`M${x} 18 L${x + 12} 40 L${x + 24} 18`}
+              {...S}
+              strokeWidth={2}
+            />
+            <path
+              d={`M${x} 34 L${x + 12} 56 L${x + 24} 34`}
+              {...S}
+              strokeOpacity={0.5}
+            />
+          </g>
+        ))}
+      </g>
+      <path d="M94 40 C 98 52, 112 60, 126 54" {...S} strokeDasharray="2 4" />
+      <circle cx="126" cy="54" r="2.4" fill="currentColor" />
+    </svg>
+  );
+}
+
+/** Time to ship: a spool winding thread on, the loose end feeding in. */
+export function Spool() {
+  return (
+    <svg viewBox="0 0 140 72" className="h-[72px] w-[140px]">
+      <defs>
+        <clipPath id="spool-body">
+          <rect x="54" y="14" width="32" height="44" />
+        </clipPath>
+      </defs>
+      <rect x="50" y="8" width="40" height="6" rx="3" {...S} />
+      <rect x="50" y="58" width="40" height="6" rx="3" {...S} />
+      <g clipPath="url(#spool-body)">
+        <g className="spool-wind">
+          {Array.from({ length: 10 }, (_, i) => (
+            <line
+              key={i}
+              x1="54"
+              x2="86"
+              y1={14 + i * 6}
+              y2={17 + i * 6}
+              {...S}
+              strokeWidth={1.8}
+            />
+          ))}
+        </g>
+      </g>
+      <path d="M86 30 C 104 30, 108 48, 132 46" {...S} className="thread-run" />
+      <path d="M8 46 H40" {...S} strokeDasharray="1 5" />
+    </svg>
+  );
+}
+
+/** Repeat customers: a four-hole button being sewn on, slowly turning. */
+export function Button() {
+  return (
+    <svg viewBox="0 0 140 72" className="h-[72px] w-[140px]">
+      <g className="spin-slow">
+        <circle cx="70" cy="36" r="27" {...S} />
+        <circle cx="70" cy="36" r="21" {...S} strokeOpacity={0.4} />
+        {[
+          [62, 28],
+          [78, 28],
+          [62, 44],
+          [78, 44],
+        ].map(([x, y]) => (
+          <circle key={`${x}${y}`} cx={x} cy={y} r="3" {...S} />
+        ))}
+        <path
+          d="M62 28 L78 44 M78 28 L62 44"
+          {...S}
+          strokeWidth={2.2}
+          className="arc-draw"
+        />
+      </g>
+      <circle cx="16" cy="36" r="2" fill="currentColor" />
+      <circle cx="124" cy="36" r="2" fill="currentColor" />
+    </svg>
+  );
+}
+
+/** Rating: a gingham check whose squares breathe in a diagonal wave. */
+export function Gingham() {
+  const cells = [];
+  for (let r = 0; r < 4; r++)
+    for (let c = 0; c < 8; c++) {
+      if ((r + c) % 2) continue;
+      cells.push({ x: 22 + c * 12, y: 12 + r * 12, delay: (r + c) * 0.18 });
+    }
+  return (
+    <svg viewBox="0 0 140 72" className="h-[72px] w-[140px]">
+      {cells.map((s) => (
+        <rect
+          key={`${s.x}-${s.y}`}
+          x={s.x}
+          y={s.y}
+          width="12"
+          height="12"
+          fill="currentColor"
+          className="check-pulse"
+          style={{ animationDelay: `${s.delay}s` }}
+        />
+      ))}
+      <rect x="22" y="12" width="96" height="48" {...S} />
+    </svg>
+  );
+}
+````
+
+### `src/components/kit.tsx`
+
+````tsx
+"use client";
+
+import { AnimatePresence, motion } from "framer-motion";
+import { useSyncExternalStore } from "react";
+import { createPortal } from "react-dom";
+import { cx } from "@/lib/format";
+
+export const EASE = [0.16, 1, 0.3, 1] as const;
+export const rise = {
+  hidden: { opacity: 0, y: 18 },
+  show: (i: number) => ({
+    opacity: 1,
+    y: 0,
+    transition: { delay: 0.06 * i, duration: 0.7, ease: EASE },
+  }),
+};
+
+/** Section heading, one weight: "Shipping by channel". */
+export function Heading({
+  strong,
+  light,
+  className,
+}: {
+  strong: string;
+  light: string;
+  className?: string;
+}) {
+  return (
+    <h2 className={cx("tracking-[-0.02em]", className)}>
+      <span className="font-semibold">
+        {strong} {light}
+      </span>
+    </h2>
+  );
+}
+
+export function Mono({
+  children,
+  className,
+}: {
+  children: React.ReactNode;
+  className?: string;
+}) {
+  return (
+    <span
+      className={cx(
+        "font-mono text-[11.5px] uppercase tracking-[0.14em] text-ink-2",
+        className,
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+
+export function PageHeader({
+  eyebrow,
+  strong,
+  light,
+  sub,
+  children,
+}: {
+  eyebrow: string;
+  strong: string;
+  light: string;
+  sub: string;
+  children?: React.ReactNode;
+}) {
+  return (
+    <motion.div
+      variants={rise}
+      initial="hidden"
+      animate="show"
+      custom={0}
+      className="flex flex-wrap items-end gap-x-6 gap-y-5"
+    >
+      <div className="mr-auto">
+        <p className="text-[14px] text-ink-3">{eyebrow}</p>
+        <h1 className="mt-1 text-[38px] font-semibold leading-[1.05] tracking-[-0.035em] md:text-[46px]">
+          {strong} {light}
+        </h1>
+        <p className="mt-2 text-[14.5px] text-ink-2">{sub}</p>
+      </div>
+      {children && (
+        <div className="flex max-w-full flex-wrap items-center gap-3">
+          {children}
+        </div>
+      )}
+    </motion.div>
+  );
+}
+
+/** Segmented control with a sliding indigo thumb. `id` must be unique per page. */
+export function Pills<T extends string>({
+  id,
+  options,
+  value,
+  onChange,
+  counts,
+  variant = "tray",
+}: {
+  id: string;
+  options: readonly T[] | { key: T; label: string }[];
+  value: T;
+  onChange: (v: T) => void;
+  counts?: Partial<Record<T, number>>;
+  variant?: "tray" | "chips";
+}) {
+  const opts = (options as (T | { key: T; label: string })[]).map((o) =>
+    typeof o === "string" ? { key: o, label: o } : o,
+  );
+  return (
+    <div
+      className={cx(
+        "no-scrollbar flex max-w-full gap-1 overflow-x-auto",
+        variant === "tray" &&
+          "rounded-xl border border-line bg-white/70 p-1 backdrop-blur",
+        variant === "chips" && "gap-2",
+      )}
+    >
+      {opts.map((o) => {
+        const on = value === o.key;
+        return (
+          <button
+            key={o.key}
+            onClick={() => onChange(o.key)}
+            className={cx(
+              "relative flex h-9 shrink-0 items-center gap-2 px-4 text-[13.5px] font-medium transition-colors",
+              variant === "tray" ? "rounded-lg" : "rounded-full",
+              variant === "tray"
+                ? on
+                  ? "text-indigo"
+                  : "text-ink-3 hover:text-ink"
+                : on
+                  ? "text-white"
+                  : "text-ink hover:text-ink-2",
+              variant === "chips" && !on && "border border-line bg-white/60",
+            )}
+          >
+            {on && (
+              <motion.span
+                layoutId={`pill-${id}`}
+                className={cx(
+                  "absolute inset-0",
+                  variant === "tray"
+                    ? "rounded-lg bg-indigo/10"
+                    : "rounded-full bg-indigo",
+                )}
+                transition={{ type: "spring", stiffness: 520, damping: 40 }}
+              />
+            )}
+            <span className="relative">{o.label}</span>
+            {counts?.[o.key] !== undefined && (
+              <span
+                className={cx(
+                  "relative rounded-full px-1.5 text-[11px] tabular",
+                  on
+                    ? variant === "tray"
+                      ? "bg-indigo text-white"
+                      : "bg-white/20 text-white"
+                    : "bg-line-2 text-ink-2",
+                )}
+              >
+                {counts[o.key]}
+              </span>
+            )}
+          </button>
+        );
+      })}
+    </div>
+  );
+}
+
+export function Card({
+  children,
+  className,
+  delay = 0,
+  inView = false,
+  dark = false,
+}: {
+  children: React.ReactNode;
+  className?: string;
+  delay?: number;
+  inView?: boolean;
+  /** black card with white text (hero numbers, live clocks) */
+  dark?: boolean;
+}) {
+  return (
+    <motion.section
+      variants={rise}
+      initial="hidden"
+      {...(inView
+        ? { whileInView: "show", viewport: { once: true, margin: "-60px" } }
+        : { animate: "show" })}
+      custom={delay}
+      onPointerMove={spotlight}
+      className={cx(
+        "spot relative rounded-[26px] p-6",
+        dark
+          ? "bg-[#14172b] text-white shadow-[0_24px_50px_-28px_rgba(20,23,43,.8)]"
+          : "bg-white/85 shadow-[0_1px_0_rgba(255,255,255,.9)_inset] backdrop-blur",
+        className,
+      )}
+    >
+      {children}
+    </motion.section>
+  );
+}
+
+/** Feeds the cursor position to the .spot edge-light in globals.css. */
+export function spotlight(e: React.PointerEvent<HTMLElement>) {
+  const r = e.currentTarget.getBoundingClientRect();
+  e.currentTarget.style.setProperty("--mx", `${e.clientX - r.left}px`);
+  e.currentTarget.style.setProperty("--my", `${e.clientY - r.top}px`);
+}
+
+const HUES = [12, 28, 160, 210, 255, 290, 330];
+export function Avatar({
+  name,
+  size = 36,
+  className,
+}: {
+  name: string;
+  size?: number;
+  className?: string;
+}) {
+  const initials = name
+    .split(" ")
+    .map((p) => p[0])
+    .join("")
+    .slice(0, 2);
+  const h =
+    HUES[[...name].reduce((a, c) => a + c.charCodeAt(0), 0) % HUES.length];
+  return (
+    <span
+      className={cx(
+        "grid shrink-0 place-items-center rounded-full font-semibold",
+        className,
+      )}
+      style={{
+        width: size,
+        height: size,
+        fontSize: size * 0.34,
+        background: `hsl(${h} 75% 78%)`,
+        color: `hsl(${h} 45% 22%)`,
+      }}
+    >
+      {initials}
+    </span>
+  );
+}
+
+export function Toggle({
+  on,
+  onChange,
+  label,
+}: {
+  on: boolean;
+  onChange: (v: boolean) => void;
+  label: string;
+}) {
+  return (
+    <button
+      role="switch"
+      aria-checked={on}
+      aria-label={label}
+      onClick={() => onChange(!on)}
+      className={cx(
+        "relative h-[26px] w-[46px] shrink-0 rounded-full transition-colors duration-300",
+        on ? "bg-ink" : "bg-line",
+      )}
+    >
+      <motion.span
+        layout
+        transition={{ type: "spring", stiffness: 600, damping: 34 }}
+        className={cx(
+          "absolute top-[3px] grid size-5 place-items-center rounded-full bg-white shadow",
+          on ? "right-[3px]" : "left-[3px]",
+        )}
+      >
+        <motion.span
+          animate={{ scale: on ? 1 : 0 }}
+          className="size-1.5 rounded-full bg-lime"
+        />
+      </motion.span>
+    </button>
+  );
+}
+
+/** A number that rolls up/down when it changes. */
+export function Rolling({
+  value,
+  className,
+}: {
+  value: number | string;
+  className?: string;
+}) {
+  return (
+    <span
+      className={cx("relative inline-flex overflow-hidden tabular", className)}
+    >
+      <AnimatePresence mode="popLayout" initial={false}>
+        <motion.span
+          key={value}
+          initial={{ y: "100%" }}
+          animate={{ y: 0 }}
+          exit={{ y: "-100%" }}
+          transition={{ duration: 0.4, ease: EASE }}
+        >
+          {value}
+        </motion.span>
+      </AnimatePresence>
+    </span>
+  );
+}
+
+const BADGE: Record<string, string> = {
+  Paid: "bg-lime text-ink",
+  Unpaid: "bg-amber/20 text-[#a35b10]",
+  Fulfilled: "bg-ink text-white",
+  Unfulfilled: "border border-line bg-white text-ink",
+  Refunded: "bg-line-2 text-ink-2",
+  Returned: "bg-alert-soft text-alert",
+  "In stock": "bg-go/15 text-go-ink",
+  Low: "bg-amber/20 text-[#a35b10]",
+  "Sold out": "bg-alert-soft text-alert",
+  Draft: "bg-line-2 text-ink-2",
+  "In review": "bg-amber/20 text-[#a35b10]",
+};
+export function Badge({ children }: { children: string }) {
+  return (
+    <span
+      className={cx(
+        "inline-flex h-6 shrink-0 items-center rounded-full px-2.5 text-[12px] font-semibold",
+        BADGE[children] ?? "bg-line-2",
+      )}
+    >
+      {children}
+    </span>
+  );
+}
+
+export function Button({
+  children,
+  dark,
+  className,
+  ...rest
+}: React.ButtonHTMLAttributes<HTMLButtonElement> & { dark?: boolean }) {
+  return (
+    <button
+      {...rest}
+      className={cx(
+        "inline-flex h-10 shrink-0 items-center justify-center gap-2 rounded-xl px-4 text-[13.5px] font-medium transition active:scale-[.97]",
+        dark
+          ? "bg-indigo text-white shadow-[0_12px_24px_-14px_rgba(44,58,140,.9)] hover:bg-indigo/90"
+          : "border border-line bg-white text-ink hover:border-ink/30",
+        className,
+      )}
+    >
+      {children}
+    </button>
+  );
+}
+
+/** Renders overlays (drawers, bars) on <body> so page transforms never trap them. */
+export function Portal({ children }: { children: React.ReactNode }) {
+  const mounted = useSyncExternalStore(
+    () => () => {},
+    () => true,
+    () => false,
+  );
+  return mounted ? createPortal(children, document.body) : null;
+}
+````
+
+### `src/components/overview.tsx`
+
+````tsx
+"use client";
+
+import { toast } from "@/components/toast";
+
+import { AnimatePresence, LayoutGroup, motion } from "framer-motion";
+import {
+  ArrowUpRight,
+  Check,
+  Info,
+  MoreHorizontal,
+  Plus,
+  TriangleAlert,
+} from "lucide-react";
+import { useEffect, useMemo, useState } from "react";
+import { DotMatrix } from "@/components/dotmatrix";
+import {
+  Button,
+  Gingham,
+  Knit,
+  Needle,
+  Spool,
+  Weave,
+} from "@/components/glyphs";
+import {
+  type ChannelKind,
+  type HomeRange,
+  type Tile,
+  ONTIME_TARGET,
+  attention as attentionSeed,
+  channels as channelSeed,
+  homeRanges,
+  store,
+  systemStatus,
+  tiles,
+  products,
+} from "@/data/store";
+import { cx } from "@/lib/format";
+import Link from "next/link";
+import { ProductArt } from "@/components/product-art";
+import { EASE, Mono, rise, spotlight } from "@/components/kit";
+import { useTilt } from "@/lib/tilt";
+
+/* ------------------------------ Header ------------------------------ */
+
+function Header({
+  range,
+  setRange,
+}: {
+  range: HomeRange;
+  setRange: (r: HomeRange) => void;
+}) {
+  return (
+    <motion.div
+      variants={rise}
+      initial="hidden"
+      animate="show"
+      custom={0}
+      className="flex flex-wrap items-end gap-x-6 gap-y-5"
+    >
+      <div className="mr-auto">
+        <p className="text-[14px] text-ink-3">Sunday, 14 December</p>
+        <h1 className="mt-1 text-[38px] font-semibold leading-[1.05] tracking-[-0.035em] md:text-[46px]">
+          Good afternoon, {store.owner.name.split(" ")[0]}
+        </h1>
+        <p className="mt-2 text-[14.5px] text-ink-2">{store.locations}</p>
+      </div>
+      <div className="flex max-w-full flex-wrap items-center gap-3">
+        <div className="no-scrollbar flex max-w-full overflow-x-auto rounded-xl border border-line bg-white/70 p-1 backdrop-blur">
+          {homeRanges.map((r) => (
+            <button
+              key={r.key}
+              onClick={() => setRange(r.key)}
+              className={cx(
+                "relative h-9 shrink-0 rounded-lg px-4 text-[13.5px] font-medium transition-colors",
+                range === r.key ? "text-indigo" : "text-ink-3 hover:text-ink",
+              )}
+            >
+              {range === r.key && (
+                <motion.span
+                  layoutId="range-pill"
+                  className="absolute inset-0 rounded-lg bg-indigo/10"
+                  transition={{ type: "spring", stiffness: 520, damping: 40 }}
+                />
+              )}
+              <span className="relative">{r.label}</span>
+            </button>
+          ))}
+        </div>
+        <button className="group flex h-11 items-center gap-2 rounded-xl bg-indigo px-5 text-[14px] font-medium text-white shadow-[0_12px_24px_-14px_rgba(44,58,140,.9)] transition active:scale-[.97]">
+          <Plus className="size-4 transition-transform duration-300 group-hover:rotate-90" />{" "}
+          Add product
+        </button>
+      </div>
+    </motion.div>
+  );
+}
+
+/* ------------------------------ Status strip ------------------------------ */
+
+function StatusStrip() {
+  const tone = {
+    ok: "bg-go",
+    warn: "bg-amber blink",
+    off: "border-[1.5px] border-white/40 bg-transparent",
+  };
+  return (
+    <motion.div
+      variants={rise}
+      initial="hidden"
+      animate="show"
+      custom={1}
+      className="no-scrollbar flex items-stretch overflow-x-auto rounded-2xl bg-[#14172b] px-2 py-3 text-white shadow-[0_20px_40px_-28px_rgba(20,23,43,.9)]"
+    >
+      <div className="flex shrink-0 flex-col justify-center border-r border-white/10 px-5">
+        <span className="text-[12px] text-white/50">Connections</span>
+        <span className="mt-1 flex items-center gap-2 text-[13.5px] font-medium">
+          <span className="pulse size-2 rounded-full bg-go text-go" /> Live
+        </span>
+      </div>
+      {systemStatus.map((s, i) => (
+        <motion.div
+          key={s.name}
+          initial={{ opacity: 0, x: 10 }}
+          animate={{ opacity: 1, x: 0 }}
+          transition={{ delay: 0.35 + i * 0.06, duration: 0.5, ease: EASE }}
+          className="flex shrink-0 items-start gap-2.5 px-5"
+        >
+          <span
+            className={cx(
+              "mt-[5px] size-2.5 shrink-0 rounded-full",
+              tone[s.tone],
+            )}
+          />
+          <span className="leading-tight">
+            <span className="block text-[14px] font-semibold">{s.name}</span>
+            <span className="block text-[12.5px] text-white/50">
+              {s.detail}
+            </span>
+          </span>
+        </motion.div>
+      ))}
+    </motion.div>
+  );
+}
+
+/* ------------------------------ Metric tiles ------------------------------ */
+
+const GLYPH: Record<Tile["key"], () => React.ReactElement> = {
+  orders: Needle,
+  conversion: Weave,
+  returns: Knit,
+  ship: Spool,
+  repeat: Button,
+  rating: Gingham,
+};
+
+function MetricTile({
+  t,
+  range,
+  index,
+  wide = false,
+}: {
+  t: Tile;
+  range: HomeRange;
+  index: number;
+  wide?: boolean;
+}) {
+  const Glyph = GLYPH[t.key];
+  const d = t.delta[range];
+  const good = t.lowerIsBetter ? d < 0 : d > 0;
+  const { bind, glare } = useTilt();
+  return (
+    <motion.a
+      href="#"
+      {...bind}
+      variants={rise}
+      initial="hidden"
+      animate="show"
+      custom={index + 2}
+      whileHover={{ y: -5 }}
+      transition={{ type: "spring", stiffness: 300, damping: 24 }}
+      className={cx(
+        "group relative block h-[228px] overflow-hidden rounded-[20px] shadow-[0_18px_40px_-24px_rgba(60,40,20,.45)]",
+        wide && "sm:col-span-2",
+      )}
+    >
+      <div
+        className="tile-bg grain absolute inset-0 rounded-[20px]"
+        style={{ backgroundImage: t.gradient }}
+      />
+      <motion.span
+        aria-hidden
+        className="pointer-events-none absolute inset-0 rounded-[20px] opacity-0 mix-blend-overlay transition-opacity duration-300 group-hover:opacity-100"
+        style={{ background: glare }}
+      />
+      <div className="relative flex h-full flex-col p-5">
+        <div className="flex items-start justify-between">
+          <span className="whitespace-pre-line text-[17px] font-medium leading-[1.15] text-white">
+            {t.title}
+          </span>
+          <span className="grid size-8 place-items-center rounded-[10px] border border-white/25 text-white transition duration-500 group-hover:bg-white group-hover:text-ink">
+            <ArrowUpRight className="size-4" strokeWidth={1.8} />
+          </span>
+        </div>
+        <div
+          className={cx(
+            "flex flex-1 items-center justify-center text-white/90 transition-transform duration-700 group-hover:scale-110",
+            wide &&
+              "sm:absolute sm:right-8 sm:top-1/2 sm:-translate-y-1/2 sm:scale-[1.6] sm:group-hover:scale-[1.75]",
+          )}
+        >
+          <Glyph />
+        </div>
+        {wide && <div className="hidden flex-1 sm:block" />}
+        <div className="flex items-end gap-3">
+          <DotMatrix
+            text={t.values[range]}
+            className="shrink-0 text-white"
+            dot={t.values[range].length > 5 ? 1.95 : 2.3}
+            pitch={t.values[range].length > 5 ? 4.4 : 5.2}
+          />
+          <motion.span
+            key={`${range}-${t.key}`}
+            initial={{ opacity: 0, scale: 0.8 }}
+            animate={{ opacity: 1, scale: 1 }}
+            transition={{
+              delay: 0.45,
+              type: "spring",
+              stiffness: 400,
+              damping: 22,
+            }}
+            className={cx(
+              "mb-1 rounded-md bg-white/20 px-1.5 py-0.5 text-[12px] font-semibold tabular text-white backdrop-blur-sm",
+              !good && "bg-black/25",
+            )}
+          >
+            {d > 0 ? "+" : ""}
+            {d.toFixed(1)}%
+          </motion.span>
+        </div>
+        <p className="mt-1.5 line-clamp-2 min-h-[2.6em] text-[13px] leading-[1.3] text-white/75">
+          {t.note}
+        </p>
+      </div>
+    </motion.a>
+  );
+}
+
+/* ------------------------------ Needs attention ------------------------------ */
+
+function NeedsAttention() {
+  const [items, setItems] = useState(attentionSeed);
+  const [leaving, setLeaving] = useState<string | null>(null);
+
+  const resolve = (id: string) => {
+    const a = attentionSeed.find((x) => x.id === id);
+    if (a) toast(`${a.action} · done`, a.title);
+    setLeaving(id);
+    setTimeout(() => {
+      setItems((list) => list.filter((i) => i.id !== id));
+      setLeaving(null);
+    }, 420);
+  };
+
+  return (
+    <motion.section
+      variants={rise}
+      initial="hidden"
+      animate="show"
+      custom={3}
+      onPointerMove={spotlight}
+      className="spot relative rounded-[30px] bg-card/90 p-6 shadow-[0_1px_0_rgba(255,255,255,.9)_inset] backdrop-blur"
+    >
+      <div className="flex items-center justify-between">
+        <h2 className="text-[20px] font-semibold tracking-[-0.02em]">
+          To do today
+        </h2>
+        <motion.span
+          key={items.length}
+          initial={{ scale: 0.6 }}
+          animate={{ scale: 1 }}
+          transition={{ type: "spring", stiffness: 500, damping: 18 }}
+          className="grid size-6 place-items-center rounded-md bg-indigo text-[11.5px] font-semibold text-white tabular"
+        >
+          {items.length}
+        </motion.span>
+      </div>
+      <p className="mt-1 text-[13px] text-ink-3">
+        What only reaches you by email today, or not at all
+      </p>
+
+      <LayoutGroup>
+        <ul className="mt-5 flex flex-col">
+          <AnimatePresence initial={false}>
+            {items.map((a) => (
+              <motion.li
+                key={a.id}
+                layout
+                exit={{
+                  opacity: 0,
+                  height: 0,
+                  marginTop: 0,
+                  paddingTop: 0,
+                  paddingBottom: 0,
+                }}
+                transition={{ duration: 0.45, ease: EASE }}
+                className="overflow-hidden border-b border-line-2 py-5 first:pt-1 last:border-0"
+              >
+                <motion.div
+                  animate={
+                    leaving === a.id
+                      ? { x: 30, opacity: 0 }
+                      : { x: 0, opacity: 1 }
+                  }
+                  transition={{ duration: 0.35, ease: EASE }}
+                  className="flex gap-4"
+                >
+                  {a.tone === "alert" ? (
+                    <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-alert-soft text-alert">
+                      <TriangleAlert className="size-[18px]" strokeWidth={2} />
+                    </span>
+                  ) : (
+                    <span className="grid size-10 shrink-0 place-items-center rounded-xl bg-line-2 text-ink-2">
+                      <Info className="size-[18px]" strokeWidth={1.8} />
+                    </span>
+                  )}
+                  <div className="min-w-0">
+                    <div className="text-[15px] font-semibold leading-snug">
+                      {a.title}
+                    </div>
+                    <p className="mt-1.5 line-clamp-2 text-[13px] leading-relaxed text-ink-2">
+                      {a.body}
+                    </p>
+                    <div className="mt-3 flex items-center gap-2">
+                      <button
+                        onClick={() => resolve(a.id)}
+                        className={cx(
+                          "h-8 rounded-lg px-3.5 text-[12.5px] font-medium transition active:scale-95",
+                          a.tone === "alert"
+                            ? "bg-indigo text-white hover:bg-indigo/90"
+                            : "border border-line bg-white text-ink hover:border-ink/30",
+                        )}
+                      >
+                        {leaving === a.id ? (
+                          <Check className="size-4" />
+                        ) : (
+                          a.action
+                        )}
+                      </button>
+                      <button
+                        className="grid size-8 place-items-center rounded-lg border border-line bg-white text-ink-3 hover:text-ink"
+                        aria-label="More"
+                      >
+                        <MoreHorizontal className="size-4" />
+                      </button>
+                    </div>
+                  </div>
+                </motion.div>
+              </motion.li>
+            ))}
+          </AnimatePresence>
+        </ul>
+        <AnimatePresence>
+          {items.length === 0 && (
+            <motion.div
+              layout
+              initial={{ opacity: 0, y: 10 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0 }}
+              className="py-10 text-center"
+            >
+              <span className="mx-auto grid size-12 place-items-center rounded-full bg-lime">
+                <Check className="size-5" strokeWidth={2.4} />
+              </span>
+              <div className="mt-3 text-[15px] font-semibold">
+                You&apos;re all caught up
+              </div>
+              <button
+                onClick={() => setItems(attentionSeed)}
+                className="mt-1 text-[12.5px] text-ink-3 underline underline-offset-2 hover:text-ink"
+              >
+                Show them again
+              </button>
+            </motion.div>
+          )}
+        </AnimatePresence>
+      </LayoutGroup>
+    </motion.section>
+  );
+}
+
+/* ------------------------------ Sales channels ------------------------------ */
+
+const FILTERS: ("All channels" | ChannelKind)[] = [
+  "All channels",
+  "Online",
+  "Retail",
+  "Marketplace",
+  "Social",
+];
+
+function TickBar({ value }: { value: number }) {
+  const ticks = 10;
+  const lit = Math.round((value / 100) * ticks);
+  return (
+    <span className="inline-flex items-end gap-[3px]">
+      {Array.from({ length: ticks }, (_, i) => (
+        <motion.span
+          key={i}
+          initial={{ scaleY: 0 }}
+          whileInView={{ scaleY: 1 }}
+          viewport={{ once: true }}
+          transition={{ delay: 0.25 + i * 0.03, duration: 0.4, ease: EASE }}
+          className={cx(
+            "h-4 w-[2px] origin-bottom rounded-full",
+            i < lit
+              ? value < ONTIME_TARGET
+                ? "bg-alert"
+                : "bg-ink"
+              : "bg-line",
+          )}
+        />
+      ))}
+    </span>
+  );
+}
+
+function Rolling({ value }: { value: number }) {
+  return (
+    <span className="relative inline-flex h-5 overflow-hidden tabular">
+      <AnimatePresence mode="popLayout" initial={false}>
+        <motion.span
+          key={value}
+          initial={{ y: "100%" }}
+          animate={{ y: 0 }}
+          exit={{ y: "-100%" }}
+          transition={{ duration: 0.4, ease: EASE }}
+        >
+          {value}
+        </motion.span>
+      </AnimatePresence>
+    </span>
+  );
+}
+
+function SalesChannels() {
+  const [filter, setFilter] =
+    useState<(typeof FILTERS)[number]>("All channels");
+  const [rows, setRows] = useState(channelSeed);
+  const [flash, setFlash] = useState<string | null>(null);
+
+  // queue numbers tick live
+  useEffect(() => {
+    const t = setInterval(() => {
+      const i = Math.floor(Math.random() * channelSeed.length);
+      const step = Math.random() > 0.45 ? 1 : -1;
+      setFlash(channelSeed[i].name);
+      setRows((rs) =>
+        rs.map((r, j) =>
+          j === i ? { ...r, toShip: Math.max(0, r.toShip + step) } : r,
+        ),
+      );
+    }, 2600);
+    return () => clearInterval(t);
+  }, []);
+
+  const shown = useMemo(
+    () => rows.filter((r) => filter === "All channels" || r.kind === filter),
+    [rows, filter],
+  );
+  const waiting = rows.reduce((a, r) => a + r.toShip, 0);
+
+  return (
+    <motion.section
+      variants={rise}
+      initial="hidden"
+      whileInView="show"
+      viewport={{ once: true, margin: "-60px" }}
+      custom={0}
+      onPointerMove={spotlight}
+      className="spot relative rounded-[30px] bg-white/85 p-6 shadow-[0_1px_0_rgba(255,255,255,.9)_inset] backdrop-blur"
+    >
+      <div className="flex items-start justify-between gap-4">
+        <div>
+          <h2 className="text-[20px] font-semibold tracking-[-0.02em]">
+            Shipping by channel
+          </h2>
+          <p className="mt-1 text-[13px] text-ink-3">
+            Live · <Rolling value={waiting} /> orders waiting across{" "}
+            {rows.length} channels · Target {ONTIME_TARGET}% shipped on time
+          </p>
+        </div>
+        <span className="flex shrink-0 items-center gap-1.5 rounded-md bg-ink px-2.5 py-1 text-[12px] font-medium text-lime">
+          <span className="pulse size-1.5 rounded-full bg-lime text-lime" />{" "}
+          Live
+        </span>
+      </div>
+
+      <div className="no-scrollbar mt-5 flex gap-2 overflow-x-auto">
+        {FILTERS.map((f) => (
+          <button
+            key={f}
+            onClick={() => setFilter(f)}
+            className={cx(
+              "relative h-9 shrink-0 rounded-full px-4 text-[13px] font-medium transition-colors",
+              filter === f
+                ? "text-white"
+                : "border border-line text-ink hover:border-ink/30",
+            )}
+          >
+            {filter === f && (
+              <motion.span
+                layoutId="chip-pill"
+                className="absolute inset-0 rounded-full bg-indigo"
+                transition={{ type: "spring", stiffness: 520, damping: 40 }}
+              />
+            )}
+            <span className="relative">{f}</span>
+          </button>
+        ))}
+      </div>
+
+      <div className="no-scrollbar mt-5 overflow-x-auto">
+        <div className="min-w-[660px]">
+          <div className="grid grid-cols-[minmax(0,1fr)_56px_64px_76px_70px_128px] gap-3 px-3 pb-2 font-mono text-[10.5px] uppercase tracking-[0.12em] whitespace-nowrap text-ink-3">
+            <span>Channel</span>
+            <span className="text-right">To ship</span>
+            <span className="text-right">Oldest</span>
+            <span className="text-right">Avg. ship</span>
+            <span className="text-right">Return %</span>
+            <span className="text-right">On time</span>
+          </div>
+          <motion.ul layout className="flex flex-col gap-1">
+            <AnimatePresence initial={false} mode="popLayout">
+              {shown.map((r) => {
+                const under = r.onTime < ONTIME_TARGET;
+                return (
+                  <motion.li
+                    key={r.name}
+                    layout
+                    initial={{ opacity: 0, y: 8 }}
+                    animate={{ opacity: 1, y: 0 }}
+                    exit={{ opacity: 0, scale: 0.98 }}
+                    transition={{ duration: 0.4, ease: EASE }}
+                    className={cx(
+                      "grid cursor-pointer grid-cols-[minmax(0,1fr)_56px_64px_76px_70px_128px] items-center gap-3 rounded-2xl px-3 py-3 text-[14px] transition-colors",
+                      under ? "bg-rose-row" : "hover:bg-page/60",
+                    )}
+                  >
+                    <span className="flex min-w-0 items-center gap-2.5">
+                      <span className="truncate font-medium">{r.name}</span>
+                      {under && (
+                        <span className="shrink-0 rounded-full bg-alert px-2 py-0.5 text-[11px] font-semibold text-white">
+                          Under target
+                        </span>
+                      )}
+                    </span>
+                    <span
+                      className={cx(
+                        "text-right font-semibold transition-colors duration-700",
+                        flash === r.name && "text-alert",
+                      )}
+                    >
+                      <Rolling value={r.toShip} />
+                    </span>
+                    <span className="text-right font-medium tabular">
+                      {r.oldest}
+                    </span>
+                    <span className="text-right tabular text-ink-2">
+                      {r.avgShip}
+                    </span>
+                    <span className="text-right tabular text-ink-2">
+                      {r.returns.toFixed(1)}%
+                    </span>
+                    <span className="flex items-center justify-end gap-3">
+                      <TickBar value={r.onTime} />
+                      <span className="w-12 text-right font-semibold tabular">
+                        {r.onTime.toFixed(1)}%
+                      </span>
+                    </span>
+                  </motion.li>
+                );
+              })}
+            </AnimatePresence>
+          </motion.ul>
+        </div>
+      </div>
+    </motion.section>
+  );
+}
+
+/* ------------------------------ Selling fastest ------------------------------ */
+
+const TOP_SELLERS = [...products]
+  .sort((a, b) => b.sold30 - a.sold30)
+  .slice(0, 4);
+
+function SellingFastest() {
+  const max = TOP_SELLERS[0].sold30;
+  return (
+    <motion.section
+      variants={rise}
+      initial="hidden"
+      whileInView="show"
+      viewport={{ once: true, margin: "-60px" }}
+      custom={1}
+      onPointerMove={spotlight}
+      className="spot relative flex flex-1 flex-col rounded-[30px] bg-white/85 p-6 shadow-[0_1px_0_rgba(255,255,255,.9)_inset] backdrop-blur"
+    >
+      <div className="flex items-baseline justify-between gap-4">
+        <div>
+          <h2 className="text-[20px] font-semibold tracking-[-0.02em]">
+            Selling fastest
+          </h2>
+          <p className="mt-1 text-[13px] text-ink-3">
+            Units sold in the last 30 days, all channels
+          </p>
+        </div>
+        <Link
+          href="/products"
+          className="shrink-0 text-[13px] font-medium text-indigo hover:underline"
+        >
+          All products →
+        </Link>
+      </div>
+      <ul className="mt-5 grid flex-1 grid-cols-2 gap-3 md:grid-cols-4">
+        {TOP_SELLERS.map((p, i) => (
+          <motion.li
+            key={p.sku}
+            initial={{ opacity: 0, y: 14 }}
+            whileInView={{ opacity: 1, y: 0 }}
+            viewport={{ once: true }}
+            transition={{ delay: 0.15 + i * 0.08, duration: 0.6, ease: EASE }}
+          >
+            <Link
+              href="/products"
+              className="group flex h-full flex-col overflow-hidden rounded-[20px] border border-line-2 bg-white transition hover:-translate-y-1 hover:shadow-[0_18px_30px_-20px_rgba(18,19,22,.45)]"
+            >
+              <span className="relative flex flex-1 flex-col">
+                <ProductArt
+                  p={p}
+                  zoom
+                  sizes="(min-width:1280px) 16vw, 45vw"
+                  className="min-h-[130px] w-full flex-1"
+                />
+                <span className="absolute left-2.5 top-2.5 grid size-6 place-items-center rounded-md bg-ink text-[11.5px] font-semibold text-lime tabular">
+                  {i + 1}
+                </span>
+              </span>
+              <span className="flex flex-col p-3.5">
+                <span className="truncate text-[14px] font-semibold">
+                  {p.name}
+                </span>
+                <span className="truncate text-[12px] text-ink-3">
+                  {p.variant}
+                </span>
+                <span className="mt-auto flex items-center gap-2 pt-3">
+                  <span className="h-1.5 flex-1 overflow-hidden rounded-full bg-line-2">
+                    <motion.span
+                      className="block h-full rounded-full bg-indigo"
+                      initial={{ width: 0 }}
+                      whileInView={{ width: `${(p.sold30 / max) * 100}%` }}
+                      viewport={{ once: true }}
+                      transition={{
+                        delay: 0.4 + i * 0.1,
+                        duration: 0.9,
+                        ease: EASE,
+                      }}
+                    />
+                  </span>
+                  <span className="text-[13px] font-semibold tabular">
+                    {p.sold30}
+                  </span>
+                </span>
+              </span>
+            </Link>
+          </motion.li>
+        ))}
+      </ul>
+    </motion.section>
+  );
+}
+
+/* ------------------------------ Page ------------------------------ */
+
+export function Overview() {
+  const [range, setRange] = useState<HomeRange>("7d");
+  const caption = homeRanges.find((r) => r.key === range)!.caption;
+
+  return (
+    <div className="mx-auto flex max-w-[1500px] flex-col gap-7">
+      <Header range={range} setRange={setRange} />
+      <StatusStrip />
+
+      <div className="flex min-w-0 flex-col gap-4">
+        <div className="flex flex-wrap items-baseline justify-between gap-2">
+          <h2 className="text-[20px] font-semibold tracking-[-0.02em]">
+            This week at a glance
+          </h2>
+          <Mono className="text-[10.5px] text-ink-3">
+            Online, in store and marketplaces ·{" "}
+            <AnimatePresence mode="wait">
+              <motion.span
+                key={caption}
+                initial={{ opacity: 0, y: 4 }}
+                animate={{ opacity: 1, y: 0 }}
+                exit={{ opacity: 0, y: -4 }}
+                className="inline-block"
+              >
+                {caption}
+              </motion.span>
+            </AnimatePresence>
+          </Mono>
+        </div>
+        <div className="grid gap-4 sm:grid-cols-2 xl:grid-cols-4">
+          {tiles.map((t, i) => (
+            <MetricTile
+              key={t.key}
+              t={t}
+              range={range}
+              index={i}
+              wide={i === 0 || i === 5}
+            />
+          ))}
+        </div>
+      </div>
+
+      <div className="grid gap-6 xl:grid-cols-[minmax(0,2fr)_minmax(0,1fr)]">
+        <div className="flex min-w-0 flex-col gap-6">
+          <SalesChannels />
+          <SellingFastest />
+        </div>
+        <NeedsAttention />
+      </div>
+    </div>
+  );
+}
+````
+
+### `src/components/product-art.tsx`
+
+````tsx
+"use client";
+
+import Image from "next/image";
+import type { Product } from "@/data/store";
+import { cx } from "@/lib/format";
+import { usePhoto } from "@/lib/photos";
+
+/**
+ * A product's picture. Uses public/photos/<SKU>.jpg|png|webp when it exists,
+ * otherwise a colour swatch in the product's colourway.
+ */
+export function ProductArt({
+  p,
+  className,
+  sizes = "64px",
+  zoom = false,
+  style,
+  children,
+}: {
+  p: Product;
+  className?: string;
+  sizes?: string;
+  /** slow zoom when the parent .group is hovered */
+  zoom?: boolean;
+  style?: React.CSSProperties;
+  children?: React.ReactNode;
+}) {
+  const photo = usePhoto(p.sku);
+  return (
+    <span
+      className={cx(
+        "relative block shrink-0 overflow-hidden",
+        !photo && "grain",
+        className,
+      )}
+      style={style}
+      title={p.name}
+    >
+      <span
+        className={cx(
+          "absolute inset-0 block",
+          zoom && "transition-transform duration-700 group-hover:scale-110",
+        )}
+        style={{
+          background: photo
+            ? `linear-gradient(90deg,${photo.edge[0]},${photo.edge[1]})`
+            : `linear-gradient(150deg,${p.swatch[0]} 0%,${p.swatch[1]} 100%)`,
+        }}
+      />
+      {photo && (
+        // a square photo centred in the frame, its sides feathered into the edge colour
+        <span
+          className={cx(
+            "absolute inset-y-0 left-1/2 block aspect-square h-full -translate-x-1/2",
+            zoom && "transition-transform duration-700 group-hover:scale-105",
+          )}
+          style={{
+            maskImage:
+              "linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent)",
+            WebkitMaskImage:
+              "linear-gradient(90deg,transparent,#000 12%,#000 88%,transparent)",
+          }}
+        >
+          <Image
+            src={photo.src}
+            alt={p.name}
+            fill
+            sizes={sizes}
+            className="object-cover"
+          />
+        </span>
+      )}
+      {children}
+    </span>
+  );
+}
+````
+
+### `src/components/shell.tsx`
+
+````tsx
+"use client";
+
+import Link from "next/link";
+import { usePathname, useRouter } from "next/navigation";
+import { AnimatePresence, motion } from "framer-motion";
+import { useEffect, useMemo, useState } from "react";
+import {
+  BarChart3,
+  Bell,
+  Check,
+  ShoppingBag,
+  Star,
+  TriangleAlert,
+  Undo2,
+  ChevronsUpDown,
+  Home,
+  Menu,
+  Package,
+  Receipt,
+  Search,
+  Settings,
+  Truck,
+  Users,
+  X,
+} from "lucide-react";
+import { Toaster } from "@/components/toast";
+import { store } from "@/data/store";
+import { cx } from "@/lib/format";
+
+const nav = [
+  { href: "/", label: "Store home", icon: Home },
+  { href: "/orders", label: "Orders", icon: Receipt, badge: 20 },
+  { href: "/products", label: "Products", icon: Package },
+  { href: "/customers", label: "Customers", icon: Users },
+  { href: "/fulfilment", label: "Fulfilment", icon: Truck, badge: 5 },
+  { href: "/analytics", label: "Analytics", icon: BarChart3 },
+];
+const lower = [{ href: "/settings", label: "Settings", icon: Settings }];
+
+function Logo() {
+  return (
+    <Link href="/" className="flex items-center gap-2.5 px-3">
+      <svg viewBox="0 0 36 36" className="size-9" aria-hidden>
+        <rect width="36" height="36" rx="11" fill="var(--color-indigo)" />
+        {/* a 3×3 cross-stitch "m" */}
+        {[
+          [10, 12],
+          [18, 18],
+          [26, 12],
+          [10, 20],
+          [26, 20],
+          [10, 28],
+          [26, 28],
+        ].map(([x, y]) => (
+          <path
+            key={`${x}${y}`}
+            d={`M${x - 3} ${y - 3} L${x + 3} ${y + 3} M${x + 3} ${y - 3} L${x - 3} ${y + 3}`}
+            stroke={y === 18 ? "var(--color-lime)" : "#fff"}
+            strokeWidth="2.2"
+            strokeLinecap="round"
+          />
+        ))}
+      </svg>
+      <span className="text-[23px] font-bold tracking-[-0.045em] text-white">
+        marlow
+      </span>
+    </Link>
+  );
+}
+
+type NavLink = {
+  href: string;
+  label: string;
+  icon: typeof Home;
+  badge?: number;
+};
+function NavItem({
+  item,
+  onNavigate,
+}: {
+  item: NavLink;
+  onNavigate?: () => void;
+}) {
+  const path = usePathname();
+  const active = item.href === "/" ? path === "/" : path.startsWith(item.href);
+  const Icon = item.icon;
+  return (
+    <Link
+      href={item.href}
+      onClick={onNavigate}
+      className={cx(
+        "group relative flex h-10 items-center gap-3 rounded-[12px] px-4 text-[14.5px] transition-colors",
+        active ? "text-white" : "text-white/55 hover:text-white",
+      )}
+    >
+      {active && (
+        <motion.span
+          layoutId="nav-pill"
+          className="absolute inset-0 rounded-[12px] bg-white/[.09]"
+          transition={{ type: "spring", stiffness: 480, damping: 38 }}
+        >
+          <span className="absolute -left-4 top-1/2 h-5 w-[3px] -translate-y-1/2 rounded-r-full bg-lime shadow-[0_0_12px_rgba(247,201,72,.8)]" />
+        </motion.span>
+      )}
+      {!active && (
+        <span className="absolute inset-0 scale-95 rounded-[12px] bg-white/0 transition-all duration-300 group-hover:scale-100 group-hover:bg-white/[.05]" />
+      )}
+      <Icon className="relative size-[18px]" strokeWidth={1.7} />
+      <span className="relative">{item.label}</span>
+      {item.badge !== undefined && !active && (
+        <span className="relative ml-auto rounded-md bg-lime/15 px-1.5 text-[11.5px] font-semibold tabular text-lime">
+          {item.badge}
+        </span>
+      )}
+    </Link>
+  );
+}
+
+const STORES = [
+  { name: "All stores", detail: "3 locations · online", open: true },
+  { name: "Brooklyn pickup", detail: "Open · courier 17:00", open: true },
+  { name: "SoHo store", detail: "Open until 20:00", open: true },
+  { name: "Weekend pop-up", detail: "Closed · opens Sat", open: false },
+];
+
+/** Which store the admin is looking at. Opens a small menu of locations. */
+function StoreSwitcher() {
+  const [open, setOpen] = useState(false);
+  const [cur, setCur] = useState(0);
+  return (
+    <div className="relative mt-7">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="flex w-full items-center gap-3 rounded-[14px] border border-white/10 bg-white/[.06] p-2.5 text-left text-white transition hover:bg-white/[.1]"
+        aria-expanded={open}
+      >
+        <span className="grid size-9 shrink-0 place-items-center rounded-[11px] bg-lime text-[13px] font-bold text-ink">
+          MH
+        </span>
+        <span className="min-w-0 flex-1 leading-tight">
+          <span className="block truncate text-[14px] font-semibold">
+            {store.name}
+          </span>
+          <AnimatePresence mode="wait" initial={false}>
+            <motion.span
+              key={cur}
+              initial={{ opacity: 0, y: 4 }}
+              animate={{ opacity: 1, y: 0 }}
+              exit={{ opacity: 0, y: -4 }}
+              className="block truncate text-[12px] text-white/50"
+            >
+              {STORES[cur].name}
+            </motion.span>
+          </AnimatePresence>
+        </span>
+        <ChevronsUpDown className="size-4 shrink-0 text-white/40" />
+      </button>
+      <AnimatePresence>
+        {open && (
+          <motion.ul
+            initial={{ opacity: 0, y: -6, scale: 0.97 }}
+            animate={{ opacity: 1, y: 0, scale: 1 }}
+            exit={{ opacity: 0, y: -6, scale: 0.97 }}
+            transition={{ duration: 0.18 }}
+            className="absolute inset-x-0 top-[calc(100%+6px)] z-20 origin-top rounded-[16px] border border-line bg-white p-1.5 text-ink shadow-[0_20px_40px_-18px_rgba(18,19,22,.35)]"
+          >
+            {STORES.map((st, i) => (
+              <li key={st.name}>
+                <button
+                  onClick={() => {
+                    setCur(i);
+                    setOpen(false);
+                  }}
+                  className="flex w-full items-center gap-2.5 rounded-[11px] px-2.5 py-2 text-left hover:bg-page"
+                >
+                  <span
+                    className={cx(
+                      "size-2 shrink-0 rounded-full",
+                      st.open ? "bg-go" : "border border-ink-3",
+                    )}
+                  />
+                  <span className="min-w-0 flex-1 leading-tight">
+                    <span className="block text-[13.5px] font-medium">
+                      {st.name}
+                    </span>
+                    <span className="block text-[11.5px] text-ink-3">
+                      {st.detail}
+                    </span>
+                  </span>
+                  {cur === i && <Check className="size-4 text-indigo" />}
+                </button>
+              </li>
+            ))}
+          </motion.ul>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function GroupLabel({ children }: { children: React.ReactNode }) {
+  return (
+    <div className="px-4 pb-1.5 pt-6 text-[12px] font-medium text-white/35">
+      {children}
+    </div>
+  );
+}
+
+/** Live locations with open/closed status and how many orders each is holding. */
+function Locations() {
+  const rows = [
+    { name: "Brooklyn", count: 5, open: true },
+    { name: "SoHo", count: 3, open: true },
+    { name: "Pop-up", count: 0, open: false },
+  ];
+  return (
+    <ul className="flex flex-col">
+      {rows.map((r) => (
+        <li
+          key={r.name}
+          className="flex h-9 items-center gap-3 px-4 text-[14px] text-white/60"
+        >
+          <span className="relative grid size-[18px] place-items-center">
+            <span
+              className={cx(
+                "size-2 rounded-full",
+                r.open
+                  ? "pulse bg-go text-go"
+                  : "border-[1.5px] border-white/35",
+              )}
+            />
+          </span>
+          <span>{r.name}</span>
+          <span className="ml-auto text-[12px] tabular text-white/40">
+            {r.open ? `${r.count} to ship` : "closed"}
+          </span>
+        </li>
+      ))}
+    </ul>
+  );
+}
+
+/** Holiday cut-off: days left, sewn in stitches, and how far through the season we are. */
+function CutoffCard() {
+  const total = 20;
+  const done = 14;
+  return (
+    <div className="relative mx-1 overflow-hidden rounded-[20px] p-4 text-white shadow-[0_16px_34px_-20px_rgba(44,58,140,.9)]">
+      <div
+        className="tile-bg grain absolute inset-0 rounded-[20px]"
+        style={{
+          backgroundImage:
+            "linear-gradient(160deg,#23307a 0%,#34479f 45%,#5b6fc4 100%)",
+        }}
+      />
+      <div className="relative">
+        <div className="flex items-center justify-between">
+          <span className="font-mono text-[10.5px] uppercase tracking-[0.14em] text-white/70">
+            Holiday cut-off
+          </span>
+          <span className="text-[11.5px] text-white/70">Dec 20</span>
+        </div>
+        <div className="mt-3 flex items-end gap-2">
+          <span className="text-[38px] font-semibold leading-none tracking-[-0.04em] text-lime tabular">
+            6<span className="text-[22px]"> days</span>
+          </span>
+          <span className="mb-0.5 text-[12.5px] leading-tight text-white/80">
+            left to ship
+            <br />
+            for Christmas
+          </span>
+        </div>
+        <div
+          className="mt-3 flex gap-[3px]"
+          aria-label={`${done} of ${total} days of the season gone`}
+        >
+          {Array.from({ length: total }, (_, i) => (
+            <motion.span
+              key={i}
+              initial={{ scaleY: 0 }}
+              animate={{ scaleY: 1 }}
+              transition={{ delay: 0.4 + i * 0.03, duration: 0.3 }}
+              className={cx(
+                "h-2.5 flex-1 origin-bottom rounded-[2px]",
+                i < done ? "bg-white/85" : "bg-white/20",
+              )}
+            />
+          ))}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function Sidebar({ onNavigate }: { onNavigate?: () => void }) {
+  return (
+    <div className="no-scrollbar flex h-full flex-col overflow-y-auto bg-[#14172b] px-4 pb-5 pt-7 lg:rounded-[26px] lg:shadow-[0_30px_60px_-30px_rgba(20,23,43,.8)]">
+      <Logo />
+      <StoreSwitcher />
+      <GroupLabel>Sell</GroupLabel>
+      <nav className="flex flex-col gap-0.5">
+        {nav.slice(0, 4).map((n) => (
+          <NavItem key={n.href} item={n} onNavigate={onNavigate} />
+        ))}
+      </nav>
+      <GroupLabel>Run the shop</GroupLabel>
+      <nav className="flex flex-col gap-0.5">
+        {nav.slice(4).map((n) => (
+          <NavItem key={n.href} item={n} onNavigate={onNavigate} />
+        ))}
+      </nav>
+      <GroupLabel>Locations</GroupLabel>
+      <Locations />
+      <div className="mt-auto pt-6">
+        <CutoffCard />
+        <nav className="mt-4 flex flex-col gap-1 border-t border-white/10 pt-3">
+          {lower.map((n) => (
+            <NavItem key={n.href} item={n} onNavigate={onNavigate} />
+          ))}
+        </nav>
+      </div>
+    </div>
+  );
+}
+
+function PaletteBody({ onClose }: { onClose: () => void }) {
+  const [q, setQ] = useState("");
+  const [sel, setSel] = useState(0);
+  const router = useRouter();
+  const items = useMemo(() => {
+    const all = [
+      ...[...nav, ...lower].map((n) => ({
+        label: n.label,
+        href: n.href,
+        hint: "Page",
+      })),
+      { label: "Add product", href: "/products", hint: "Action" },
+      { label: "Invite staff", href: "/settings", hint: "Action" },
+      { label: "Print shipping labels", href: "/fulfilment", hint: "Action" },
+      { label: "Export orders (CSV)", href: "/orders", hint: "Action" },
+    ];
+    return all.filter((i) => i.label.toLowerCase().includes(q.toLowerCase()));
+  }, [q]);
+
+  const go = (href: string) => {
+    onClose();
+    router.push(href);
+  };
+
+  return (
+    <motion.div
+      className="fixed inset-0 z-50 flex items-start justify-center px-4 pt-[12vh]"
+      initial={{ opacity: 0 }}
+      animate={{ opacity: 1 }}
+      exit={{ opacity: 0 }}
+    >
+      <div
+        className="absolute inset-0 bg-ink/25 backdrop-blur-[3px]"
+        onClick={onClose}
+      />
+      <motion.div
+        role="dialog"
+        aria-label="Search"
+        className="relative w-full max-w-[560px] overflow-hidden rounded-3xl bg-white shadow-[0_30px_80px_-20px_rgba(18,19,22,.35)]"
+        initial={{ y: -14, scale: 0.96 }}
+        animate={{ y: 0, scale: 1 }}
+        exit={{ y: -8, scale: 0.98, opacity: 0 }}
+        transition={{ type: "spring", stiffness: 420, damping: 32 }}
+      >
+        <div className="flex items-center gap-3 border-b border-line-2 px-5">
+          <Search className="size-[18px] text-ink-3" />
+          <input
+            autoFocus
+            value={q}
+            onChange={(e) => {
+              setQ(e.target.value);
+              setSel(0);
+            }}
+            onKeyDown={(e) => {
+              if (e.key === "ArrowDown")
+                setSel((s) => Math.min(s + 1, items.length - 1));
+              if (e.key === "ArrowUp") setSel((s) => Math.max(s - 1, 0));
+              if (e.key === "Enter" && items[sel]) go(items[sel].href);
+              if (e.key === "Escape") onClose();
+            }}
+            placeholder="Search anything…"
+            className="h-14 flex-1 bg-transparent text-[15px] outline-none placeholder:text-ink-3"
+          />
+          <kbd className="rounded-md bg-line-2 px-1.5 py-0.5 font-mono text-[11px] text-ink-3">
+            esc
+          </kbd>
+        </div>
+        <ul className="max-h-[340px] overflow-auto p-2">
+          {items.map((i, idx) => (
+            <li key={i.label}>
+              <button
+                onMouseEnter={() => setSel(idx)}
+                onClick={() => go(i.href)}
+                className="relative flex h-10 w-full items-center rounded-full px-4 text-left text-[14px]"
+              >
+                {sel === idx && (
+                  <motion.span
+                    layoutId="cmd-sel"
+                    className="absolute inset-0 rounded-full bg-indigo"
+                    transition={{ type: "spring", stiffness: 600, damping: 42 }}
+                  />
+                )}
+                <span className={cx("relative", sel === idx && "text-white")}>
+                  {i.label}
+                </span>
+                <span
+                  className={cx(
+                    "relative ml-auto font-mono text-[11px] uppercase tracking-wider",
+                    sel === idx ? "text-white/60" : "text-ink-3",
+                  )}
+                >
+                  {i.hint}
+                </span>
+              </button>
+            </li>
+          ))}
+          {items.length === 0 && (
+            <li className="px-4 py-6 text-center text-[13px] text-ink-3">
+              No results for “{q}”
+            </li>
+          )}
+        </ul>
+      </motion.div>
+    </motion.div>
+  );
+}
+
+function CommandPalette({
+  open,
+  onClose,
+}: {
+  open: boolean;
+  onClose: () => void;
+}) {
+  return (
+    <AnimatePresence>
+      {open && <PaletteBody onClose={onClose} />}
+    </AnimatePresence>
+  );
+}
+
+const NOTES = [
+  {
+    id: 1,
+    icon: ShoppingBag,
+    title: "Big order from Isla Wright",
+    body: "#4821 · $531.00 · Wool throw +2",
+    time: "2 min",
+  },
+  {
+    id: 2,
+    icon: Star,
+    title: "New 5-star review",
+    body: "Wool throw · “softer than the photos”",
+    time: "18 min",
+  },
+  {
+    id: 3,
+    icon: TriangleAlert,
+    title: "Linen duvet set is running low",
+    body: "Queen · Oat · 6 left",
+    time: "1 h",
+  },
+  {
+    id: 4,
+    icon: Undo2,
+    title: "Return received in Brooklyn",
+    body: "Waffle robe · refund ready",
+    time: "3 h",
+  },
+];
+
+function Notifications() {
+  const [open, setOpen] = useState(false);
+  const [unread, setUnread] = useState(3);
+  return (
+    <div className="relative">
+      <button
+        onClick={() => setOpen((o) => !o)}
+        className="relative grid size-11 place-items-center rounded-full bg-white/75 text-ink-2 backdrop-blur transition hover:bg-white hover:text-ink"
+        aria-label="Notifications"
+        aria-expanded={open}
+      >
+        <Bell
+          className={cx(
+            "size-[18px]",
+            unread > 0 &&
+              "origin-top animate-[bell-ring_2.8s_ease-in-out_infinite]",
+          )}
+        />
+        <AnimatePresence>
+          {unread > 0 && (
+            <motion.span
+              initial={{ scale: 0 }}
+              animate={{ scale: 1 }}
+              exit={{ scale: 0 }}
+              className="absolute -right-0.5 -top-0.5 grid size-[18px] place-items-center rounded-full bg-alert text-[10.5px] font-semibold text-white ring-2 ring-page"
+            >
+              {unread}
+            </motion.span>
+          )}
+        </AnimatePresence>
+      </button>
+      <AnimatePresence>
+        {open && (
+          <>
+            <div
+              className="fixed inset-0 z-40"
+              onClick={() => setOpen(false)}
+            />
+            <motion.div
+              initial={{ opacity: 0, y: -8, scale: 0.96 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, y: -8, scale: 0.96 }}
+              transition={{ type: "spring", stiffness: 460, damping: 34 }}
+              className="absolute right-0 top-[calc(100%+10px)] z-50 w-[340px] max-w-[calc(100vw-32px)] origin-top-right overflow-hidden rounded-[24px] bg-white shadow-[0_30px_70px_-24px_rgba(18,19,22,.4)]"
+            >
+              <div className="flex items-center justify-between border-b border-line-2 px-5 py-4">
+                <span className="text-[15px] font-semibold">Notifications</span>
+                <button
+                  onClick={() => setUnread(0)}
+                  className="text-[12.5px] text-ink-3 hover:text-ink"
+                >
+                  Mark all read
+                </button>
+              </div>
+              <ul className="p-2">
+                {NOTES.map((n, i) => {
+                  const Icon = n.icon;
+                  const isNew = i < unread;
+                  return (
+                    <motion.li
+                      key={n.id}
+                      initial={{ opacity: 0, x: 10 }}
+                      animate={{ opacity: 1, x: 0 }}
+                      transition={{ delay: 0.05 + i * 0.05 }}
+                      className="flex items-start gap-3 rounded-2xl px-3 py-2.5 hover:bg-page/70"
+                    >
+                      <span
+                        className={cx(
+                          "grid size-9 shrink-0 place-items-center rounded-full",
+                          isNew
+                            ? "bg-indigo text-white"
+                            : "bg-line-2 text-ink-2",
+                        )}
+                      >
+                        <Icon className="size-4" />
+                      </span>
+                      <span className="min-w-0 flex-1 leading-tight">
+                        <span className="block text-[13.5px] font-medium">
+                          {n.title}
+                        </span>
+                        <span className="mt-0.5 block truncate text-[12.5px] text-ink-3">
+                          {n.body}
+                        </span>
+                      </span>
+                      <span className="flex shrink-0 flex-col items-end gap-1.5">
+                        <span className="font-mono text-[10.5px] text-ink-3">
+                          {n.time}
+                        </span>
+                        <motion.span
+                          animate={{ scale: isNew ? 1 : 0 }}
+                          className="size-2 rounded-full bg-lime"
+                        />
+                      </span>
+                    </motion.li>
+                  );
+                })}
+              </ul>
+            </motion.div>
+          </>
+        )}
+      </AnimatePresence>
+    </div>
+  );
+}
+
+function Topbar({
+  onMenu,
+  onSearch,
+}: {
+  onMenu: () => void;
+  onSearch: () => void;
+}) {
+  return (
+    <header className="flex items-center gap-3 px-4 pt-5 md:px-8 md:pt-7">
+      <button
+        onClick={onMenu}
+        className="grid size-10 place-items-center rounded-full bg-white/70 text-ink lg:hidden"
+        aria-label="Open menu"
+      >
+        <Menu className="size-5" />
+      </button>
+      <button
+        onClick={onSearch}
+        className="flex h-11 w-full max-w-[400px] items-center gap-3 rounded-full bg-white/75 px-4 text-[14.5px] text-ink-3 shadow-[0_1px_0_rgba(255,255,255,.8)_inset] backdrop-blur transition hover:bg-white"
+      >
+        <Search className="size-[17px]" />
+        <span>Search anything…</span>
+        <kbd className="ml-auto hidden font-mono text-[11px] sm:inline">⌘K</kbd>
+      </button>
+      <div className="ml-auto flex items-center gap-3">
+        <span className="hidden items-center gap-2 rounded-full bg-white/60 px-3.5 py-2 font-mono text-[11.5px] uppercase tracking-[0.12em] text-ink-2 backdrop-blur xl:flex">
+          <span className="pulse size-1.5 rounded-full bg-go text-go" /> Sun 14
+          Dec · 2:45 PM
+        </span>
+        <Notifications />
+        <div className="hidden text-right leading-tight sm:block">
+          <div className="text-[13.5px] font-semibold">{store.owner.name}</div>
+          <div className="text-[12px] text-ink-3">{store.name}</div>
+        </div>
+        <span className="grid size-10 place-items-center rounded-full bg-indigo text-[13px] font-semibold text-white ring-2 ring-lime ring-offset-2 ring-offset-page">
+          {store.owner.initials}
+        </span>
+      </div>
+    </header>
+  );
+}
+
+export function Shell({ children }: { children: React.ReactNode }) {
+  const [drawer, setDrawer] = useState(false);
+  const [cmd, setCmd] = useState(false);
+
+  useEffect(() => {
+    const k = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "k") {
+        e.preventDefault();
+        setCmd((c) => !c);
+      }
+    };
+    window.addEventListener("keydown", k);
+    return () => window.removeEventListener("keydown", k);
+  }, []);
+
+  return (
+    <div className="relative min-h-dvh">
+      <div className="wash" aria-hidden />
+      <aside className="fixed inset-y-3 left-3 z-40 hidden w-[252px] lg:block">
+        <Sidebar />
+      </aside>
+
+      <AnimatePresence>
+        {drawer && (
+          <>
+            <motion.div
+              className="fixed inset-0 z-40 bg-ink/30 lg:hidden"
+              initial={{ opacity: 0 }}
+              animate={{ opacity: 1 }}
+              exit={{ opacity: 0 }}
+              onClick={() => setDrawer(false)}
+            />
+            <motion.aside
+              className="fixed inset-y-0 left-0 z-50 w-[280px] bg-[#14172b] shadow-2xl lg:hidden"
+              initial={{ x: "-100%" }}
+              animate={{ x: 0 }}
+              exit={{ x: "-100%" }}
+              transition={{ type: "spring", stiffness: 380, damping: 38 }}
+            >
+              <button
+                onClick={() => setDrawer(false)}
+                className="absolute right-4 top-8 z-10 rounded-full p-1.5 text-white/50 hover:bg-white/10"
+                aria-label="Close menu"
+              >
+                <X className="size-4" />
+              </button>
+              <Sidebar onNavigate={() => setDrawer(false)} />
+            </motion.aside>
+          </>
+        )}
+      </AnimatePresence>
+
+      <div className="relative lg:pl-[276px]">
+        <Topbar onMenu={() => setDrawer(true)} onSearch={() => setCmd(true)} />
+        <main className="w-full px-4 pb-20 pt-8 md:px-8 md:pt-10">
+          {children}
+        </main>
+      </div>
+      <CommandPalette open={cmd} onClose={() => setCmd(false)} />
+      <Toaster />
+    </div>
+  );
+}
+````
+
+### `src/components/toast.tsx`
+
+````tsx
+"use client";
+
+import { AnimatePresence, motion } from "framer-motion";
+import { Check } from "lucide-react";
+import { useEffect, useState } from "react";
+import { Portal } from "@/components/kit";
+
+type Toast = { id: number; title: string; body?: string };
+
+/** Show a short confirmation in the corner, from anywhere: toast("Restock ordered", "40 × Linen duvet set"). */
+export function toast(title: string, body?: string) {
+  window.dispatchEvent(
+    new CustomEvent<Omit<Toast, "id">>("marlow:toast", {
+      detail: { title, body },
+    }),
+  );
+}
+
+let next = 1;
+
+export function Toaster() {
+  const [list, setList] = useState<Toast[]>([]);
+  useEffect(() => {
+    const on = (e: Event) => {
+      const t = { id: next++, ...(e as CustomEvent<Omit<Toast, "id">>).detail };
+      setList((l) => [...l.slice(-2), t]);
+      setTimeout(() => setList((l) => l.filter((x) => x.id !== t.id)), 3600);
+    };
+    window.addEventListener("marlow:toast", on);
+    return () => window.removeEventListener("marlow:toast", on);
+  }, []);
+
+  return (
+    <Portal>
+      <div
+        className="pointer-events-none fixed right-5 top-5 z-[70] flex w-[320px] max-w-[calc(100vw-40px)] flex-col items-end gap-2"
+        aria-live="polite"
+      >
+        <AnimatePresence initial={false}>
+          {list.map((t) => (
+            <motion.div
+              key={t.id}
+              layout
+              initial={{ opacity: 0, y: -24, scale: 0.94 }}
+              animate={{ opacity: 1, y: 0, scale: 1 }}
+              exit={{ opacity: 0, x: 40, transition: { duration: 0.25 } }}
+              transition={{ type: "spring", stiffness: 420, damping: 32 }}
+              className="pointer-events-auto relative flex w-full items-start gap-3 overflow-hidden rounded-[20px] bg-ink p-3.5 pr-4 text-white shadow-[0_20px_40px_-16px_rgba(18,19,22,.6)]"
+            >
+              <motion.span
+                initial={{ scale: 0, rotate: -90 }}
+                animate={{ scale: 1, rotate: 0 }}
+                transition={{
+                  delay: 0.1,
+                  type: "spring",
+                  stiffness: 500,
+                  damping: 18,
+                }}
+                className="grid size-7 shrink-0 place-items-center rounded-full bg-lime text-ink"
+              >
+                <Check className="size-4" strokeWidth={2.6} />
+              </motion.span>
+              <span className="min-w-0 leading-tight">
+                <span className="block text-[13.5px] font-semibold">
+                  {t.title}
+                </span>
+                {t.body && (
+                  <span className="mt-0.5 block text-[12.5px] text-white/60">
+                    {t.body}
+                  </span>
+                )}
+              </span>
+              <motion.span
+                className="absolute bottom-0 left-0 h-[2px] bg-lime"
+                initial={{ width: "100%" }}
+                animate={{ width: 0 }}
+                transition={{ duration: 3.6, ease: "linear" }}
+              />
+            </motion.div>
+          ))}
+        </AnimatePresence>
+      </div>
+    </Portal>
+  );
+}
+````
+
+## 4. Check it
+
+- It looks and moves exactly like the demo at https://smartduke.studio/demo/marlow (its Store home page).
+- No errors in the browser console, and no picture or film fails to load.
+- It works on a phone too: check it at 390px wide.
