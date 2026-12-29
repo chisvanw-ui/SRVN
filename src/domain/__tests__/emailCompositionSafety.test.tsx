@@ -5,6 +5,7 @@ const h = vi.hoisted(() => ({
   hooks: [] as any[], index: 0, dirty: false, stateWrites: 0, pending: [] as (() => void)[],
   os: {} as any, auth: { currentUser: null as any },
   fetch: vi.fn(), clearAttempt: vi.fn(), save: vi.fn(), toast: vi.fn(),
+  capturePdf: vi.fn(),
   readers: [] as any[], storageWrites: vi.fn(),
   authContext: {} as any, invites: [] as any[], managerLookup: vi.fn(),
 }));
@@ -43,7 +44,7 @@ vi.mock('react', async (importOriginal) => {
       const index = h.index++;
       if (!h.hooks[index] || changed(h.hooks[index].dependencies, dependencies)) {
         const previous = h.hooks[index];
-        const hook = { dependencies, cleanup: undefined as unknown };
+        const hook = { dependencies, effect, cleanup: undefined as unknown };
         h.hooks[index] = hook;
         h.pending.push(() => {
           if (typeof previous?.cleanup === 'function') previous.cleanup();
@@ -68,14 +69,25 @@ vi.mock('../../lib/apiClient', async (importOriginal) => ({
   ...await importOriginal<typeof import('../../lib/apiClient')>(),
   authenticatedFetch: h.fetch, clearStoredDeliveryAttempt: h.clearAttempt,
 }));
-vi.mock('../../lib/workspaceCloudSync', () => ({ subscribeWorkspaceKind: () => () => {}, upsertSingleWorkspaceRecord: vi.fn() }));
+vi.mock('../../lib/workspaceCloudSync', () => ({
+  subscribeWorkspaceKind: () => () => {}, upsertSingleWorkspaceRecord: vi.fn(),
+  subscribeQuoteTemplates: () => () => {}, saveCloudQuoteTemplate: vi.fn(), deleteCloudQuoteTemplate: vi.fn(),
+}));
+vi.mock('../../lib/quotePdfExport', () => ({ captureQuotePdf: h.capturePdf }));
+vi.mock('../pdfTemplateEngine', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('../pdfTemplateEngine')>();
+  return { ...actual, analyzeTemplateImage: async () => actual.SUNRISE_OFFICIAL_TEMPLATE };
+});
 vi.mock('../../components/ui/GlassPrimitives', () => ({ ModalDialog: 'div', PrimaryButton: 'button', SecondaryButton: 'button', GlassCard: 'section', SectionHeader: 'header', StatusText: 'span' }));
 
 import { QuoteEmailModal } from '../../components/quotations/QuoteEmailModal';
+import { QuotePdfTemplateModal } from '../../components/quotations/QuotePdfTemplateModal';
 import { EmailModule } from '../../modules/EmailModule';
 import { CloudRbacPanel } from '../../components/admin/CloudRbacPanel';
 import { createInitialSeedState } from '../seedData';
 import { beginInviteDeliveryAttempt, inviteDeliveryStorageKey, saveInviteDeliveryAttempt } from '../../lib/inviteDelivery';
+import { createQuotePdfAttachment, quoteAttachmentRevision } from '../quoteAttachment';
+import type { CompanySettings, Quotation } from '../types';
 
 function render(factory: () => unknown): ReactElement {
   let element: unknown;
@@ -90,6 +102,10 @@ function render(factory: () => unknown): ReactElement {
   return element as ReactElement;
 }
 function unmount() { h.hooks.forEach((hook) => { if (typeof hook.cleanup === 'function') hook.cleanup(); }); }
+function replayEffects() {
+  unmount();
+  h.hooks.forEach((hook) => { if (typeof hook.effect === 'function') hook.cleanup = hook.effect(); });
+}
 function elements(node: any): any[] {
   if (Array.isArray(node)) return node.flatMap(elements);
   if (!node || typeof node !== 'object' || !node.props) return [];
@@ -112,6 +128,7 @@ const flush = () => new Promise((resolve) => setImmediate(resolve));
 beforeEach(() => {
   h.hooks.length = 0; h.pending.length = 0; h.readers.length = 0; h.stateWrites = 0;
   h.fetch.mockReset(); h.clearAttempt.mockReset(); h.save.mockReset(); h.toast.mockReset(); h.storageWrites.mockReset();
+  h.capturePdf.mockReset();
   h.managerLookup.mockReset(); h.invites.length = 0;
   const state = createInitialSeedState();
   state.emails = [];
@@ -133,7 +150,7 @@ beforeEach(() => {
   h.fetch.mockResolvedValue(new Response(JSON.stringify({ configured: true, fromAddress: 'company@example.com' })));
   const storage = new Map<string, string>();
   const storageApi = { getItem: (key: string) => storage.get(key) || null, setItem: (key: string, value: string) => { h.storageWrites(key, value); storage.set(key, value); }, removeItem: (key: string) => storage.delete(key) };
-  vi.stubGlobal('window', { localStorage: storageApi, setTimeout });
+  vi.stubGlobal('window', { localStorage: storageApi, setTimeout, clearTimeout, addEventListener: vi.fn(), removeEventListener: vi.fn() });
   vi.stubGlobal('sessionStorage', storageApi);
   vi.stubGlobal('FileReader', class {
     result = ''; onload: (() => void) | null = null; onerror: (() => void) | null = null;
@@ -145,8 +162,8 @@ beforeEach(() => {
 afterEach(() => { unmount(); vi.unstubAllGlobals(); });
 
 function quoteProps() {
-  const quote = { ...h.os.state.quotations[0], id: 'quote-a', customerEmail: 'customer@example.com', salesOwnerEmail: 'copy@example.com' };
-  return { open: true, quote, company: h.os.state.company, lang: 'vi' as const, onClose: vi.fn(), onOpenPdfExport: vi.fn(), onMarkSent: vi.fn(), onNotify: vi.fn() };
+  const quote: Quotation = { ...h.os.state.quotations[0], id: 'quote-a', customerEmail: 'customer@example.com', salesOwnerEmail: 'copy@example.com' };
+  return { open: true, quote, company: h.os.state.company as CompanySettings, lang: 'vi' as const, onClose: vi.fn(), onOpenPdfExport: vi.fn(), onMarkSent: vi.fn(), onNotify: vi.fn() };
 }
 
 describe('email composition session and attachment safety', () => {
@@ -169,7 +186,9 @@ describe('email composition session and attachment safety', () => {
     let tree = render(() => QuoteEmailModal(props));
     elements(tree).find((node) => node.props.placeholder === 'manager@company.com').props.onChange({ target: { value: 'private-bcc@example.com' } });
     tree = render(() => QuoteEmailModal(props));
-    const reading = elements(tree).find((node) => node.type === 'input' && node.props.type === 'file').props.onChange({ target: { files: [new File(['%PDF-1.4'], 'private-a.pdf')], value: 'file' } });
+    const fileRead = deferred<ArrayBuffer>();
+    const file = { name: 'private-a.pdf', size: 8, arrayBuffer: () => fileRead.promise };
+    const reading = elements(tree).find((node) => node.type === 'input' && node.props.type === 'file').props.onChange({ target: { files: [file], value: 'file' } });
     tree = render(() => QuoteEmailModal(props));
     expect(smtpButton(tree).props.disabled).toBe(true);
     await smtpButton(tree).props.onClick();
@@ -177,7 +196,7 @@ describe('email composition session and attachment safety', () => {
     await flush();
     props.quote = { ...props.quote, id: 'quote-b', customerEmail: 'customer-b@example.com' };
     tree = render(() => QuoteEmailModal(props));
-    h.readers[0].finish();
+    fileRead.resolve(new TextEncoder().encode('%PDF-1.4').buffer);
     await reading;
     tree = render(() => QuoteEmailModal(props));
     h.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, messageId: 'smtp-b', accepted: ['customer-b@example.com', 'copy@example.com'], rejected: [] })));
@@ -186,6 +205,80 @@ describe('email composition session and attachment safety', () => {
     expect(payload.attachments).toEqual([]);
     expect(payload.bcc).toEqual([]);
     expect(payload.to).toEqual(['customer-b@example.com']);
+  });
+
+  it('accepts the generated PDF without sending, then sends only the explicit attachment fields on click', async () => {
+    const props = quoteProps();
+    const preparedAttachment = createQuotePdfAttachment(new TextEncoder().encode('%PDF-1.4\n%%EOF'), 'selected-layout.pdf', {
+      actorId: h.os.currentUser.id, quoteId: props.quote.id, contentRevision: quoteAttachmentRevision(props.quote, props.company),
+    }, { source: 'generated', language: 'en', uiLanguage: 'vi' });
+    let tree = render(() => QuoteEmailModal({ ...props, preparedAttachment }));
+    replayEffects(); // The production entry wraps the app in React StrictMode.
+    tree = render(() => QuoteEmailModal({ ...props, preparedAttachment }));
+    expect(textOf(tree)).toContain('selected-layout.pdf');
+    expect(elements(tree).find((node) => node.type === 'textarea').props.value).toContain('Dear ');
+    expect(h.fetch).not.toHaveBeenCalled();
+    expect(props.onMarkSent).not.toHaveBeenCalled();
+    h.fetch.mockResolvedValueOnce(new Response(JSON.stringify({ ok: true, messageId: 'smtp-generated', accepted: ['customer@example.com', 'copy@example.com'], rejected: [] })));
+    await smtpButton(tree).props.onClick();
+    const payload = JSON.parse(h.fetch.mock.calls[0][1].body);
+    expect(payload.attachments).toEqual([{ filename: preparedAttachment.filename, contentBase64: preparedAttachment.contentBase64, contentType: 'application/pdf' }]);
+    expect(JSON.stringify(payload)).not.toContain('contentRevision');
+    expect(JSON.stringify(payload)).not.toContain(h.os.currentUser.id);
+    expect(props.onMarkSent).toHaveBeenCalledOnce();
+  });
+
+  it('removes a generated PDF after a same-version price edit and does not revive it when that edit is undone', () => {
+    const props = quoteProps();
+    const original = props.quote;
+    const preparedAttachment = createQuotePdfAttachment(new TextEncoder().encode('%PDF-1.4'), 'old-price.pdf', {
+      actorId: h.os.currentUser.id, quoteId: props.quote.id, contentRevision: quoteAttachmentRevision(props.quote, props.company),
+    }, { source: 'generated', uiLanguage: 'vi' });
+    expect(textOf(render(() => QuoteEmailModal({ ...props, preparedAttachment })))).toContain('old-price.pdf');
+    props.quote = { ...original, options: original.options.map((option) => ({ ...option, lines: option.lines.map((line) => ({ ...line, unitSell: line.unitSell + 1 })) })) };
+    let tree = render(() => QuoteEmailModal({ ...props, preparedAttachment }));
+    expect(textOf(tree)).not.toContain('old-price.pdf');
+    expect(textOf(tree)).toContain('PDF cũ đã được gỡ');
+    props.quote = original;
+    tree = render(() => QuoteEmailModal({ ...props, preparedAttachment }));
+    expect(textOf(tree)).not.toContain('old-price.pdf');
+    expect(h.fetch).not.toHaveBeenCalled();
+  });
+
+  it('does not mark a newly edited quotation sent when an earlier SMTP response arrives', async () => {
+    const props = quoteProps();
+    const pending = deferred<Response>();
+    h.fetch.mockReturnValue(pending.promise);
+    const sending = smtpButton(render(() => QuoteEmailModal(props))).props.onClick();
+    await vi.waitFor(() => expect(h.fetch).toHaveBeenCalledOnce());
+    props.quote = { ...props.quote, notes: 'This edit was not in the sent PDF' };
+    render(() => QuoteEmailModal(props));
+    pending.resolve(new Response(JSON.stringify({ ok: true, messageId: 'old-quote-delivery', accepted: ['customer@example.com', 'copy@example.com'], rejected: [] })));
+    await sending;
+    expect(props.onMarkSent).not.toHaveBeenCalled();
+    expect(props.onClose).not.toHaveBeenCalled();
+    expect(props.onNotify).not.toHaveBeenCalled();
+    expect(h.clearAttempt).not.toHaveBeenCalled();
+  });
+
+  it.each(['account', 'unmount'] as const)('drops a manual upload completed after %s changes', async (change) => {
+    const props = quoteProps();
+    const fileRead = deferred<ArrayBuffer>();
+    let tree = render(() => QuoteEmailModal(props));
+    const reading = elements(tree).find((node) => node.type === 'input' && node.props.type === 'file').props.onChange({
+      target: { files: [{ name: 'private.pdf', size: 8, arrayBuffer: () => fileRead.promise }], value: 'file' },
+    });
+    if (change === 'account') {
+      h.os.currentUser = { ...h.os.currentUser, id: 'another-account' };
+      h.auth.currentUser = { uid: 'another-account' };
+      tree = render(() => QuoteEmailModal(props));
+    } else unmount();
+    const writes = h.stateWrites;
+    fileRead.resolve(new TextEncoder().encode('%PDF-1.4').buffer);
+    await reading;
+    expect(h.stateWrites).toBe(writes);
+    if (change === 'account') expect(textOf(render(() => QuoteEmailModal(props)))).not.toContain('private.pdf');
+    expect(h.fetch).not.toHaveBeenCalled();
   });
 
   it('does not save a failed send as a draft after switching accounts', async () => {
@@ -258,4 +351,80 @@ describe('email composition session and attachment safety', () => {
     expect(h.stateWrites).toBe(stateWrites);
     expect(h.storageWrites).toHaveBeenCalledTimes(storageWrites);
   });
+});
+
+function pdfProps() {
+  const props = quoteProps();
+  return { open: props.open, quote: props.quote, company: props.company, lang: props.lang,
+    onClose: vi.fn(), onNotify: vi.fn(), onOpenEmail: vi.fn() };
+}
+async function renderPdf(props: ReturnType<typeof pdfProps>) {
+  render(() => QuotePdfTemplateModal(props));
+  await flush(); // Finish the local template analysis; no image or network is loaded in this harness.
+  const tree = render(() => QuotePdfTemplateModal(props));
+  const sheet = elements(tree).find((node) => node.props.ref && node.props.style?.transform?.startsWith('scale('));
+  sheet.props.ref.current = { cloneNode: () => ({ snapshot: 'selected-template-sheet' }) };
+  return tree;
+}
+const attachButton = (tree: unknown) => elements(tree).find((node) => node.type === 'button' && textOf(node) === 'Đính kèm vào email');
+
+describe('PDF generation to email handoff', () => {
+  it('captures the selected paper and layout, hands off its PDF/language, and never downloads or sends automatically', async () => {
+    const props = pdfProps();
+    const bytes = new TextEncoder().encode('%PDF-1.4\n%%EOF');
+    const pdf = { output: vi.fn(() => bytes.buffer), save: vi.fn() };
+    h.capturePdf.mockResolvedValue(pdf);
+    let tree = await renderPdf(props);
+    elements(tree).find((node) => node.type === 'select' && node.props.value === 'A4').props.onChange({ target: { value: 'LETTER' } });
+    elements(tree).find((node) => node.type === 'select' && node.props.value === 'bilingual').props.onChange({ target: { value: 'en' } });
+    elements(tree).find((node) => node.type === 'select' && node.props.value === 'sunrise-classic').props.onChange({ target: { value: 'modern' } });
+    tree = render(() => QuotePdfTemplateModal(props));
+    attachButton(tree).props.onClick();
+    await flush();
+    expect(h.capturePdf).toHaveBeenCalledWith({ snapshot: 'selected-template-sheet' }, expect.objectContaining({ paper: 'LETTER', widthMm: 215.9, heightMm: 279.4 }));
+    expect(pdf.output).toHaveBeenCalledWith('arraybuffer');
+    expect(props.onOpenEmail).toHaveBeenCalledWith(expect.objectContaining({
+      quoteId: props.quote.id, actorId: h.os.currentUser.id, contentBase64: btoa('%PDF-1.4\n%%EOF'),
+      source: 'generated', language: 'en', contentType: 'application/pdf',
+    }));
+    expect(props.onClose).toHaveBeenCalledOnce();
+    expect(pdf.save).not.toHaveBeenCalled();
+    expect(h.fetch).not.toHaveBeenCalled();
+  });
+
+  it.each(['quote', 'content', 'company', 'layout', 'account', 'auth-session', 'close', 'unmount', 'quote-away-and-back'] as const)(
+    'discards a capture that finishes after a %s change', async (change) => {
+      h.os.cloudAuthActive = true;
+      const props = pdfProps();
+      const pending = deferred<unknown>();
+      h.capturePdf.mockReturnValue(pending.promise);
+      let tree = await renderPdf(props);
+      attachButton(tree).props.onClick();
+      expect(h.capturePdf).toHaveBeenCalledOnce();
+      if (change === 'quote') props.quote = { ...props.quote, id: 'quote-b' };
+      if (change === 'content') props.quote = { ...props.quote, notes: 'Changed without bumping version' };
+      if (change === 'company') props.company = { ...props.company, companyName: 'New legal sender' };
+      if (change === 'layout') elements(tree).find((node) => node.type === 'select' && node.props.value === 'bilingual').props.onChange({ target: { value: 'en' } });
+      if (change === 'account') h.os.currentUser = { ...h.os.currentUser, id: 'another-account' };
+      if (change === 'auth-session') h.auth.currentUser = { uid: h.os.currentUser.id };
+      if (change === 'close') props.open = false;
+      if (change === 'quote-away-and-back') {
+        const original = props.quote;
+        props.quote = { ...original, id: 'quote-b' };
+        render(() => QuotePdfTemplateModal(props));
+        props.quote = original;
+      }
+      if (change === 'unmount') unmount();
+      else tree = render(() => QuotePdfTemplateModal(props));
+      const pdf = { output: vi.fn(), save: vi.fn() };
+      pending.resolve(pdf);
+      await flush();
+      expect(props.onOpenEmail).not.toHaveBeenCalled();
+      expect(props.onClose).not.toHaveBeenCalled();
+      expect(props.onNotify).not.toHaveBeenCalled();
+      expect(pdf.output).not.toHaveBeenCalled();
+      expect(pdf.save).not.toHaveBeenCalled();
+      expect(h.fetch).not.toHaveBeenCalled();
+    },
+  );
 });

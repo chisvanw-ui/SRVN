@@ -1,6 +1,6 @@
 import { chromium } from 'playwright';
 import assert from 'node:assert/strict';
-import { mkdir } from 'node:fs/promises';
+import { mkdir, writeFile } from 'node:fs/promises';
 import { createServer } from 'vite';
 
 // A dedicated loopback Vite server keeps this fixture independent from live APIs.
@@ -17,6 +17,12 @@ let page;
 try {
   browser = await chromium.launch({ headless: true, ...(process.env.SRVN_CHROMIUM_PATH ? { executablePath: process.env.SRVN_CHROMIUM_PATH } : {}), args: ['--no-sandbox'] });
   page = await browser.newPage({ viewport: { width: 1440, height: 1100 }, acceptDownloads: true });
+  let smtpRequests = 0;
+  let firestoreRequests = 0;
+  page.on('request', (request) => {
+    if (new URL(request.url()).pathname === '/api/email/send') smtpRequests += 1;
+    if (new URL(request.url()).hostname === 'firestore.googleapis.com') firestoreRequests += 1;
+  });
   await page.route('**/*', (route) => {
     const requestUrl = new URL(route.request().url());
     return ['127.0.0.1', 'localhost'].includes(requestUrl.hostname) || ['data:', 'blob:'].includes(requestUrl.protocol)
@@ -40,8 +46,84 @@ try {
   await page.screenshot({ path: 'test-results/pdf-desktop.png', fullPage: true });
   await page.setViewportSize({ width: 390, height: 844 });
   await page.screenshot({ path: 'test-results/pdf-mobile.png', fullPage: true });
+
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  await page.getByRole('button', { name: 'Đính kèm vào email', exact: true }).click();
+  const attachmentChip = page.getByRole('status', { name: 'PDF đính kèm', exact: true });
+  await attachmentChip.waitFor({ timeout: 90000 });
+  const attached = await page.evaluate(() => window.__pdfAttachment);
+  assert.equal(attached.source, 'generated');
+  assert.equal(attached.language, 'bilingual');
+  assert.ok(!attached.contentRevision.includes('987654321'), 'Internal purchase prices must not enter the public revision key');
+  const attachedBytes = Buffer.from(attached.contentBase64, 'base64');
+  assert.equal(attachedBytes.length, attached.byteLength);
+  assert.ok(attachedBytes.length <= 8 * 1024 * 1024);
+  assert.equal(attachedBytes.subarray(0, 5).toString(), '%PDF-');
+  await writeFile('test-results/quotation-attached.pdf', attachedBytes);
+  await page.screenshot({ path: 'test-results/pdf-email-desktop.png', fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await attachmentChip.scrollIntoViewIfNeeded();
+  assert.equal(await attachmentChip.evaluate((element) => {
+    const box = element.getBoundingClientRect();
+    return box.left >= 0 && box.right <= window.innerWidth && element.scrollWidth <= element.clientWidth;
+  }), true, 'A long attached PDF filename must wrap inside the mobile viewport');
+  await page.screenshot({ path: 'test-results/pdf-email-mobile.png', fullPage: true });
+  assert.equal(smtpRequests, 0, 'Attaching a PDF must not send an email automatically');
+
+  await page.evaluate(() => window.__pdfHarness.changeContent());
+  await attachmentChip.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => window.__pdfAttachment === null);
+  await page.setViewportSize({ width: 1440, height: 1100 });
+  await page.evaluate(() => window.__pdfHarness.openPdf());
+  await page.getByRole('button', { name: 'Đính kèm vào email', exact: true }).click();
+  await attachmentChip.waitFor({ timeout: 90000 });
+  await page.evaluate(() => window.__pdfHarness.changeQuote());
+  await attachmentChip.waitFor({ state: 'hidden' });
+  await page.waitForFunction(() => window.__pdfAttachment === null);
+  assert.equal(await page.evaluate(() => Boolean(window.__pdfMarkedSent)), false);
+  assert.equal(smtpRequests, 0);
+  console.log('PASS: selected-template PDF attaches to email without sending; content/quotation changes remove stale attachments.');
+
+  await page.goto(new URL('/tests/browser/invites.html', origin).href);
+  const inviteInput = page.getByTestId('bulk-invite-input');
+  await inviteInput.waitFor();
+  const invitationList = await page.evaluate(() => window.__bulkInviteTest.input);
+  await inviteInput.fill(`${invitationList}\nSTAFF01@example.test\nnot-an-email`);
+  assert.match(await page.getByTestId('bulk-invite-summary').innerText(), /Hợp lệ 15.*Trùng 1.*Không hợp lệ 1/s);
+  await page.getByTestId('bulk-invite-create').click();
+  await page.getByTestId('bulk-invite-notice').getByText(/Đã tạo 14 lời mời; 1 dòng chưa tạo được/).waitFor();
+  await page.getByTestId('bulk-invite-retry').click();
+  await page.getByTestId('bulk-invite-notice').getByText(/Đã tạo 15 lời mời/).waitFor();
+  const batch = await page.evaluate(() => window.__bulkInviteTest);
+  assert.equal(batch.created.length, 15);
+  assert.equal(new Set(batch.created).size, 15);
+  assert.equal(batch.maxActive, 1);
+  assert.equal(batch.busy, false);
+  for (const [email, calls] of Object.entries(batch.calls)) {
+    assert.equal(calls, email === 'staff08@example.test' ? 2 : 1, `Retry count for ${email}`);
+  }
+  assert.equal(Object.keys(batch.calls).length, 15, 'Invalid and duplicate rows must not be submitted');
+  // Exercise the real clipboard-denied fallback inside this isolated fixture.
+  await page.evaluate(() => Object.defineProperty(navigator, 'clipboard', {
+    configurable: true, value: { writeText: async () => { throw new Error('Clipboard unavailable in isolated fixture'); } },
+  }));
+  await page.getByTestId('bulk-invite-copy-all').click();
+  const copied = await page.getByRole('textbox', { name: 'Nội dung lời mời để sao chép' }).inputValue();
+  assert.equal((copied.match(/invite=SR-FIXTURE/g) || []).length, 15);
+  await page.screenshot({ path: 'test-results/invites-desktop.png', fullPage: true });
+  await page.setViewportSize({ width: 390, height: 844 });
+  await page.getByTestId('fixture-language').click();
+  await page.getByRole('heading', { name: 'Invite multiple members from a list', exact: true }).waitFor();
+  assert.equal(await page.evaluate(() => document.documentElement.scrollWidth <= window.innerWidth), true, 'Bulk invitations must fit the mobile viewport');
+  await page.screenshot({ path: 'test-results/invites-mobile.png', fullPage: true });
+  await page.getByTestId('fixture-switch-actor').click();
+  await page.waitForFunction(() => document.querySelector('[data-testid="bulk-invite-input"]')?.value === '');
+  assert.equal(await page.locator('[data-result-status]').count(), 0);
+  assert.equal(await page.getByTestId('bulk-invite-copy-all').count(), 0);
+  console.log('PASS: 15 invitations, partial failure/retry, duplicate/invalid exclusion, clipboard fallback, VI/EN, mobile and account reset.');
   assert.deepEqual(failures, []);
-  console.log('PASS: long quotation export, 70 charges, Vietnamese notes, hidden purchase prices and desktop/mobile rendering.');
+  assert.equal(firestoreRequests, 0, 'Browser fixtures must not start live Firestore reads');
+  console.log('PASS: browser workflows completed without live Firebase, SMTP or AI requests.');
 } catch (error) {
   if (page) {
     console.error('Browser export notice:', await page.evaluate(() => window.__pdfNotice || null));

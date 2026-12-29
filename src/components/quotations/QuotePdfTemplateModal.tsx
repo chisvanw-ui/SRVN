@@ -1,5 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { captureQuotePdf } from '../../lib/quotePdfExport';
+import { auth } from '../../lib/firebase';
+import { createQuotePdfAttachment, QuotePdfAttachmentError, quoteAttachmentRevision, type QuotePdfAttachment } from '../../domain/quoteAttachment';
 import {
   CheckCircle2,
   Download,
@@ -51,7 +53,7 @@ interface QuotePdfTemplateModalProps {
   company: CompanySettings;
   lang: Language;
   onNotify?: (title: string, tone?: 'success' | 'info' | 'warning' | 'error') => void;
-  onOpenEmail?: () => void;
+  onOpenEmail?: (attachment: QuotePdfAttachment) => void;
 }
 
 function loadCustomTemplates(): TemplateLayoutProfile[] {
@@ -115,7 +117,13 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
   const [sideMarginMm, setSideMarginMm] = useState<number>(SUNRISE_OFFICIAL_TEMPLATE.safeSideMm);
 
   const [analyzing, setAnalyzing] = useState(false);
-  const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportTask, setExportTask] = useState<{ scope: object; action: 'download' | 'email' } | null>(null);
+  const exportTaskRef = useRef<typeof exportTask>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; exportTaskRef.current = null; };
+  }, []);
   const [autoDetectMsg, setAutoDetectMsg] = useState<string>('');
   const [previewScale, setPreviewScale] = useState<number>(0.68);
 
@@ -162,6 +170,16 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
   const paperDims = PAPER_DIMENSIONS_MM[paperSize];
   const sheetWidthPx = Math.round(paperDims.width * MM_TO_PX);
   const sheetHeightPx = Math.round(paperDims.height * MM_TO_PX);
+  const contentRevision = useMemo(() => quoteAttachmentRevision(quote, company), [quote, company]);
+  // A new scope object also invalidates A -> B -> A changes during an asynchronous capture.
+  const exportScope = useMemo(() => ({}), [
+    open, currentUser.id, currentUser.role, currentUser.status, cloudAuthActive, contentRevision,
+    activeTemplate, layoutStyle, paperSize, pdfLang, densityMode, splitLocal, showCompareOptions,
+    showTerms, showSignatures, topMarginMm, bottomMarginMm, sideMarginMm,
+  ]);
+  const exportScopeRef = useRef(exportScope);
+  exportScopeRef.current = exportScope;
+  const exportingPdf = exportTask?.scope === exportScope;
 
   // Sync margins when user switches template
   useEffect(() => {
@@ -316,39 +334,52 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
     if (selectedTemplateId === id) setSelectedTemplateId(SUNRISE_OFFICIAL_TEMPLATE.id);
   };
 
-  const handleDownloadPdf = async () => {
-    if (!sheetRef.current) return;
-    setExportingPdf(true);
-    const prevGuides = showSafeGuides;
-    setShowSafeGuides(false);
-
-    // Wait a frame so safe guides are hidden before capture
-    await new Promise((r) => setTimeout(r, 80));
-
+  const handleGeneratePdf = async (action: 'download' | 'email') => {
+    if (!open || !sheetRef.current || analyzing || exportTaskRef.current?.scope === exportScope) return;
+    const task = { scope: exportScope, action };
+    const sessionUser = auth.currentUser;
+    if (cloudAuthActive && (!sessionUser || sessionUser.uid !== currentUser.id)) return;
+    const isCurrentExport = () => mountedRef.current && exportScopeRef.current === task.scope &&
+      exportTaskRef.current === task && (!cloudAuthActive ||
+        (sessionUser !== null && auth.currentUser === sessionUser && sessionUser.uid === currentUser.id));
+    exportTaskRef.current = task;
+    setExportTask(task);
     try {
-      const doc = await captureQuotePdf(sheetRef.current, {
+      // Capture a snapshot of the selected layout. The exporter removes safe guides itself.
+      const sheet = sheetRef.current.cloneNode(true) as HTMLDivElement;
+      const fileName = buildPdfFileName(quote);
+      const doc = await captureQuotePdf(sheet, {
         widthPx: sheetWidthPx, heightPx: sheetHeightPx,
         widthMm: paperDims.width, heightMm: paperDims.height,
         topPx: topMarginMm * MM_TO_PX, bottomPx: bottomMarginMm * MM_TO_PX,
-        paper: paperSize, title: buildPdfFileName(quote),
+        paper: paperSize, title: fileName,
       });
-      const fileName = buildPdfFileName(quote);
-      await doc.save(fileName, { returnPromise: true });
-
+      if (!isCurrentExport()) return;
+      if (action === 'email') {
+        const attachment = createQuotePdfAttachment(new Uint8Array(doc.output('arraybuffer')), fileName, {
+          actorId: currentUser.id, quoteId: quote.id, contentRevision,
+        }, { source: 'generated', language: pdfLang, uiLanguage: lang });
+        onOpenEmail?.(attachment);
+        onClose();
+      } else {
+        await doc.save(fileName, { returnPromise: true });
+        if (isCurrentExport()) onNotify?.(
+          lang === 'vi' ? `Đã tải file PDF: ${fileName}` : `Downloaded PDF: ${fileName}`, 'success',
+        );
+      }
+    } catch (error) {
+      if (!isCurrentExport()) return;
       onNotify?.(
-        lang === 'vi' ? `Đã tải file PDF: ${fileName}` : `Downloaded PDF: ${fileName}`,
-        'success'
-      );
-    } catch {
-      onNotify?.(
-        lang === 'vi'
+        error instanceof QuotePdfAttachmentError ? error.message : (lang === 'vi'
           ? 'Không thể tạo PDF trực tiếp trên trình duyệt này — vui lòng dùng nút "In / Lưu PDF (Vector)".'
-          : 'Direct PDF export failed — please use "Print / Save PDF (Vector)".',
+          : 'Direct PDF export failed — please use "Print / Save PDF (Vector)".'),
         'error'
       );
     } finally {
-      setShowSafeGuides(prevGuides);
-      setExportingPdf(false);
+      if (exportTaskRef.current === task) {
+        exportTaskRef.current = null;
+        if (mountedRef.current) setExportTask(null);
+      }
     }
   };
 
@@ -845,28 +876,30 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
           <div className="space-y-2">
             <PrimaryButton
               className="w-full"
-              disabled={exportingPdf}
-              onClick={() => void handleDownloadPdf()}
+              disabled={exportingPdf || analyzing}
+              onClick={() => void handleGeneratePdf('download')}
             >
               {exportingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
               {exportingPdf
                 ? lang === 'vi' ? 'Đang xuất file PDF...' : 'Generating PDF...'
                 : lang === 'vi' ? 'Tải file PDF (.pdf)' : 'Download PDF (.pdf)'}
             </PrimaryButton>
-            <SecondaryButton className="w-full" onClick={handleVectorPrint}>
+            <SecondaryButton className="w-full" disabled={exportingPdf} onClick={handleVectorPrint}>
               <Printer className="w-4 h-4" />
               {lang === 'vi' ? 'In / Lưu PDF sắc nét (Vector)' : 'Print / Save Vector PDF'}
             </SecondaryButton>
             {onOpenEmail && (
               <SecondaryButton
                 className="w-full"
-                onClick={() => {
-                  onClose();
-                  onOpenEmail();
-                }}
+                disabled={exportingPdf || analyzing}
+                onClick={() => void handleGeneratePdf('email')}
               >
-                <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                {lang === 'vi' ? 'Soạn E-mail gửi khách' : 'Compose E-mail to Client'}
+                {exportingPdf && exportTask.action === 'email'
+                  ? <Loader2 className="w-4 h-4 animate-spin" />
+                  : <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />}
+                {exportingPdf && exportTask.action === 'email'
+                  ? (lang === 'vi' ? 'Đang tạo PDF đính kèm…' : 'Preparing PDF attachment…')
+                  : (lang === 'vi' ? 'Đính kèm vào email' : 'Attach to email')}
               </SecondaryButton>
             )}
           </div>

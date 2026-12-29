@@ -602,6 +602,8 @@ export async function createAdminInvite(input: {
   role: Exclude<RoleId, 'super_admin'>;
   expiresInDays: number;
   note?: string;
+  /** Bulk entry must never renew or overwrite any invitation, including revoked/expired ones. */
+  rejectExisting?: boolean;
 }): Promise<CloudUserInvite> {
   const cleanEmail = normalizeInviteEmail(input.email);
   if (!isValidInviteEmail(cleanEmail)) throw new Error('Vui lòng nhập email công ty hợp lệ (tối đa 200 ký tự).');
@@ -621,6 +623,9 @@ export async function createAdminInvite(input: {
     const ref = doc(db, 'invites', inviteId);
     const existingSnap = await transaction.get(ref);
     const existing = existingSnap.exists() ? existingSnap.data() as CloudUserInvite : null;
+    if (existing && input.rejectExisting) {
+      throw Object.assign(new Error('Lời mời đã tồn tại. Mời theo danh sách không thay đổi hoặc cấp lại lời mời cũ.'), { code: 'invite/already-exists' });
+    }
     if (existing && normalizeInviteEmail(existing.email) !== cleanEmail) {
       throw new Error('Email trùng mã định danh với một lời mời cũ. Vui lòng liên hệ quản trị hệ thống; lời mời cũ chưa bị thay đổi.');
     }

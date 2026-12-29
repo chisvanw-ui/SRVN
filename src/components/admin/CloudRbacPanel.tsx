@@ -46,6 +46,8 @@ import {
 } from '../../lib/cloudStore';
 import { CORE_5_ROLES, ROLE_LABELS, isValidManagerRole } from '../../domain/rbac';
 import type { RoleId } from '../../domain/types';
+import type { BulkInviteRow, BulkInviteSettings } from '../../domain/bulkInvitations';
+import { BulkInvitePanel } from './BulkInvitePanel';
 import { buildCompanyInviteLink, inviteExpiryMillis, INVITE_ROLES } from '../../domain/invitationPolicy';
 import { authenticatedFetch } from '../../lib/apiClient';
 import { auth } from '../../lib/firebase';
@@ -103,6 +105,7 @@ export const CloudRbacPanel: React.FC = () => {
   const [inviteDays, setInviteDays] = useState(7);
   const [inviteNote, setInviteNote] = useState('');
   const [creatingInvite, setCreatingInvite] = useState(false);
+  const [bulkInviting, setBulkInviting] = useState(false);
   const [lastInvite, setLastInvite] = useState<CloudUserInvite | null>(null);
   const [deliveryById, setDeliveryById] = useState<Record<string, InviteDeliveryState>>({});
   const [resettingUid, setResettingUid] = useState<string | null>(null);
@@ -451,7 +454,7 @@ export const CloudRbacPanel: React.FC = () => {
 
   const handleCreateInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!firebaseUser || !isCloudAdmin || creatingInvite) return;
+    if (!firebaseUser || !isCloudAdmin || creatingInvite || bulkInviting) return;
     const normalizedEmail = inviteEmail.trim().toLowerCase();
     const existingAccount = users.find((user) => user.email?.toLowerCase() === normalizedEmail && user.status !== 'PENDING');
     if (existingAccount) {
@@ -506,6 +509,41 @@ export const CloudRbacPanel: React.FC = () => {
       setCreatingInvite(false);
       doneSync();
     }
+  };
+
+  const createBulkInvite = async (row: BulkInviteRow, selection: BulkInviteSettings) => {
+    if (!firebaseUser || !isCloudAdmin || profile?.uid !== firebaseUser.uid || profile.status !== 'ACTIVE' || profile.role !== 'super_admin') {
+      throw Object.assign(new Error('Admin access is required to create company invitations.'), { code: 'permission-denied' });
+    }
+    if (users.some((user) => user.email?.trim().toLowerCase() === row.email && user.status !== 'PENDING')) {
+      throw Object.assign(new Error('An active or suspended account already exists. Manage its current profile.'), { code: 'invite/already-exists' });
+    }
+    return createAdminInvite({
+      adminUid: firebaseUser.uid,
+      adminName: profile.displayName || firebaseUser.email || 'Admin',
+      email: row.email,
+      displayName: row.displayName,
+      role: selection.role,
+      departmentId: selection.departmentId,
+      managerId: selection.managerId,
+      expiresInDays: selection.expiresInDays,
+      note: selection.note,
+      rejectExisting: true,
+    });
+  };
+
+  const handleBulkInviteCreated = (created: CloudUserInvite) => {
+    setInvites((current) => [created, ...current.filter((invite) => invite.inviteId !== created.inviteId)]);
+    if (!firebaseUser) return;
+    void writeCloudAuditLog({
+      actorUid: firebaseUser.uid,
+      actorName: profile?.displayName || 'Admin',
+      actorRole: profile?.role || 'super_admin',
+      module: 'admin',
+      action: 'BULK_INVITE_CREATED',
+      summary: `Created invitation for ${created.email} as ${created.role} from a reviewed member list.`,
+      severity: 'INFO',
+    }).catch(() => {});
   };
 
   const handleCheckInviteDelivery = async (invite: CloudUserInvite) => {
@@ -1009,6 +1047,7 @@ export const CloudRbacPanel: React.FC = () => {
           </div>
 
           <form onSubmit={handleCreateInvite} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs items-end">
+            <fieldset disabled={bulkInviting} className="contents">
             <div className="lg:col-span-2">
               <label className="block font-semibold mb-1">{lang === 'vi' ? 'Email công ty *' : 'Company Email *'}</label>
               <input
@@ -1090,7 +1129,24 @@ export const CloudRbacPanel: React.FC = () => {
                 {lang === 'vi' ? 'Tạo lời mời' : 'Invite'}
               </PrimaryButton>
             </div>
+            </fieldset>
           </form>
+
+          <BulkInvitePanel
+            key={firebaseUser?.uid || 'signed-out'}
+            lang={lang}
+            actorId={firebaseUser?.uid || ''}
+            canManage={isCloudAdmin && authStatus === 'ACTIVE' && profile?.status === 'ACTIVE' && profile.role === 'super_admin' && profile.uid === firebaseUser?.uid}
+            disabled={creatingInvite || loading}
+            settings={{ role: inviteRole, departmentId: inviteDept, managerId: inviteManagerId || undefined, expiresInDays: inviteDays, note: inviteNote }}
+            departmentName={state.departments.find((department) => department.id === inviteDept)?.name || inviteDept}
+            directory={users}
+            existingInvites={invites}
+            isSessionCurrent={() => deliverySessionRef.current.mounted && auth.currentUser === firebaseUser}
+            createInvite={createBulkInvite}
+            onCreated={handleBulkInviteCreated}
+            onBusyChange={setBulkInviting}
+          />
 
           <AnimatePresence>
           {lastInvite && lastInvite.status === 'PENDING' && !isInviteExpired(lastInvite) && (

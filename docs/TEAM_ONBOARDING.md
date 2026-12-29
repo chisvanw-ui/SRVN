@@ -4,7 +4,7 @@ Tài liệu mô tả bản thay đổi đang được review. Luồng này chỉ
 
 ## Luồng đề xuất cho đội khoảng 15 người
 
-1. Admin vào **Quản trị → Quản lý người dùng / Cloud RBAC → Lời mời**.
+1. Admin vào **Cài Đặt Hệ Thống & Phân Quyền → Người dùng & RBAC → Mời thành viên vào công ty**.
 2. Nhập email công việc, tên, vai trò, phòng ban và người quản lý. Với Sale Executive, chọn Sale Manager phụ trách; với Sale Manager, chọn Giám đốc hoặc Admin. Chỉ Admin tạo lời mời và cấp vai trò.
 3. Chọn hạn dùng trong khoảng 1–30 ngày. Nên dùng 7 ngày cho nhân sự mới; cấp lại nếu hết hạn. Không dùng một liên kết chung cho nhiều người.
 4. Tạo lời mời. Admin có thể **sao chép liên kết** để gửi qua kênh đã thống nhất, hoặc bấm **Gửi email** nếu SMTP đã được cấu hình. Tạo lời mời không tự gửi email.
@@ -12,6 +12,19 @@ Tài liệu mô tả bản thay đổi đang được review. Luồng này chỉ
 6. Màn hình xác nhận hiển thị vai trò, phòng ban, team và hạn dùng. Nhận lời mời thành công sẽ kích hoạt đúng hồ sơ và đánh dấu lời mời đã dùng trong cùng transaction.
 
 Người dùng đã ACTIVE hoặc SUSPENDED không dùng lời mời để đổi quyền hay tự mở khóa. Admin thực hiện các thay đổi đó trong quản lý thành viên; Giám đốc chỉ gán quản lý trong phạm vi Sales đã quy định.
+
+## Mời nhiều nhân sự từ một danh sách
+
+Trong cùng mục **Mời thành viên vào công ty**, Admin dùng khung **Mời nhiều thành viên từ danh sách**:
+
+1. Chọn vai trò, phòng ban, quản lý và hạn dùng ở các trường phía trên. Các lựa chọn này áp dụng cho lượt tạo tiếp theo; không cấp Admin qua lời mời.
+2. Dán mỗi người một dòng, tối đa **30 dòng không rỗng**, kể cả các dòng trùng hoặc sai. Có thể dùng email thuần, `Nguyễn An <an@example.com>`, hoặc dán hai cột **Tên + Email** từ Excel. Dòng trống được bỏ qua; hệ thống không tự cắt bỏ người thứ 31.
+3. Kiểm tra danh sách xem trước: **Hợp lệ**, **Trùng / đã có**, **Không hợp lệ**. Email được chuẩn hóa chữ thường; tài khoản ACTIVE/SUSPENDED và mọi lời mời đã tồn tại đều được loại khỏi lượt tạo. Lời mời cũ, kể cả đã hết hạn hoặc thu hồi, không bị ghi đè hay cấp mã mới bởi chức năng nhập danh sách.
+4. Bấm **Tạo N lời mời** để xác nhận tạo đúng các dòng hợp lệ. Hệ thống tạo từng lời mời, hiển thị kết quả riêng và giữ các dòng đã thành công khi một dòng khác lỗi. Các trường phân công phía trên được khóa trong lúc đợt đang chạy.
+5. Nếu có lỗi, kiểm tra chi tiết, kết nối và phân công. Có thể chỉnh lựa chọn phía trên rồi bấm **Thử lại N dòng thất bại**; chỉ các dòng thất bại được xử lý lại, các dòng thành công giữ nguyên vai trò và mã đã tạo. Transaction kiểm tra bản ghi cloud hiện tại để không thay đổi lời mời vừa được người khác tạo trong lúc thao tác.
+6. Bấm **Sao chép link** từng người hoặc **Sao chép N liên kết** để chia sẻ qua kênh đã thống nhất. Nếu trình duyệt chặn clipboard, nội dung được hiển thị để sao chép thủ công. Đợt tạo không tự gửi SMTP; muốn gửi email, Admin dùng nút **Gửi email** riêng trong danh sách lời mời như luồng đơn.
+
+**Nhập danh sách mới** chỉ xóa bản xem trước/kết quả đang hiển thị; các lời mời đã tạo vẫn nằm trong danh sách cloud bên dưới. Sau khi đổi tài khoản, đăng xuất hoặc mất quyền Admin, hệ thống dừng các dòng tiếp theo và xóa bản nháp/kết quả của phiên cũ khỏi giao diện. Một transaction đã được gửi có thể hoàn tất; sau khi đăng nhập lại, kiểm tra danh sách lời mời hiện có trước khi chạy lại. Không có thao tác tự thu hồi các lời mời đã tạo thành công.
 
 ## Xử lý các tình huống thường gặp
 

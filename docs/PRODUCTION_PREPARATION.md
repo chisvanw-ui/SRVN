@@ -21,6 +21,7 @@ npm run test:rules
 python3 scripts/package-handoff.py
 npm run build
 npm run test:production
+npm run test:runtime
 ```
 
 Firebase CLI trong lockfile yêu cầu Java 25. Emulator chỉ dùng project `demo-*` và localhost; không thay project ID bằng project thật khi chạy test. `npm test` thông thường bỏ qua các test cần Emulator; phải chạy riêng `npm run test:rules`.
@@ -32,7 +33,9 @@ npx playwright install chromium
 npm run test:browser
 ```
 
-Script tự mở Vite trên loopback trong cùng process và đóng khi hoàn tất; không cần server hay terminal riêng. Có thể đặt SRVN_CHROMIUM_PATH trỏ tới bản Chromium đã cài. `test-results/` chỉ chứa dữ liệu kiểm thử và không được commit hoặc đưa vào image/ZIP. Fixture PDF kiểm tra báo giá dài, tiếng Việt, dòng cuối và không đưa giá mua vào sheet xuất.
+Script tự mở Vite trên loopback trong cùng process và đóng khi hoàn tất; không cần server hay terminal riêng. Có thể đặt SRVN_CHROMIUM_PATH trỏ tới bản Chromium đã cài. `test-results/` chỉ chứa dữ liệu kiểm thử và không được commit hoặc đưa vào image/ZIP. Fixture PDF kiểm tra báo giá dài, đính kèm vào email, bỏ attachment cũ và tên file dài trên mobile. Fixture mời thành viên kiểm tra 15 người, lỗi một phần/retry, clipboard, VI/EN và đổi tài khoản.
+
+`test:runtime` cần ZIP và `dist` đã tạo ở các bước trước. Script tự cài production dependencies vào thư mục tạm ngoài repository; không dùng node_modules của workspace, credential hoặc provider thật. Chi tiết phạm vi và giới hạn nằm trong [RUNTIME_VERIFICATION.md](RUNTIME_VERIFICATION.md). Máy không có Docker vẫn chạy được bước này; kết quả Docker image build/run phải ghi riêng.
 
 ## 3. Firebase và secrets
 

@@ -1,7 +1,9 @@
-import React from 'react';
+import React, { useEffect, useState } from 'react';
 import { createRoot } from 'react-dom/client';
-import { OsProvider } from '../../src/store/OsContext';
+import { OsProvider, useOs } from '../../src/store/OsContext';
 import { QuotePdfTemplateModal } from '../../src/components/quotations/QuotePdfTemplateModal';
+import { QuoteEmailModal } from '../../src/components/quotations/QuoteEmailModal';
+import { isCurrentQuoteAttachment, quoteAttachmentRevision, type QuotePdfAttachment } from '../../src/domain/quoteAttachment';
 import { createInitialSeedState } from '../../src/domain/seedData';
 import '../../src/index.css';
 
@@ -19,7 +21,35 @@ quote.options[0].lines = Array.from({ length: 70 }, (_, index) => ({
   quantity: 1, unitSell: 123.45 + index, unitBuy: 987654321.98,
 }));
 
-createRoot(document.getElementById('root')!).render(
-  <OsProvider><QuotePdfTemplateModal open onClose={() => {}} quote={quote} company={seed.company} lang="vi"
-    onNotify={(message, tone) => { (window as any).__pdfNotice = { message, tone }; }} /></OsProvider>,
-);
+function PdfWorkflowHarness() {
+  const { currentUser } = useOs();
+  const [currentQuote, setCurrentQuote] = useState(quote);
+  const [pdfOpen, setPdfOpen] = useState(true);
+  const [emailOpen, setEmailOpen] = useState(false);
+  const [attachment, setAttachment] = useState<QuotePdfAttachment | null>(null);
+  const notify = (message: string, tone?: string) => { (window as any).__pdfNotice = { message, tone }; };
+  useEffect(() => { (window as any).__pdfAttachment = attachment; }, [attachment]);
+  useEffect(() => {
+    const context = { actorId: currentUser.id, quoteId: currentQuote.id, contentRevision: quoteAttachmentRevision(currentQuote, seed.company) };
+    setAttachment((previous) => isCurrentQuoteAttachment(previous, context) ? previous : null);
+  }, [currentQuote, currentUser.id]);
+  useEffect(() => {
+    (window as any).__pdfHarness = {
+      changeContent: () => setCurrentQuote((previous) => ({ ...previous, notes: `${previous.notes}\nUPDATED_AFTER_PDF` })),
+      changeQuote: () => setCurrentQuote((previous) => ({ ...previous, id: 'different-quotation', quoteNo: 'PDF-OTHER-QUOTE' })),
+      openPdf: () => { setEmailOpen(false); setAttachment(null); setPdfOpen(true); },
+    };
+    return () => { delete (window as any).__pdfHarness; };
+  }, []);
+  return <>
+    <QuotePdfTemplateModal open={pdfOpen} onClose={() => setPdfOpen(false)} quote={currentQuote} company={seed.company} lang="vi"
+      onNotify={notify} onOpenEmail={(prepared) => {
+        setAttachment(prepared); setPdfOpen(false); setEmailOpen(true);
+      }} />
+    <QuoteEmailModal open={emailOpen} onClose={() => { setEmailOpen(false); setAttachment(null); }} quote={currentQuote} company={seed.company} lang="vi"
+      preparedAttachment={attachment} onNotify={notify} onMarkSent={() => { (window as any).__pdfMarkedSent = true; }}
+      onOpenPdfExport={() => { setEmailOpen(false); setAttachment(null); setPdfOpen(true); }} />
+  </>;
+}
+
+createRoot(document.getElementById('root')!).render(<OsProvider><PdfWorkflowHarness /></OsProvider>);

@@ -10,6 +10,8 @@ Trước khi gửi, client và server kiểm tra quản lý hiện tại còn AC
 
 File chính: `CloudRbacPanel.tsx`, `AuthScreen.tsx`, `cloudStore.ts`, `FirebaseAuthContext.tsx`, `invitationPolicy.ts`, `inviteDelivery.ts`, `server/mailService.ts`.
 
+Vòng tiếp theo bổ sung `BulkInvitePanel.tsx` và `bulkInvitations.ts`: dán tối đa 30 người, xem trước email trùng/sai/đã có, tạo tuần tự và thử lại riêng dòng lỗi. Bulk dùng transaction với `rejectExisting: true`, không cấp lại hoặc ghi đè lời mời cũ. Kết quả và nội dung copy bị xóa khi đổi tài khoản; có fallback sao chép thủ công. Tạo lời mời không tự gửi email. Xem [hướng dẫn nhập danh sách](TEAM_ONBOARDING.md).
+
 ## 2. API và AI
 
 API nghiệp vụ xác minh Firebase ID token, email đã xác minh và hồ sơ ACTIVE từ server. Firebase Admin dùng ADC; secrets đọc từ môi trường. QA login mặc định tắt và luôn bị chặn ở production. Frontend gọi API bằng Firebase token và kiểm tra tài khoản sau các bước bất đồng bộ.
@@ -26,6 +28,8 @@ Workspace v2 dùng map payload để rules kiểm tra chủ sở hữu, phạm v
 
 File chính: `firestore.rules`, `firebase-blueprint.json`, `firestore.indexes.json`, `workspaceAccess.ts`, `workspaceProjection.ts`, `workspaceCloudSync.ts`, `OsContext.tsx`, `cloudRecovery.ts`.
 
+Vòng tiếp theo bỏ probe `test/connection` tự chạy khi import Firebase client; khởi tạo SDK không còn đọc một document kiểm tra ngoài nghiệp vụ. Không thêm collection hoặc thay schema ở vòng này.
+
 **Thay đổi không tương thích với workspace payload chuỗi đang lưu:** áp dụng theo [FIRESTORE_V2_ROLLOUT.md](FIRESTORE_V2_ROLLOUT.md), gồm backup, maintenance và kế hoạch chuyển đổi. Script đi kèm chỉ lập kế hoạch offline, không thực hiện ghi migration.
 
 ## 4. Báo giá PDF và email
@@ -36,9 +40,13 @@ SMTP dùng delivery ledger trên Firestore và idempotency key. Timeout hoặc m
 
 File chính: `quotePdfExport.ts`, `pdfPagination.ts`, `QuotePdfTemplateModal.tsx`, `QuoteEmailModal.tsx`, `EmailModule.tsx`, `server/mailService.ts`.
 
+Vòng tiếp theo thêm nút **Đính kèm vào email** ngay trong PDF studio: giữ template/bố cục/ngôn ngữ/tùy chọn đang chọn, tạo PDF rồi mở màn hình soạn thư cho đúng báo giá. Attachment chỉ ở bộ nhớ, gắn tài khoản và nội dung công khai của báo giá/công ty; đổi nội dung, báo giá hoặc phiên sẽ bỏ kết quả cũ. Không gửi metadata nội bộ vào SMTP. Sửa tràn ngang do tên PDF dài trên mobile. Xem [quy trình PDF/email](QUOTATION_PDF_EMAIL.md).
+
 ## 5. Đóng gói và vận hành
 
 Có npm lockfile, Node 24, Dockerfile nhiều stage, preflight môi trường, CI lint/unit/rules/emulator/browser/build/HTTP và job build container. ZIP bàn giao được tạo từ source hiện tại trước build trong Docker/CI; loại secret, credential, output kiểm thử và symlink. Runbook bao gồm Cloud Run, VPS, custom domain, PWA và rollback tương thích schema.
+
+Thêm `npm run test:runtime`: đọc các COPY của runtime stage, cài mới production dependencies vào thư mục tạm ngoài repository, chạy preflight/`node server.ts` và HTTP/PWA smoke dưới guard chặn module ngoài vùng kiểm tra và kết nối provider. Đây là kiểm tra runtime cô lập, **không thay thế build/run Docker image**. CI giữ các gate cũ, bổ sung runtime gate, pin official Actions theo commit SHA và gộp concurrency theo nhánh để tránh chạy trùng push/PR. Không sửa branch protection hoặc quyền repository.
 
 Giữ Trucking trong Quotations và switch dọn dòng tự động; Dashboard không thêm Trucking. Giữ VI/EN, bốn mùa, default, thời tiết, trung tâm PWA và plugin `copy-unbundled-src-assets`.
 

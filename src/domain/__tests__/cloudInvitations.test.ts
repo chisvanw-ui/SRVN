@@ -132,6 +132,35 @@ describe('cloud invitation transactions (isolated client adapter)', () => {
     expect(renewed).toMatchObject({ status: 'PENDING', role: currentInvite.role, managerId: currentInvite.managerId });
   });
 
+  it.each([
+    { status: 'PENDING', expiresAt: '2099-12-30T10:00:00Z' },
+    { status: 'PENDING', expiresAt: '2000-01-01T00:00:00Z' },
+    { status: 'REVOKED', expiresAt: '2000-01-01T00:00:00Z' },
+    { status: 'ACCEPTED', expiresAt: '2099-12-30T10:00:00Z' },
+  ])('bulk creation preserves an existing $status invitation, even if the preview did not know it existed', async (lifecycle) => {
+    // Another action can create/revoke an invitation after the browser preview.
+    // The current record is checked inside the existing transaction.
+    const original = { ...currentInvite, ...lifecycle };
+    fixture.records.set(`invites/${currentInvite.inviteId}`, original);
+    await expect(createAdminInvite({
+      adminUid: 'admin-1', adminName: 'Admin', email: currentInvite.email, displayName: 'New preview name',
+      role: 'sales_manager', departmentId: 'other-department', expiresInDays: 7, rejectExisting: true,
+    })).rejects.toMatchObject({ code: 'invite/already-exists' });
+    expect(fixture.records.get(`invites/${currentInvite.inviteId}`)).toBe(original);
+    expect(fixture.writes).toHaveLength(0);
+  });
+
+  it('preserves the existing single-invite replacement behavior when rejectExisting is omitted', async () => {
+    fixture.records.set(`invites/${currentInvite.inviteId}`, { ...currentInvite, status: 'REVOKED' });
+    const result = await createAdminInvite({
+      adminUid: 'admin-1', adminName: 'Admin', email: currentInvite.email, displayName: 'Updated invitation',
+      role: 'sales_executive', departmentId: 'dept-sales', managerId: 'manager-1', expiresInDays: 7,
+    });
+    expect(result.status).toBe('PENDING');
+    expect(result.inviteCode).not.toBe(currentInvite.inviteCode);
+    expect(fixture.writes).toHaveLength(1);
+  });
+
   it.each(['executive_director', 'super_admin'] as const)('assigns an invited Sale Manager to an active %s', async (role) => {
     fixture.records.set('users/supervisor', { role, status: 'ACTIVE' });
     const result = await createAdminInvite({
