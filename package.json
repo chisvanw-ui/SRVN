@@ -21,7 +21,9 @@
     "test:store-browser": "node scripts/store-browser-smoke.mjs",
     "test:private-files-browser": "node scripts/private-files-browser-smoke.mjs",
     "test:private-files-store-browser": "node scripts/private-files-store-browser-smoke.mjs",
-    "test:runtime": "node scripts/runtime-smoke.mjs"
+    "test:runtime": "node scripts/runtime-smoke.mjs",
+    "quality:local": "node scripts/local-quality-gates.mjs",
+    "test:quality-local": "node --test scripts/__tests__/localQualityGates.node-test.mjs"
   },
   "dependencies": {
     "@firebase/eslint-plugin-security-rules": "^0.0.2",

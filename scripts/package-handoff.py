@@ -20,6 +20,7 @@ from __future__ import annotations
 
 import json
 import os
+import posixpath
 import re
 import stat
 import tempfile
@@ -56,10 +57,33 @@ EXCLUDE_DIRS = {
     "credentials",
 }
 
-REFERENCED_AISTUDIO_FILES = {
-    "public/assets/aistudio/Add_a_Heading_-_1_a08f5e16.png",
-    "public/assets/aistudio/07102026_KC_HA_TINH_HP-_ONAHAMA.pdf_48d5a785.png",
-}
+PUBLIC_ASSET_ALLOWLIST = json.loads((ROOT / "server/publicAssetAllowlist.json").read_text())
+IMPORTED_PUBLIC_ASSET_ROOT = PUBLIC_ASSET_ALLOWLIST["namespace"]
+if (IMPORTED_PUBLIC_ASSET_ROOT != "assets/aistudio"
+        or not isinstance(PUBLIC_ASSET_ALLOWLIST.get("publicFiles"), list)
+        or not PUBLIC_ASSET_ALLOWLIST["publicFiles"]
+        or any(not isinstance(name, str) or not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", name)
+               for name in PUBLIC_ASSET_ALLOWLIST["publicFiles"])
+        or len(set(PUBLIC_ASSET_ALLOWLIST["publicFiles"])) != len(PUBLIC_ASSET_ALLOWLIST["publicFiles"])
+        or not isinstance(PUBLIC_ASSET_ALLOWLIST.get("codeOnlyFiles"), list)
+        or any(name not in PUBLIC_ASSET_ALLOWLIST["publicFiles"] for name in PUBLIC_ASSET_ALLOWLIST["codeOnlyFiles"])):
+    raise ValueError("Invalid imported public asset allowlist")
+REFERENCED_AISTUDIO_FILES = {f"public/{IMPORTED_PUBLIC_ASSET_ROOT}/{name}" for name in PUBLIC_ASSET_ALLOWLIST["publicFiles"]}
+CODE_ONLY_AISTUDIO_FILES = {f"public/{IMPORTED_PUBLIC_ASSET_ROOT}/{name}" for name in PUBLIC_ASSET_ALLOWLIST["codeOnlyFiles"]}
+
+
+def is_imported_public_asset_path(value: str) -> bool:
+    # Namespace classification matches the server, including Windows aliases.
+    # It never constructs a filesystem lookup. Publication still needs an exact
+    # canonical path from the shared allowlist.
+    segments = [part.split(":")[0].rstrip(" .").lower()
+                for part in posixpath.normpath(value.replace("\\", "/")).split("/") if part]
+    def namespace_at(index: int) -> bool:
+        return segments[index:index + 2] == ["assets", "aistudio"]
+    if namespace_at(0) or (segments[:1] == ["public"] and namespace_at(1)):
+        return True
+    return segments[:1] == ["@fs"] and any(part == "public" and namespace_at(index + 1)
+                                           for index, part in enumerate(segments))
 
 EXCLUDE_FILE_NAMES = {
     ".ds_store", ".envrc", ".npmrc", ".netrc", ".pypirc",
@@ -159,10 +183,10 @@ def should_include(rel_posix: str, code_only: bool) -> bool:
         return False
     if rel_posix.startswith("public/downloads/"):
         return False
-    if rel_posix.startswith("public/assets/aistudio/"):
+    if is_imported_public_asset_path(rel_posix):
         if rel_posix not in REFERENCED_AISTUDIO_FILES:
             return False
-        if code_only and rel_posix != "public/assets/aistudio/Add_a_Heading_-_1_a08f5e16.png":
+        if code_only and rel_posix not in CODE_ONLY_AISTUDIO_FILES:
             return False
     if code_only and rel_posix.startswith("src/assets/images/"):
         return False

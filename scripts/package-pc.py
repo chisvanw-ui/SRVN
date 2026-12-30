@@ -70,6 +70,10 @@ def package_runtime() -> Path:
                         files.extend(current / name for name in sorted(names))
                 for filename in files:
                     rel = filename.relative_to(ROOT).as_posix()
+                    if rel.startswith("dist/") and handoff.is_imported_public_asset_path(rel[len("dist/"):]):
+                        source_asset = "public/" + rel[len("dist/"):]
+                        if source_asset not in handoff.REFERENCED_AISTUDIO_FILES:
+                            raise ValueError("Unreviewed imported media remains in dist; rebuild before packaging")
                     if any(part.lower() in EXCLUDED for part in filename.relative_to(ROOT).parts):
                         continue
                     if handoff.is_secret_env(rel) or handoff.is_credential_path(rel) or rel.lower().endswith(".log"):

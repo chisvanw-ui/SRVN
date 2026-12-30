@@ -5,6 +5,7 @@ import io
 import json
 import os
 from pathlib import Path
+import shutil
 import tempfile
 import unittest
 from unittest.mock import patch
@@ -109,6 +110,69 @@ class PrivateFilesPackaging(unittest.TestCase):
                     runtime.package_runtime()
                 self.assertFalse((self.root / "public/downloads/SRVN_WINDOWS_HOST.zip").exists())
             file.unlink()
+
+    def test_source_and_runtime_use_one_public_media_allowlist(self):
+        imported = self.root / "public/assets/aistudio"
+        imported.mkdir(parents=True)
+        allowed = handoff.PUBLIC_ASSET_ALLOWLIST["publicFiles"]
+        unknown = ("unused-business-document.pdf", "unused-screenshot.png", "unused-recording.mp4")
+        for name in [*allowed, *unknown]:
+            (imported / name).write_bytes(("SYNTHETIC-" + name).encode())
+        (self.root / "server").mkdir()
+        shutil.copyfile(REPOSITORY / "server/publicAssetAllowlist.json", self.root / "server/publicAssetAllowlist.json")
+        archives = handoff.build_archives(self.root)
+        for archive, _, _ in archives:
+            with zipfile.ZipFile(archive) as result:
+                media = {name.removeprefix("sunrise-business-os/public/assets/aistudio/")
+                         for name in result.namelist() if name.startswith("sunrise-business-os/public/assets/aistudio/")}
+                expected = handoff.PUBLIC_ASSET_ALLOWLIST["codeOnlyFiles"] if "code-only" in archive.name else allowed
+                self.assertEqual(media, set(expected))
+                self.assertIn("sunrise-business-os/server/publicAssetAllowlist.json", result.namelist())
+        self.assertEqual({item.name for item in imported.iterdir()}, set([*allowed, *unknown]))
+
+        (self.root / "dist/assets/aistudio").mkdir(parents=True)
+        (self.root / "dist/index.html").write_text("<!doctype html>")
+        for name in allowed:
+            shutil.copyfile(imported / name, self.root / "dist/assets/aistudio" / name)
+        with patch.object(runtime, "ROOT", self.root), patch.object(runtime, "INPUTS", ("package.json", "dist", "server")), contextlib.redirect_stdout(io.StringIO()):
+            archive = runtime.package_runtime()
+        with zipfile.ZipFile(archive) as result:
+            media = {name.removeprefix("SunriseBusinessOS/dist/assets/aistudio/")
+                     for name in result.namelist() if name.startswith("SunriseBusinessOS/dist/assets/aistudio/")}
+            self.assertEqual(media, set(allowed))
+            self.assertIn("SunriseBusinessOS/server/publicAssetAllowlist.json", result.namelist())
+
+    def test_runtime_refuses_stale_dist_with_unreviewed_reference_media(self):
+        (self.root / "dist").mkdir()
+        (self.root / "dist/index.html").write_text("<!doctype html>")
+        aliases = ["assets/aistudio/unused.pdf", "assets/aistudio/unused.png", "assets/aistudio/unused.mp4", "ASSETS/AISTUDIO/unused.pdf"]
+        if os.name != "nt":
+            # POSIX can represent filenames that alias canonical names on NTFS.
+            aliases.extend(["assets/aistudio./unused.png", "assets/aistudio /unused.png", "assets/aistudio::$INDEX_ALLOCATION/unused.png"])
+        for relative in aliases:
+            filename = self.root / "dist" / relative
+            filename.parent.mkdir(parents=True, exist_ok=True)
+            filename.write_bytes(b"SYNTHETIC-UNREVIEWED-REFERENCE")
+            with self.subTest(relative=relative), patch.object(runtime, "ROOT", self.root), patch.object(runtime, "INPUTS", ("package.json", "dist")):
+                with self.assertRaisesRegex(ValueError, "Unreviewed imported media"):
+                    runtime.package_runtime()
+                self.assertFalse((self.root / "public/downloads/SRVN_WINDOWS_HOST.zip").exists())
+            filename.unlink()
+
+    def test_source_excludes_reference_namespace_aliases(self):
+        aliases = ["public/ASSETS/AISTUDIO/unused.png"]
+        if os.name != "nt":
+            aliases.extend(["public/assets/aistudio./unused.png", "public/assets/aistudio /unused.png", "public/assets/aistudio::$INDEX_ALLOCATION/unused.png"])
+        for relative in aliases:
+            filename = self.root / relative
+            filename.parent.mkdir(parents=True, exist_ok=True)
+            filename.write_bytes(b"SYNTHETIC-UNREVIEWED-REFERENCE")
+        archives = handoff.build_archives(self.root)
+        for archive, _, _ in archives:
+            with zipfile.ZipFile(archive) as result:
+                for relative in aliases:
+                    self.assertNotIn("sunrise-business-os/" + relative, result.namelist())
+                self.assertNotIn(b"SYNTHETIC-UNREVIEWED-REFERENCE", b"".join(result.read(name) for name in result.namelist()))
 
     @unittest.skipIf(os.name == "nt", "Symlink privilege is not assumed on Windows")
     def test_source_alias_to_external_data_is_refused_not_packaged(self):

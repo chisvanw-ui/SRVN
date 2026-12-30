@@ -4,12 +4,21 @@ import fs from 'fs';
 import path from 'path';
 import { defineConfig } from 'vite';
 import { VitePWA } from 'vite-plugin-pwa';
+import { filterImportedBuildAssets } from './server/publicAssetPolicy.ts';
 
 export default defineConfig(() => {
   return {
     plugins: [
       react(),
       tailwindcss(),
+      {
+        name: 'filter-imported-public-assets',
+        apply: 'build',
+        writeBundle(outputOptions): void {
+          if (!outputOptions.dir) throw new Error('The public asset filter requires a build output directory.');
+          filterImportedBuildAssets(outputOptions.dir);
+        },
+      },
       VitePWA({
         registerType: 'autoUpdate',
         includeAssets: ['icon.svg', 'apple-touch-icon.png', 'pwa-192x192.png', 'pwa-512x512.png', 'pwa-maskable-512x512.png'],

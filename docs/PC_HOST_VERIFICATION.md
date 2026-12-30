@@ -4,6 +4,14 @@
 
 **Kết luận: đã chuẩn bị source/bộ đóng gói và kiểm tra cục bộ; chưa phát hành online.** Không có kết nối PC, không thay DNS, tạo tunnel, cài Windows service/task, triển khai rules hoặc sửa dữ liệu production trong đợt này. Kết nối SentinelX được đề xuất để truy cập PC; chưa xác nhận có host được đăng ký.
 
+## Bổ sung ngày 30/12/2026 — tài nguyên công khai và CI
+
+Candidate dùng `server/publicAssetAllowlist.json` cho backend, Vite và đóng gói. Chỉ hai media được UI tham chiếu tĩnh đi vào build; 17 media tham khảo còn lại giữ trong repository, không phát hành trong runtime. Bộ đóng gói từ chối `dist` còn media ngoài allowlist, gồm các alias thư mục trên Windows. Máy chủ cũng chặn URL `/public` và `/@fs` của Vite cùng namespace; source downloads vẫn yêu cầu Admin.
+
+Trước rollout cần kiểm kê URL trong custom quote templates/record cũ trên Firestore: chưa đọc dữ liệu thật để loại trừ việc chúng tham chiếu một trong 17 media này. Không tự bật lại toàn namespace hoặc chuyển file nghiệp vụ thành public; nếu có tham chiếu, phải đối soát quyền và nguồn file trước chuyển tiếp. Giữ nguyên source để việc đối soát không làm mất tài liệu.
+
+Hạn mức Actions miễn phí đã hết và ngân sách trả phí chặn usage được xác minh trực tiếp. `npm run quality:local` cung cấp đường kiểm chứng Linux riêng; chưa chạy toàn bộ pipeline trong phiên hiện tại do thiếu Java 25, Chromium hoạt động và Docker. Không xem runner này là nghiệm thu PC Windows. Kết quả cụ thể của gói cuối ở `HANDOFF_STATUS_20261230.json`/`SHA256SUMS_20261230.txt` đi kèm bản bàn giao.
+
 ## Điểm kiểm chứng hiện hành — rà soát độ tin cậy
 
 [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md) ghi finding, cách tái hiện, bản sửa và gate của source hiện tại. Đợt này bổ sung deadline download 90 giây, retry flush trước ACK, Admin/profile transaction, Manager giữ owner của Sale bị khóa, guard local CRUD/phòng ban, gán Manager và lưu cấu hình theo ACK/snapshot, cùng IPC shutdown có hạn. Không thay baseline/version hoặc tự triển khai online.
@@ -90,7 +98,7 @@ Trong đợt trước, source ZIP, runtime ZIP và patch được tạo sau khi 
 ## Những điểm còn chặn việc gọi đây là bản chính thức hoàn chỉnh
 
 1. **Dữ liệu và provider thật:** chưa có quyền/kết nối để xác minh trên PC và Firebase. Không được lấy `/api/health` làm bằng chứng data readiness hoặc tự bật marker.
-2. **CI:** [run 52548672348](https://github.com/chisvanw-ui/SRVN/actions/runs/52548672348) trên baseline `b91834d4` thất bại trước khi có runner (`runner_id=0`, steps rỗng). Connector chưa cho đọc nội dung annotation/quyền runner và phiên gh chưa đăng nhập, nên chưa xác định được nguyên nhân gốc. Bằng chứng và bước xử lý trong [CI_RECOVERY.md](CI_RECOVERY.md); không bỏ gate hoặc gọi local tests là GitHub CI đạt.
+2. **CI — cập nhật 30/12/2026:** đã đọc annotation của [run 52561613944](https://github.com/chisvanw-ui/SRVN/actions/runs/52561613944) tại `69b15837df5ff14bbcbadfc6e6071d54d0d5c9ea`: job chưa được cấp runner (`runner_id=0`, steps rỗng). Đọc Billing của owner cùng ngày xác nhận hạn mức Actions Compute miễn phí đã dùng hết 100% và ngân sách Actions trả phí đang `Usage blocked`; giữ nguyên cấu hình không phát sinh phí. Sau kỳ reset vẫn phải kiểm tra lại khả năng nhận job. Bằng chứng và cách kiểm chứng độc lập bằng `npm run quality:local` trong [CI_RECOVERY.md](CI_RECOVERY.md); không bỏ gate hoặc gọi local tests là GitHub CI đạt. Máy self-hosted không bảo đảm gỡ được hạn chế cấp tài khoản.
 3. **Tệp nghiệp vụ:** phần code/API/client/rules đã triển khai và có gate cục bộ tại [RELIABILITY_REVIEW.md](RELIABILITY_REVIEW.md). Blocker còn lại là nghiệm thu kho NTFS/effective ACL trên PC thật, dữ liệu legacy cần đối soát và backup/restore Firestore + originals; không phải thiếu persistence trong mã nguồn. Tệp chỉ có metadata cần bản gốc còn tồn tại để tải lại. Gate cuối và archive phải khớp SHA công bố.
 4. **Vận hành:** API Connect cũ giữ state RAM. Shutdown mới drain HTTP còn kết nối trong hạn, không bảo đảm background work sau client disconnect hoặc Task Scheduler hard-stop. Giữ chat cloud chính, đối soát SMTP delivery không chắc chắn và kiểm tra phục hồi thực tế.
 

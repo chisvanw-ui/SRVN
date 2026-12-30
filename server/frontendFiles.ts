@@ -4,6 +4,7 @@ import type { Request, RequestHandler, Response } from 'express';
 import type { UserAccount } from '../src/domain/types.ts';
 import { authenticateFirebaseToken, bearerToken, type IdentityDependencies } from './firebaseAuth.ts';
 import { ApiError, sendApiError } from './requestControl.ts';
+import { isAllowedImportedPublicAsset, isImportedPublicAssetPath } from './publicAssetPolicy.ts';
 
 interface FrontendFilesOptions {
   root: string;
@@ -70,8 +71,10 @@ export async function createFrontendFiles(options: FrontendFilesOptions): Promis
       const absolute = path.join(directory, entry.name);
       if (entry.isDirectory()) await scan(absolute, relative);
       else if (entry.isFile()) {
+        const relativePath = relative.join('/');
+        if (isImportedPublicAssetPath(relativePath) && !isAllowedImportedPublicAsset(relativePath)) continue;
         const files = relative.some((segment) => segment.toLowerCase() === 'downloads') ? sourceFiles : publicFiles;
-        files.set('/' + relative.join('/'), absolute);
+        files.set('/' + relativePath, absolute);
       }
     }
   }
@@ -81,6 +84,13 @@ export async function createFrontendFiles(options: FrontendFilesOptions): Promis
     let pathname: string;
     try { pathname = requestPath(req); }
     catch (error) { privateResponse(res); sendApiError(res, error); return; }
+    // This middleware is mounted before Vite as well as production assets.
+    // Refuse reference media even if an old/incorrect build still contains it.
+    if (isImportedPublicAssetPath(pathname) && !isAllowedImportedPublicAsset(pathname.slice(1))) {
+      privateResponse(res);
+      res.status(404).json({ error: 'File not found.' });
+      return;
+    }
     if (!isSourcePath(pathname) && !sourceFiles.has(pathname)) { next(); return; }
     privateResponse(res);
     void (async () => {

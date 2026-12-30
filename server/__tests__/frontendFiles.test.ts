@@ -4,6 +4,7 @@ import { request as httpRequest, type IncomingHttpHeaders, type Server } from 'n
 import { mkdtemp, mkdir, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
+import { createServer as createViteServer, type ViteDevServer } from 'vite';
 import type { DecodedIdToken } from 'firebase-admin/auth';
 import type { UserAccount } from '../../src/domain/types.ts';
 import type { IdentityDependencies } from '../firebaseAuth.ts';
@@ -19,11 +20,21 @@ const PRIVATE_FILES = new Map<string, Buffer>([
 const PUBLIC_ICON = Buffer.from('PUBLIC-PWA-ICON');
 const PUBLIC_IMAGE = Buffer.from('PUBLIC-UNBUNDLED-SOURCE-ASSET');
 const OUTSIDE_SECRET = 'PRIVATE-SRVN-OUTSIDE-ROOT';
+const PUBLIC_IMPORTED_MEDIA = new Map([
+  ['Add_a_Heading_-_1_a08f5e16.png', Buffer.from('PUBLIC-SUNRISE-LOGO')],
+  ['07102026_KC_HA_TINH_HP-_ONAHAMA.pdf_48d5a785.png', Buffer.from('PUBLIC-SUNRISE-TEMPLATE')],
+]);
+const UNREVIEWED_IMPORTED_MEDIA = new Map([
+  ['unused-business-document.pdf', Buffer.from('%PDF-1.7\nUNREVIEWED-IMPORTED-DOCUMENT')],
+  ['unused-screenshot.png', Buffer.from('UNREVIEWED-IMPORTED-SCREENSHOT')],
+  ['unused-recording.mp4', Buffer.from('UNREVIEWED-IMPORTED-RECORDING')],
+]);
 const ADMIN_TOKEN = 'token.firebase.admin';
 let fixtureDirectory = '';
 let root = '';
 let productionServer: Server;
 let developmentServer: Server;
+let developmentVite: ViteDevServer;
 let symlinksAvailable = false;
 let profiles = new Map<string, Record<string, unknown>>();
 let adminMarkers = new Set<string>();
@@ -61,6 +72,17 @@ async function startServer(production: boolean): Promise<Server> {
   const files = await createFrontendFiles({ root, production, identityDependencies, authenticateQa });
   const app = express();
   app.use(files.downloads);
+  if (!production) {
+    // Real Vite exposes /public/ and /@fs/ aliases that express.static does not.
+    // Use only synthetic files and isolated caches; do not load repository env/config.
+    developmentVite = await createViteServer({
+      configFile: false, root: fixtureDirectory, publicDir: root, envDir: fixtureDirectory,
+      cacheDir: path.join(fixtureDirectory, '.vite-cache'), appType: 'spa',
+      optimizeDeps: { noDiscovery: true, include: [] },
+      server: { middlewareMode: true, hmr: false, ws: false, watch: null, fs: { allow: [fixtureDirectory] } },
+    });
+    app.use(developmentVite.middlewares);
+  }
   app.use(files.assets);
   app.use((_req, res) => res.status(404).json({ error: 'not found' }));
   const server = app.listen(0, '127.0.0.1');
@@ -105,14 +127,19 @@ function expectPrivateHeaders(response: HttpResult): void {
 
 beforeAll(async () => {
   fixtureDirectory = await mkdtemp(path.join(tmpdir(), 'srvn-frontend-files-'));
-  root = path.join(fixtureDirectory, 'dist');
+  root = path.join(fixtureDirectory, 'public');
   await mkdir(path.join(root, 'downloads'), { recursive: true });
   await mkdir(path.join(root, 'src/assets/images'), { recursive: true });
+  await mkdir(path.join(root, 'assets/aistudio'), { recursive: true });
   await writeFile(path.join(root, 'index.html'), '<html><body>PUBLIC-PWA-SHELL</body></html>');
+  await writeFile(path.join(fixtureDirectory, 'index.html'), '<html><body>SYNTHETIC-DEVELOPMENT-SHELL</body></html>');
   await writeFile(path.join(root, 'pwa-192x192.png'), PUBLIC_ICON);
   await writeFile(path.join(root, 'src/assets/images/example.png'), PUBLIC_IMAGE);
   await writeFile(path.join(root, 'sw.js'), '/* PUBLIC-SERVICE-WORKER */');
   for (const [filename, bytes] of PRIVATE_FILES) await writeFile(path.join(root, 'downloads', filename), bytes);
+  for (const [filename, bytes] of [...PUBLIC_IMPORTED_MEDIA, ...UNREVIEWED_IMPORTED_MEDIA]) {
+    await writeFile(path.join(root, 'assets/aistudio', filename), bytes);
+  }
   const outside = path.join(fixtureDirectory, 'outside');
   await mkdir(outside);
   await writeFile(path.join(outside, 'secret.txt'), OUTSIDE_SECRET);
@@ -148,6 +175,7 @@ afterAll(async () => {
   for (const server of [productionServer, developmentServer]) {
     if (server) await new Promise<void>((resolve, reject) => server.close((error) => error ? reject(error) : resolve()));
   }
+  await developmentVite?.close();
   if (fixtureDirectory) await rm(fixtureDirectory, { recursive: true, force: true });
 });
 
@@ -283,6 +311,79 @@ describe('Protected source downloads over HTTP', () => {
 });
 
 describe('Public frontend manifest', () => {
+  it('blocks real Vite public and filesystem aliases, including raw imports and encoded paths', async () => {
+    const filename = 'unused-screenshot.png';
+    const aliasPaths = [
+      `/public/assets/aistudio/${filename}`,
+      `/public/assets/aistudio/${filename}?raw`,
+      `/public/assets/aistudio/${filename}?url`,
+      `/public/%61ssets/aistudio/${filename}`,
+      `/public/assets/aistudio./${filename}`,
+      `/@fs${root}/assets/aistudio/${filename}`,
+      `/@fs${root}/assets/aistudio/${filename}?raw`,
+      `/@fs${root}/assets/aistudio/${filename}?import&url`,
+      `/%40fs${root}/assets/%61istudio/${filename}`,
+      `/@fs${root.replace(/\//g, '%2F')}%2Fassets%2Faistudio%2F${filename}`,
+      `/public/assets/aistudio/${[...PUBLIC_IMPORTED_MEDIA.keys()][0]}`,
+      `/@fs${root}/assets/aistudio/${[...PUBLIC_IMPORTED_MEDIA.keys()][0]}`,
+    ];
+    for (const url of aliasPaths) {
+      for (const method of ['GET', 'HEAD']) {
+        const response = await rawRequest(developmentServer, method, url, { headers: { Range: 'bytes=0-15' } });
+        expect(response.status, `${method} ${url}`).toBe(404);
+        expectPrivateHeaders(response);
+        expect(response.body.toString()).not.toContain('UNREVIEWED-IMPORTED');
+      }
+    }
+  });
+
+  it.each([...PUBLIC_IMPORTED_MEDIA])('preserves reviewed UI media %s without requiring authentication', async (filename, bytes) => {
+    for (const server of [productionServer, developmentServer]) {
+      const response = await rawRequest(server, 'GET', `/assets/aistudio/${filename}`);
+      expect(response.status).toBe(200);
+      expect(response.body).toEqual(bytes);
+      expect(response.headers['content-type']).toContain('image/png');
+    }
+    expect(identityDependencies.verifyToken).not.toHaveBeenCalled();
+  });
+
+  it.each([...UNREVIEWED_IMPORTED_MEDIA])('refuses stale-build media %s before public file serving', async (filename, bytes) => {
+    for (const server of [productionServer, developmentServer]) {
+      for (const method of ['GET', 'HEAD']) {
+        const response = await rawRequest(server, method, `/assets/aistudio/${filename}`, { headers: { Range: 'bytes=0-15' } });
+        expect(response.status).toBe(404);
+        expectPrivateHeaders(response);
+        expect(response.headers['content-range']).toBeUndefined();
+        expect(response.body.includes(bytes)).toBe(false);
+      }
+      expect((await rawRequest(server, 'GET', `/assets/aistudio/${filename}`, { token: ADMIN_TOKEN })).status).toBe(404);
+    }
+    expect(identityDependencies.verifyToken).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    '/ASSETS/AISTUDIO/unused-business-document.pdf',
+    '/assets/aistudio/UNUSED-BUSINESS-DOCUMENT.PDF',
+    '/%61ssets/aistudio/unused-business-document.pdf',
+    '/assets/%61istudio/unused-business-document.pdf',
+    '/assets/aistudio%2Funused-business-document.pdf',
+    '/assets/aistudio\\unused-business-document.pdf',
+    '/assets\\aistudio\\unused-business-document.pdf',
+    '/assets/aistudio./unused-business-document.pdf',
+    '/assets/aistudio%20/unused-business-document.pdf',
+    '/assets/aistudio::$INDEX_ALLOCATION/unused-business-document.pdf',
+    '/assets/aistudio/unused-business-document.pdf::$DATA',
+    '/assets/aistudio/%75nused-business-document.pdf',
+    '/assets/other/../aistudio/unused-business-document.pdf',
+    '//assets/aistudio/unused-business-document.pdf',
+  ])('refuses imported-media aliases at %s', async (url) => {
+    for (const server of [productionServer, developmentServer]) {
+      const response = await rawRequest(server, 'GET', url);
+      expect(response.status).toBe(404);
+      expect(response.body.toString()).not.toContain('UNREVIEWED-IMPORTED');
+    }
+  });
+
   it.each([
     ['/pwa-192x192.png', PUBLIC_ICON], ['/src/assets/images/example.png', PUBLIC_IMAGE],
   ])('preserves public installer and unbundled assets at %s', async (url, bytes) => {
