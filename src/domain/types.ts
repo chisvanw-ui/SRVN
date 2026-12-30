@@ -383,6 +383,8 @@ export interface Shipment {
   volumeCbm: number;
   costLines: ShipmentCostLine[];
   commissionRate: number;
+  /** Internal overhead snapshot in USD; absent on historical shipments means 0. */
+  overheadUsd?: number;
   profitApproved: boolean;
   profitApprovedBy?: string;
   profitApprovedAt?: string;
@@ -500,6 +502,15 @@ export interface ChatMessageEditRecord {
   previousText: string;
 }
 
+export interface PrivateFileReceipt {
+  fileId: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  checksumSha256: string;
+  uploadedAt: string;
+}
+
 export interface ChatAttachment {
   id: string;
   documentId?: string;
@@ -509,6 +520,10 @@ export interface ChatAttachment {
   category: DocumentCategory;
   accessLevel: DocumentRecord['accessLevel'];
   uploadStatus: 'UPLOADING' | 'UPLOADED' | 'FAILED';
+  fileId?: string;
+  sizeBytes?: number;
+  checksumSha256?: string;
+  uploadedAt?: string;
   retentionPolicyDays?: number;
   previewSnippet?: string;
   localDataBase64?: string;
@@ -598,6 +613,10 @@ export interface DocumentVersion {
   fileSizeKb: number;
   checksumSha256: string;
   notes: string;
+  fileId?: string;
+  fileName?: string;
+  mimeType?: string;
+  sizeBytes?: number;
 }
 
 export interface DocumentRecord {

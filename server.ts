@@ -1,15 +1,25 @@
 import 'dotenv/config';
 import crypto from 'node:crypto';
 import path from 'node:path';
+import { pathToFileURL } from 'node:url';
 import express from 'express';
-import nodemailer from 'nodemailer';
 import { GoogleGenAI } from '@google/genai';
 
 import { connectStore } from './server/connectStore.ts';
 import { canUserAccessThread, sanitizeChatText } from './src/domain/connectEngine.ts';
 import { compactPricingMessage, normalizePortCode, validateAndNormalizeLane } from './src/domain/portNormalizer.ts';
 import { buildReferenceScheduleFallback } from './src/domain/sailingScheduleReference.ts';
-import type { UserAccount } from './src/domain/types.ts';
+import type { ChatMessage, ChatThreadMeta, UserAccount } from './src/domain/types.ts';
+import { authenticateFirebaseToken, bearerToken, identityToUser, requireAdmin, requireAnyPermission, requireFirebaseAuth } from './server/firebaseAuth.ts';
+import { ApiError, createRateLimiter, requestCancellation, sendApiError, SharedRequestCache, withAbortableTimeout } from './server/requestControl.ts';
+import { formatCooldownMessage, formatGeminiUserError, getQuotaCooldownUntil, isQuotaExceededError, isQuotaInCooldown, runGroundedSearchWithFallback } from './server/groundedSearch.ts';
+import { handleDeliveryStatus, handleInviteEmail, handleWorkspaceEmail, smtpConfigured } from './server/mailService.ts';
+import { loadCloudThreadContext } from './server/cloudChatContext.ts';
+import { createCrmRouter } from './server/crmRoutes.ts';
+import { createFrontendFiles } from './server/frontendFiles.ts';
+import { createPrivateFilesRouter } from './server/privateFilesRoutes.ts';
+import { HttpLifecycle, installProcessShutdown } from './server/httpLifecycle.ts';
+import { assertProductionEnvironment } from './scripts/check-production-env.mjs';
 
 let sharedGeminiClient: GoogleGenAI | null = null;
 let sharedGeminiKey = '';
@@ -26,159 +36,27 @@ function getGeminiClient(): GoogleGenAI {
   return sharedGeminiClient;
 }
 
-function isQuotaExceededError(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /\b(429|RESOURCE_EXHAUSTED)\b|exceeded your current quota|rate.?limit/i.test(msg);
-}
-
-function formatGeminiUserError(err: unknown, lang: 'vi' | 'en'): string {
-  if (isQuotaExceededError(err)) {
-    return lang === 'vi'
-      ? 'Hạn mức tìm kiếm trực tuyến AI (quota) tạm thời đã hết. Hệ thống đang hiển thị dữ liệu dự phòng / nội bộ.'
-      : 'Live AI search quota is temporarily exceeded. Showing reference/internal data instead.';
-  }
-  const msg = err instanceof Error ? err.message : String(err);
-  if (/timeout|etimedout|timed?\s*out|aborted/i.test(msg)) {
-    return lang === 'vi'
-      ? 'Tìm kiếm trực tuyến AI phản hồi chậm (quá thời gian chờ) — hệ thống đang hiển thị dữ liệu tuyến chuẩn tham khảo. Bạn có thể bấm "Thử lại trực tuyến" hoặc dùng chế độ "Nhanh (Nội bộ)".'
-      : 'Live AI search timed out — showing lane reference data instead. You can retry or use Fast (Local) mode.';
-  }
-  const cleaned = msg.replace(/https?:\/\/\S+/g, '').replace(/\s+/g, ' ').trim().slice(0, 180);
-  return cleaned || (lang === 'vi' ? 'Không thể kết nối dịch vụ tìm kiếm trực tuyến.' : 'Unable to reach live search service.');
-}
-
-async function runWithTransientRetry<T>(fn: () => Promise<T>, maxRetries = 1): Promise<T> {
-  let attempt = 0;
-  while (true) {
-    try {
-      return await fn();
-    } catch (err: unknown) {
-      if (isQuotaExceededError(err)) throw err;
-      const msg = err instanceof Error ? err.message : String(err);
-      const isTransient = /\b(500|502|503|504|ETIMEDOUT|ECONNRESET|fetch failed)\b/i.test(msg);
-      if (!isTransient || attempt >= maxRetries) throw err;
-      attempt += 1;
-      await new Promise((r) => setTimeout(r, 350 * attempt));
-    }
-  }
-}
-
-const SEARCH_GROUNDING_MODELS = ['gemini-3.5-flash-lite', 'gemini-helium'] as const;
-const PRIMARY_MODEL_TIMEOUT_MS = 24_000;
-const FALLBACK_MODEL_TIMEOUT_MS = 14_000;
-const SEARCH_TOTAL_BUDGET_MS = 32_000;
-const QUOTA_COOLDOWN_MS = 10 * 60_000;
-let geminiQuotaCooldownUntil = 0;
-
-function isAccountQuotaExhausted(err: unknown): boolean {
-  const msg = err instanceof Error ? err.message : String(err);
-  return /exceeded your current quota|RESOURCE_EXHAUSTED|insufficient_quota|billing/i.test(msg);
-}
-
-function isQuotaInCooldown(): boolean {
-  return Date.now() < geminiQuotaCooldownUntil;
-}
-
-function formatCooldownMessage(lang: 'vi' | 'en'): string {
-  const remainingMin = Math.max(1, Math.ceil((geminiQuotaCooldownUntil - Date.now()) / 60_000));
-  return lang === 'vi'
-    ? `Hạn mức tìm kiếm trực tuyến AI (quota) tạm thời hết — hệ thống chuyển sang chế độ dự phòng nhanh (~${remainingMin} phút nữa mới tự thử lại). Bạn có thể nhập lịch nội bộ hoặc dán nhanh từ Excel ngay tại đây.`
-    : `Live AI search quota is temporarily exhausted — fast fallback is active (~${remainingMin} min cooldown). You can maintain local schedules or paste from Excel right here.`;
-}
-
-function withTimeout<T>(promise: Promise<T>, timeoutMs: number, label: string): Promise<T> {
-  let timer: ReturnType<typeof setTimeout> | undefined;
-  return new Promise<T>((resolve, reject) => {
-    timer = setTimeout(() => {
-      reject(new Error(`Timeout after ${timeoutMs}ms (${label})`));
-    }, timeoutMs);
-    promise.then(
-      (val) => {
-        if (timer) clearTimeout(timer);
-        resolve(val);
-      },
-      (err) => {
-        if (timer) clearTimeout(timer);
-        reject(err);
-      }
-    );
-  });
-}
-
-async function runGroundedSearchWithFallback(
-  ai: GoogleGenAI,
-  params: { systemInstruction: string; input: string; bypassCooldown?: boolean }
-) {
-  if (!params.bypassCooldown && isQuotaInCooldown()) {
-    throw new Error('429 RESOURCE_EXHAUSTED: exceeded your current quota (cooldown active)');
-  }
-  const deadlineAt = Date.now() + SEARCH_TOTAL_BUDGET_MS;
-  let lastError: unknown;
-  for (let idx = 0; idx < SEARCH_GROUNDING_MODELS.length; idx += 1) {
-    const model = SEARCH_GROUNDING_MODELS[idx];
-    const remainingBudget = deadlineAt - Date.now();
-    if (remainingBudget < 4_000) break;
-    const perModelLimit = idx === 0 ? PRIMARY_MODEL_TIMEOUT_MS : FALLBACK_MODEL_TIMEOUT_MS;
-    const attemptTimeout = Math.min(perModelLimit, remainingBudget);
-    try {
-      const interaction = await withTimeout(
-        runWithTransientRetry(
-          () =>
-            ai.interactions.create({
-              model,
-              system_instruction: params.systemInstruction,
-              input: params.input,
-              tools: [{ type: 'google_search' }],
-              generation_config: { thinking_level: model === 'gemini-3.5-flash-lite' ? 'minimal' : 'low' },
-              store: false,
-            }),
-          0
-        ),
-        attemptTimeout,
-        model
-      );
-      geminiQuotaCooldownUntil = 0;
-      return { interaction, model };
-    } catch (err: unknown) {
-      lastError = err;
-      if (isQuotaExceededError(err)) {
-        geminiQuotaCooldownUntil = Date.now() + QUOTA_COOLDOWN_MS;
-        if (isAccountQuotaExhausted(err)) {
-          throw err;
-        }
-        throw err;
-      }
-      const msg = err instanceof Error ? err.message : String(err);
-      if (/Timeout|\b(404|400|500|502|503|504|not found|unsupported|overloaded|unavailable)\b/i.test(msg)) {
-        continue;
-      }
-      throw err;
-    }
-  }
-  throw lastError;
-}
-
-const SCHEDULE_CACHE_TTL_MS = 20 * 60_000;
-const scheduleSearchCache = new Map<string, { expiresAt: number; payload: Record<string, unknown> }>();
+const scheduleSearchRequests = new SharedRequestCache<Record<string, unknown>>({ ttlMs: 20 * 60_000, maxEntries: 200 });
 
 const PORT = Number(process.env.PORT || 3000);
+const LISTEN_HOST = process.env.SRVN_LISTEN_HOST || '0.0.0.0';
 const isProduction = process.env.NODE_ENV === 'production';
+const qaEnabled = !isProduction && process.env.ENABLE_QA_LOGIN === 'true' && Boolean(process.env.QA_DEMO_PASSWORD);
 
 // Ephemeral in-memory HMAC key fallback when SESSION_SECRET is not configured
 const SESSION_SECRET =
   process.env.SESSION_SECRET || crypto.randomBytes(32).toString('hex');
 
-// Synthetic QA password hash generated with scrypt at startup (never hardcoded plaintext secret check)
+// QA access is opt-in for development and has no default password.
 const QA_SALT = crypto.randomBytes(16).toString('hex');
-const QA_DEFAULT_PASS_HASH = crypto
-  .scryptSync(process.env.QA_DEMO_PASSWORD || 'Sunrise@2026', QA_SALT, 32)
-  .toString('hex');
+const QA_DEFAULT_PASS_HASH = qaEnabled
+  ? crypto.scryptSync(process.env.QA_DEMO_PASSWORD!, QA_SALT, 32)
+  : null;
 
 function verifyQaPassword(input: string): boolean {
+  if (!qaEnabled || !QA_DEFAULT_PASS_HASH || input.length > 256) return false;
   const derived = crypto.scryptSync(input, QA_SALT, 32);
-  const expected = Buffer.from(QA_DEFAULT_PASS_HASH, 'hex');
-  if (derived.length !== expected.length) return false;
-  return crypto.timingSafeEqual(derived, expected);
+  return crypto.timingSafeEqual(derived, QA_DEFAULT_PASS_HASH);
 }
 
 function signSessionToken(email: string): string {
@@ -224,29 +102,32 @@ interface AuthedRequest extends express.Request {
   authUser?: UserAccount;
 }
 
-function requireConnectAuth(
+async function requireConnectAuth(
   req: AuthedRequest,
   res: express.Response,
-  next: express.NextFunction
-): void {
-  const authHeader = req.headers.authorization || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7).trim() : '';
-  if (!token) {
-    res.status(401).json({ error: 'Authentication Bearer token required.' });
-    return;
-  }
-  const email = verifySessionToken(token);
-  if (!email) {
-    res.status(401).json({ error: 'Invalid or expired session token.' });
-    return;
-  }
-  const user = connectStore.findUserByEmail(email);
-  if (!user) {
-    res.status(401).json({ error: 'Authenticated user no longer exists.' });
-    return;
-  }
-  req.authUser = user;
-  next();
+  next: express.NextFunction,
+): Promise<void> {
+  try {
+    const token = bearerToken(req);
+    if (qaEnabled && token.split('.').length === 2) {
+      const email = verifySessionToken(token);
+      const user = email ? connectStore.findUserByEmail(email) : undefined;
+      if (!user || user.status !== 'ACTIVE') throw new ApiError(401, 'AUTH_INVALID', 'Invalid QA session.');
+      req.authUser = user;
+    } else {
+      const identity = await authenticateFirebaseToken(token);
+      req.apiIdentity = identity;
+      req.authUser = identityToUser(identity);
+      connectStore.upsertUser(req.authUser);
+    }
+    if (!res.destroyed && !res.writableEnded) next();
+  } catch (error) { sendApiError(res, error); }
+}
+
+async function runAiRequest<T>(req: express.Request, res: express.Response, run: (signal: AbortSignal) => Promise<T>, timeoutMs = 45_000): Promise<T> {
+  const cancellation = requestCancellation(req, res);
+  try { return await withAbortableTimeout(run, timeoutMs, 'Gemini AI request', cancellation.signal); }
+  finally { cancellation.dispose(); }
 }
 
 const KNOWN_QA_EMAILS = new Set([
@@ -258,16 +139,50 @@ const KNOWN_QA_EMAILS = new Set([
   'huy.vu@sunriselogistics.vn',
 ]);
 
-async function startServer() {
+export async function createApp(options: { serveFrontend?: boolean; lifecycle?: HttpLifecycle } = {}) {
   const app = express();
-  app.use(express.json({ limit: '15mb' }));
+  app.disable('x-powered-by');
 
   // Basic security headers (avoid X-Frame-Options to remain compatible with preview iframe)
   app.use((_req, res, next) => {
     res.setHeader('X-Content-Type-Options', 'nosniff');
     res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    if (_req.path === '/api' || _req.path.startsWith('/api/')) res.setHeader('Cache-Control', 'no-store');
     next();
   });
+  if (options.lifecycle) app.use(options.lifecycle.middleware);
+
+  // Source handoffs are private even when their build files live under dist.
+  // Production static responses use an exact file manifest, so Windows aliases
+  // cannot fall through to an unprotected filesystem lookup.
+  const frontendFiles = await createFrontendFiles({
+    root: path.resolve(process.cwd(), isProduction ? 'dist' : 'public'),
+    production: isProduction,
+    authenticateQa: qaEnabled ? (token) => {
+      const email = verifySessionToken(token);
+      return email ? connectStore.findUserByEmail(email) || null : null;
+    } : undefined,
+  });
+  app.use(frontendFiles.downloads);
+
+  // Authenticate before buffering file bodies. Originals are never mounted as static assets.
+  app.use('/api/files', requireFirebaseAuth, requireAnyPermission('documents:view'),
+    createRateLimiter({ maxRequests: 90, windowMs: 60_000 }), createPrivateFilesRouter());
+  app.use(express.json({ limit: '15mb' }));
+
+  // Firebase identity and current membership are verified for every sensitive
+  // API request. Firestore client-side rules do not protect Express routes.
+  const aiLimiter = createRateLimiter({ maxRequests: 30, windowMs: 60_000 });
+  const mailLimiter = createRateLimiter({ maxRequests: 10, windowMs: 60_000 });
+  const inviteLimiter = createRateLimiter({ maxRequests: 5, windowMs: 60_000 });
+  const qaLimiter = createRateLimiter({ maxRequests: 10, windowMs: 60_000 });
+  const crmLimiter = createRateLimiter({ maxRequests: 90, windowMs: 60_000 });
+  app.use('/api/ai', requireFirebaseAuth, requireAnyPermission('ai:use'), aiLimiter);
+  app.use('/api/schedules', requireFirebaseAuth, requireAnyPermission('pricing:view', 'shipment:view'), aiLimiter);
+  app.use('/api/tracking', requireFirebaseAuth, requireAnyPermission('shipment:view'), aiLimiter);
+  app.use('/api/email', requireFirebaseAuth, requireAnyPermission('crm:view', 'pricing:view', 'finance:view'));
+  app.use('/api/invites', requireFirebaseAuth, requireAdmin);
+  app.use('/api/crm', requireFirebaseAuth, requireAnyPermission('crm:view'), crmLimiter, createCrmRouter());
 
   app.get('/api/health', (_req, res) => {
     res.json({
@@ -278,7 +193,11 @@ async function startServer() {
     });
   });
 
-  app.post('/api/auth/login', (req, res) => {
+  app.post('/api/auth/login', qaLimiter, (req, res) => {
+    if (!qaEnabled) {
+      res.status(403).json({ error: 'QA login is disabled. Use Firebase Sign-In.' });
+      return;
+    }
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
     const password = typeof req.body?.password === 'string' ? req.body.password : '';
 
@@ -298,9 +217,9 @@ async function startServer() {
   });
 
   // Preview/dev-only token issuer for QA persona switching (explicitly disabled in production)
-  app.post('/api/auth/preview-token', (req, res) => {
-    if (isProduction) {
-      res.status(403).json({ error: 'Preview persona token endpoint is disabled in production.' });
+  app.post('/api/auth/preview-token', qaLimiter, (req, res) => {
+    if (!qaEnabled) {
+      res.status(403).json({ error: 'Preview persona tokens require explicit development QA configuration.' });
       return;
     }
     const email = typeof req.body?.email === 'string' ? req.body.email.trim().toLowerCase() : '';
@@ -334,7 +253,16 @@ async function startServer() {
     res.flushHeaders?.();
 
     const subId = `sub-${Date.now().toString(36)}-${crypto.randomBytes(3).toString('hex')}`;
-    connectStore.addSubscriber({ id: subId, user, res });
+    const subscriber = { id: subId, user, res };
+    connectStore.addSubscriber(subscriber);
+    const token = req.apiIdentity ? bearerToken(req) : '';
+    const recheck = req.apiIdentity ? setInterval(() => {
+      void authenticateFirebaseToken(token).then((identity) => {
+        subscriber.user = identityToUser(identity);
+        connectStore.upsertUser(subscriber.user);
+      }).catch(() => res.end());
+    }, 60_000) : undefined;
+    const expiry = req.apiIdentity ? setTimeout(() => res.end(), Math.max(1, req.apiIdentity.tokenExpiresAt - Date.now())) : undefined;
 
     res.write(
       `event: ready\ndata: ${JSON.stringify({
@@ -351,10 +279,19 @@ async function startServer() {
       }
     }, 25_000);
 
-    req.on('close', () => {
+    let cleaned = false;
+    const cleanup = () => {
+      if (cleaned) return;
+      cleaned = true;
       clearInterval(heartbeat);
+      if (recheck) clearInterval(recheck);
+      if (expiry) clearTimeout(expiry);
       connectStore.removeSubscriber(subId);
-    });
+    };
+    req.once('close', cleanup);
+    res.once('close', cleanup);
+    res.once('finish', cleanup);
+    options.lifecycle?.trackEventStream(res, cleanup);
   });
 
   app.post('/api/connect/channels', requireConnectAuth, (req: AuthedRequest, res) => {
@@ -523,25 +460,37 @@ async function startServer() {
     res.json({ ok: true, logs: connectStore.getAuditLogs(user) });
   });
 
-  app.post('/api/connect/ai', requireConnectAuth, async (req: AuthedRequest, res) => {
+  app.post('/api/connect/ai', requireConnectAuth, aiLimiter, async (req: AuthedRequest, res) => {
     const user = req.authUser!;
     const threadId = typeof req.body?.threadId === 'string' ? req.body.threadId.trim() : '';
     const mode = typeof req.body?.mode === 'string' ? req.body.mode : 'SUMMARIZE_THREAD';
     const lang = req.body?.lang === 'en' ? 'en' : 'vi';
     const customPrompt = typeof req.body?.prompt === 'string' ? sanitizeChatText(req.body.prompt) : '';
-    const linkedRecordSnapshot = req.body?.linkedRecordSnapshot ?? null;
-    const tasksSnapshot = Array.isArray(req.body?.tasksSnapshot) ? req.body.tasksSnapshot.slice(0, 20) : [];
+    let linkedRecordSnapshot = req.body?.linkedRecordSnapshot ?? null;
+    let tasksSnapshot = Array.isArray(req.body?.tasksSnapshot) ? req.body.tasksSnapshot.slice(0, 20) : [];
 
     if (!threadId) {
       res.status(400).json({ error: 'threadId is required.' });
       return;
     }
 
-    const thread = connectStore.getThread(threadId);
-    if (!thread || !canUserAccessThread(user, thread)) {
-      res.status(403).json({ error: 'RBAC policy denies AI access to this thread.' });
-      return;
-    }
+    let thread: ChatThreadMeta;
+    let authorizedMessages: ChatMessage[];
+    try {
+      if (req.apiIdentity) {
+        const context = await loadCloudThreadContext(req.apiIdentity, threadId,
+          tasksSnapshot.map((task: { id?: unknown }) => typeof task?.id === 'string' ? task.id : '').filter(Boolean));
+        thread = context.thread;
+        authorizedMessages = context.messages;
+        linkedRecordSnapshot = context.linkedRecord;
+        tasksSnapshot = context.tasks;
+      } else {
+        const localThread = connectStore.getThread(threadId);
+        if (!localThread || !canUserAccessThread(user, localThread)) throw new ApiError(403, 'THREAD_FORBIDDEN', 'RBAC policy denies AI access to this thread.');
+        thread = localThread;
+        authorizedMessages = connectStore.getStateForUser(user).messages.filter((message) => message.channel === thread.id);
+      }
+    } catch (error) { sendApiError(res, error); return; }
 
     if (!process.env.GEMINI_API_KEY) {
       res.status(503).json({
@@ -553,8 +502,7 @@ async function startServer() {
 
     try {
       // Collect ONLY messages inside the authorized thread
-      const scopedState = connectStore.getStateForUser(user);
-      const threadMsgs = scopedState.messages
+      const threadMsgs = authorizedMessages
         .filter((m) => m.channel === thread.id && !m.deletedAt)
         .slice(-40)
         .map((m) => ({
@@ -606,15 +554,15 @@ async function startServer() {
         messages: threadMsgs,
       }).slice(0, 20000);
 
-      const interaction = await ai.interactions.create({
-        model: 'gemini-3.5-flash-lite',
+      const interaction = await runAiRequest(req, res, (signal) => ai.interactions.create({
+        model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
         system_instruction: systemInstruction,
         input: `TASK MODE: ${mode}\nINSTRUCTIONS: ${modeInstructions[mode] || modeInstructions.SUMMARIZE_THREAD}\n${
           customPrompt ? `USER NOTE: ${customPrompt}\n` : ''
         }\nSCOPED THREAD CONTEXT:\n${contextJson}`,
         generation_config: { thinking_level: 'low' },
         store: false,
-      });
+      }, { signal, timeout: 45_000, maxRetries: 0 }));
 
       res.json({
         ok: true,
@@ -622,7 +570,8 @@ async function startServer() {
         text: interaction.output_text ?? 'No response returned by Gemini model.',
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unexpected Gemini API error.';
+      if (req.aborted || res.destroyed) return;
+      const message = formatGeminiUserError(err, req.body?.lang === 'en' ? 'en' : 'vi');
       res.status(502).json({ error: `Gemini AI service error: ${message}` });
     }
   });
@@ -664,20 +613,21 @@ async function startServer() {
       ].join('\n');
 
       const contextJson = JSON.stringify(context ?? {}).slice(0, 18000);
-      const interaction = await ai.interactions.create({
-        model: 'gemini-3.5-flash-lite',
+      const interaction = await runAiRequest(req, res, (signal) => ai.interactions.create({
+        model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
         system_instruction: systemInstruction,
-        input: `WORKSPACE CONTEXT (VERIFIED READ-ONLY SNAPSHOT):\n${contextJson}\n\nUSER REQUEST:\n${prompt}`,
+        input: `WORKSPACE CONTEXT (USER-SUPPLIED READ-ONLY SNAPSHOT):\n${contextJson}\n\nUSER REQUEST:\n${prompt}`,
         generation_config: { thinking_level: 'low' },
         store: false,
-      });
+      }, { signal, timeout: 45_000, maxRetries: 0 }));
 
       res.json({
         ok: true,
         text: interaction.output_text ?? 'No textual output returned by model.',
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unexpected Gemini API error.';
+      if (req.aborted || res.destroyed) return;
+      const message = formatGeminiUserError(err, req.body?.lang === 'en' ? 'en' : 'vi');
       res.status(502).json({
         error: `Gemini AI service error: ${message}`,
       });
@@ -854,9 +804,9 @@ async function startServer() {
         requiredFields.push('rfqs');
       }
 
-      const interaction = await runWithTransientRetry(() =>
+      const interaction = await runAiRequest(req, res, (signal) =>
         ai.interactions.create({
-          model: 'gemini-3.5-flash-lite',
+          model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
           system_instruction: systemInstruction,
           input: JSON.stringify({
             targetHint: target,
@@ -877,7 +827,7 @@ async function startServer() {
               required: requiredFields,
             },
           },
-        })
+        }, { signal, timeout: 60_000, maxRetries: 1 }), 60_000
       );
 
       const rawText = interaction.output_text?.trim();
@@ -948,7 +898,8 @@ async function startServer() {
         compactedChars: compactedText.length,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unexpected Gemini API error.';
+      if (req.aborted || res.destroyed) return;
+      const message = formatGeminiUserError(err, lang);
       res.status(502).json({
         error: `Gemini AI service error: ${message}`,
       });
@@ -1082,9 +1033,9 @@ async function startServer() {
         });
       }
 
-      const interaction = await runWithTransientRetry(() =>
+      const interaction = await runAiRequest(req, res, (signal) =>
         ai.interactions.create({
-          model: 'gemini-3.5-flash-lite',
+          model: process.env.GEMINI_MODEL || 'gemini-3.5-flash-lite',
           system_instruction: systemInstruction,
           input: contentBlocks,
           generation_config: {
@@ -1161,7 +1112,7 @@ async function startServer() {
               ],
             },
           },
-        })
+        }, { signal, timeout: 60_000, maxRetries: 1 }), 60_000
       );
 
       const rawText = interaction.output_text?.trim();
@@ -1211,37 +1162,13 @@ async function startServer() {
         elapsedMs: Date.now() - startedAt,
       });
     } catch (err: unknown) {
-      const message = err instanceof Error ? err.message : 'Unexpected Gemini API error.';
+      if (req.aborted || res.destroyed) return;
+      const message = formatGeminiUserError(err, lang);
       res.status(502).json({
         error: `Gemini AI file parser error: ${message}`,
       });
     }
   });
-
-  // Workspace Email (optional server-side SMTP via environment variables)
-  const isSmtpConfigured = () =>
-    Boolean(process.env.SMTP_HOST && process.env.SMTP_USER && process.env.SMTP_PASS);
-
-  const EMAIL_ADDR_RE = /^[^\s@<>(),;:"']+@[^\s@<>(),;:"']+\.[^\s@<>(),;:"']+$/;
-  const stripHeaderChars = (val: string) => val.replace(/[\r\n]+/g, ' ').trim();
-
-  const normalizeRecipients = (input: unknown): string[] => {
-    const rawList = Array.isArray(input)
-      ? input.map((v) => (typeof v === 'string' ? v : ''))
-      : typeof input === 'string'
-      ? input.split(/[,;\s]+/)
-      : [];
-    const seen = new Set<string>();
-    const out: string[] = [];
-    for (const item of rawList) {
-      const cleaned = stripHeaderChars(item).toLowerCase();
-      if (cleaned && EMAIL_ADDR_RE.test(cleaned) && !seen.has(cleaned)) {
-        seen.add(cleaned);
-        out.push(cleaned);
-      }
-    }
-    return out.slice(0, 20);
-  };
 
   // =========================================================================
   // LIVE OCEAN SAILING SCHEDULE SEARCH (Google Search Grounding)
@@ -1252,7 +1179,7 @@ async function startServer() {
     res.json({
       geminiConfigured: Boolean(process.env.GEMINI_API_KEY),
       inCooldown,
-      quotaCooldownUntil: inCooldown ? geminiQuotaCooldownUntil : 0,
+      quotaCooldownUntil: inCooldown ? getQuotaCooldownUntil() : 0,
     });
   });
 
@@ -1281,6 +1208,14 @@ async function startServer() {
       return;
     }
 
+    const validDate = (value: string) => !value || (/^\d{4}-\d{2}-\d{2}$/.test(value)
+      && Number.isFinite(Date.parse(`${value}T00:00:00Z`))
+      && new Date(`${value}T00:00:00Z`).toISOString().slice(0, 10) === value);
+    if (rawPol.length > 120 || rawPod.length > 120 || carrier.length > 100 || !validDate(dateFrom) || !validDate(dateTo)) {
+      res.status(400).json({ error: lang === 'vi' ? 'Cảng, hãng tàu hoặc ngày tra cứu không hợp lệ.' : 'Invalid port, carrier or date filter.' });
+      return;
+    }
+
     if (dateFrom && dateTo && dateFrom > dateTo) {
       const tmp = dateFrom;
       dateFrom = dateTo;
@@ -1300,27 +1235,15 @@ async function startServer() {
       return;
     }
 
-    const cacheKey = [
+    const cacheKey = JSON.stringify([
       polInfo.code || rawPol.toUpperCase(),
       podInfo.code || rawPod.toUpperCase(),
-      carrier || 'ALL',
+      (carrier || 'ALL').toUpperCase(),
       serviceType,
       dateFrom,
       dateTo,
       lang,
-    ].join('|');
-
-    if (mode === 'LIVE' && !forceRefresh) {
-      const cached = scheduleSearchCache.get(cacheKey);
-      if (cached && cached.expiresAt > Date.now()) {
-        res.json({
-          ...cached.payload,
-          sourceMode: 'CACHE',
-          elapsedMs: Date.now() - startedAt,
-        });
-        return;
-      }
-    }
+    ]);
 
     const buildFallbackResponse = (reason: string, extra?: { fastMode?: boolean; inCooldown?: boolean }) => {
       const fallback = buildReferenceScheduleFallback({
@@ -1344,7 +1267,7 @@ async function startServer() {
         sourceMode: 'CARRIER_REF',
         fastMode: Boolean(extra?.fastMode),
         inCooldown,
-        quotaCooldownUntil: inCooldown ? geminiQuotaCooldownUntil : 0,
+        quotaCooldownUntil: inCooldown ? getQuotaCooldownUntil() : 0,
         fallbackReason: reason,
         schedules: fallback.schedules,
         summaryText: fallback.summaryText,
@@ -1377,107 +1300,104 @@ async function startServer() {
       return;
     }
 
-    if (!forceRefresh && isQuotaInCooldown()) {
-      res.json(buildFallbackResponse(formatCooldownMessage(lang), { inCooldown: true }));
-      return;
-    }
-
+    const cancellation = requestCancellation(req, res);
     try {
-      const ai = getGeminiClient();
-      const today = new Date().toISOString().slice(0, 10);
-      const serviceFilterLabel =
-        serviceType === 'DIRECT'
-          ? 'Direct services only'
-          : serviceType === 'TS'
-          ? 'Transshipment (T/S) services'
-          : 'Both Direct and Transshipment (T/S)';
+      const result = await scheduleSearchRequests.get(cacheKey, async (signal) => {
+        const ai = getGeminiClient();
+        const today = new Date().toISOString().slice(0, 10);
+        const serviceFilterLabel =
+          serviceType === 'DIRECT'
+            ? 'Direct services only'
+            : serviceType === 'TS'
+            ? 'Transshipment (T/S) services'
+            : 'Both Direct and Transshipment (T/S)';
 
-      const systemInstruction = [
-        'You are an ocean container sailing schedule specialist inside Sunrise Business OS (a Vietnamese freight forwarder).',
-        `Today is ${today}.`,
-        'Use Google Search to retrieve real, publicly available ocean carrier sailing schedules, service loops, transit times, sailing frequencies, transshipment hubs, and cut-off guidance for the requested POL -> POD lane.',
-        'STRICT ACCURACY RULES:',
-        '1. NEVER invent, guess, or fabricate vessel names, voyage numbers, ETD, ETA, or SI/CY cut-off dates.',
-        '2. Only write specific vessel/voyage/ETD/ETA dates when explicitly present in grounded search results; otherwise write "Theo lịch tuần" (or "Weekly") / "Xác nhận khi booking".',
-        '3. Always distinguish Direct vs Transshipment (T/S) and name the T/S hub port(s) when applicable (e.g. "T/S via SGSIN").',
-        '4. Do NOT instruct the user to leave the app or visit external websites.',
-        `5. Respond concisely in ${lang === 'vi' ? 'Vietnamese' : 'English'} using this EXACT Markdown structure:`,
-        '   ## Tổng quan tuyến',
-        '   (2-3 crisp bullets: Direct vs T/S, Transit Time range, Frequency per week)',
-        '   ## Danh sách tuyến & lịch tàu',
-        '   A single Markdown table with EXACTLY these 8 columns (1 row per carrier/service):',
-        '   | Hãng tàu | Tuyến / Service | Tàu / Chuyến | ETD (POL) | ETA (POD) | Transit (ngày) | Loại tuyến | Ghi chú / Cut-off |',
-        '   | --- | --- | --- | --- | --- | --- | --- | --- |',
-        '   ## Lưu ý khai thác',
-        '   (2-3 crisp bullets on CY/SI cut-off guidance, peak space, or routing notes)',
-      ].join('\n');
+        const systemInstruction = [
+          'You are an ocean container sailing schedule specialist inside Sunrise Business OS (a Vietnamese freight forwarder).',
+          `Today is ${today}.`,
+          'Use Google Search to retrieve real, publicly available ocean carrier sailing schedules, service loops, transit times, sailing frequencies, transshipment hubs, and cut-off guidance for the requested POL -> POD lane.',
+          'STRICT ACCURACY RULES:',
+          '1. NEVER invent, guess, or fabricate vessel names, voyage numbers, ETD, ETA, or SI/CY cut-off dates.',
+          '2. Only write specific vessel/voyage/ETD/ETA dates when explicitly present in grounded search results; otherwise write "Theo lịch tuần" (or "Weekly") / "Xác nhận khi booking".',
+          '3. Always distinguish Direct vs Transshipment (T/S) and name the T/S hub port(s) when applicable (e.g. "T/S via SGSIN").',
+          '4. Do NOT instruct the user to leave the app or visit external websites.',
+          `5. Respond concisely in ${lang === 'vi' ? 'Vietnamese' : 'English'} using this EXACT Markdown structure:`,
+          '   ## Tổng quan tuyến',
+          '   (2-3 crisp bullets: Direct vs T/S, Transit Time range, Frequency per week)',
+          '   ## Danh sách tuyến & lịch tàu',
+          '   A single Markdown table with EXACTLY these 8 columns (1 row per carrier/service):',
+          '   | Hãng tàu | Tuyến / Service | Tàu / Chuyến | ETD (POL) | ETA (POD) | Transit (ngày) | Loại tuyến | Ghi chú / Cut-off |',
+          '   | --- | --- | --- | --- | --- | --- | --- | --- |',
+          '   ## Lưu ý khai thác',
+          '   (2-3 crisp bullets on CY/SI cut-off guidance, peak space, or routing notes)',
+        ].join('\n');
 
-      const queryPrompt = [
-        `Search live container ocean sailing schedules for:`,
-        `- POL (Port of Loading): ${polInfo.label} (${polInfo.code})`,
-        `- POD (Port of Discharge): ${podInfo.label} (${podInfo.code})`,
-        carrier && carrier !== 'ALL' ? `- Preferred Carrier: ${carrier}` : '- Preferred Carrier: Any major ocean carriers serving this lane (Maersk, MSC, CMA CGM, COSCO, ONE, Hapag-Lloyd, Evergreen, Yang Ming, Wan Hai, OOCL, SITC, KMTC, HMM, ZIM, PIL)',
-        dateFrom || dateTo ? `- Target Departure Window: ${dateFrom || today} to ${dateTo || 'next 30 days'}` : `- Target Departure Window: From ${today} (next 2-4 weeks)`,
-        `- Routing Preference: ${serviceFilterLabel}`,
-      ].join('\n');
+        const queryPrompt = [
+          `Search live container ocean sailing schedules for:`,
+          `- POL (Port of Loading): ${polInfo.label} (${polInfo.code})`,
+          `- POD (Port of Discharge): ${podInfo.label} (${podInfo.code})`,
+          carrier && carrier !== 'ALL' ? `- Preferred Carrier: ${carrier}` : '- Preferred Carrier: Any major ocean carriers serving this lane (Maersk, MSC, CMA CGM, COSCO, ONE, Hapag-Lloyd, Evergreen, Yang Ming, Wan Hai, OOCL, SITC, KMTC, HMM, ZIM, PIL)',
+          dateFrom || dateTo ? `- Target Departure Window: ${dateFrom || today} to ${dateTo || 'next 30 days'}` : `- Target Departure Window: From ${today} (next 2-4 weeks)`,
+          `- Routing Preference: ${serviceFilterLabel}`,
+        ].join('\n');
 
-      const { interaction, model } = await runGroundedSearchWithFallback(ai, {
-        systemInstruction,
-        input: queryPrompt,
-        bypassCooldown: forceRefresh,
-      });
+        const { interaction, model } = await runGroundedSearchWithFallback(ai, {
+          systemInstruction,
+          input: queryPrompt,
+          signal,
+        });
 
-      const sourcesMap = new Map<string, { url: string; title: string }>();
-      for (const step of interaction.steps ?? []) {
-        if (step.type === 'model_output') {
-          for (const block of step.content ?? []) {
-            if (block.type === 'text') {
-              for (const ann of block.annotations ?? []) {
-                if (ann.type === 'url_citation' && ann.url && !sourcesMap.has(ann.url)) {
-                  let title = ann.title || '';
-                  if (!title) {
-                    try {
-                      title = new URL(ann.url).hostname.replace(/^www\./, '');
-                    } catch {
-                      title = ann.url;
+        const sourcesMap = new Map<string, { url: string; title: string }>();
+        for (const step of interaction.steps ?? []) {
+          if (step.type === 'model_output') {
+            for (const block of step.content ?? []) {
+              if (block.type === 'text') {
+                for (const ann of block.annotations ?? []) {
+                  if (ann.type === 'url_citation' && ann.url && !sourcesMap.has(ann.url)) {
+                    let title = ann.title || '';
+                    if (!title) {
+                      try {
+                        title = new URL(ann.url).hostname.replace(/^www\./, '');
+                      } catch {
+                        title = ann.url;
+                      }
                     }
+                    sourcesMap.set(ann.url, { url: ann.url, title });
                   }
-                  sourcesMap.set(ann.url, { url: ann.url, title });
                 }
               }
             }
           }
         }
-      }
 
-      const payload = {
-        ok: true,
-        pol: polInfo,
-        pod: podInfo,
-        carrier: carrier || 'ALL',
-        serviceType,
-        sourceMode: 'LIVE_SEARCH',
-        modelUsed: model,
-        summaryText: interaction.output_text?.trim() || '',
-        sources: Array.from(sourcesMap.values()).slice(0, 8),
+        const payload = {
+          ok: true,
+          pol: polInfo,
+          pod: podInfo,
+          carrier: carrier || 'ALL',
+          serviceType,
+          sourceMode: 'LIVE_SEARCH',
+          modelUsed: model,
+          summaryText: interaction.output_text?.trim() || '',
+          sources: Array.from(sourcesMap.values()).slice(0, 8),
+          elapsedMs: Date.now() - startedAt,
+          searchedAt: new Date().toISOString(),
+        };
+
+        return payload;
+      }, { bypassCache: forceRefresh, signal: cancellation.signal });
+      if (!cancellation.signal.aborted) res.json({
+        ...result.value,
+        ...(result.cached ? { sourceMode: 'CACHE' } : {}),
+        coalesced: result.coalesced,
         elapsedMs: Date.now() - startedAt,
-        searchedAt: new Date().toISOString(),
-      };
-
-      if (scheduleSearchCache.size >= 200) {
-        const oldestKey = scheduleSearchCache.keys().next().value;
-        if (oldestKey) scheduleSearchCache.delete(oldestKey);
-      }
-      scheduleSearchCache.set(cacheKey, {
-        expiresAt: Date.now() + SCHEDULE_CACHE_TTL_MS,
-        payload,
       });
-
-      res.json(payload);
     } catch (err: unknown) {
+      if (cancellation.signal.aborted) return;
+      if (err instanceof ApiError) { sendApiError(res, err); return; }
       const reason = isQuotaExceededError(err) ? formatCooldownMessage(lang) : formatGeminiUserError(err, lang);
       res.json(buildFallbackResponse(reason, { inCooldown: isQuotaInCooldown() }));
-    }
+    } finally { cancellation.dispose(); }
   });
 
   // =========================================================================
@@ -1544,6 +1464,7 @@ async function startServer() {
       return;
     }
 
+    const cancellation = requestCancellation(req, res);
     try {
       const ai = getGeminiClient();
       const today = new Date().toISOString().slice(0, 10);
@@ -1580,6 +1501,7 @@ async function startServer() {
       const { interaction } = await runGroundedSearchWithFallback(ai, {
         systemInstruction,
         input,
+        signal: cancellation.signal,
       });
 
       const summaryText = interaction.output_text?.trim() || '';
@@ -1606,10 +1528,11 @@ async function startServer() {
         searchedAt: new Date().toISOString(),
       });
     } catch (err: unknown) {
+      if (cancellation.signal.aborted) return;
       res.status(isQuotaExceededError(err) ? 429 : 502).json({
         error: formatGeminiUserError(err, lang),
       });
-    }
+    } finally { cancellation.dispose(); }
   });
 
   app.post('/api/tracking/cargo', async (req, res) => {
@@ -1644,6 +1567,7 @@ async function startServer() {
       return;
     }
 
+    const cancellation = requestCancellation(req, res);
     try {
       const ai = getGeminiClient();
       const today = new Date().toISOString().slice(0, 10);
@@ -1683,6 +1607,7 @@ async function startServer() {
       const { interaction } = await runGroundedSearchWithFallback(ai, {
         systemInstruction,
         input,
+        signal: cancellation.signal,
       });
 
       res.json({
@@ -1695,93 +1620,29 @@ async function startServer() {
         searchedAt: new Date().toISOString(),
       });
     } catch (err: unknown) {
+      if (cancellation.signal.aborted) return;
       res.status(isQuotaExceededError(err) ? 429 : 502).json({
         error: formatGeminiUserError(err, lang),
       });
-    }
+    } finally { cancellation.dispose(); }
   });
 
   app.get('/api/email/status', (_req, res) => {
-    const configured = isSmtpConfigured();
+    const configured = smtpConfigured();
     res.json({
       configured,
-      fromAddress: configured
-        ? stripHeaderChars(process.env.SMTP_FROM || process.env.SMTP_USER || '')
-        : '',
-      hostLabel: configured ? stripHeaderChars(process.env.SMTP_HOST || '') : '',
+      fromAddress: configured ? String(process.env.SMTP_FROM || process.env.SMTP_USER || '').replace(/[\r\n]/g, '').trim() : '',
+      hostLabel: configured ? String(process.env.SMTP_HOST || '').replace(/[\r\n]/g, '').trim() : '',
     });
   });
-
-  app.post('/api/email/send', async (req, res) => {
-    const to = normalizeRecipients(req.body?.to);
-    const cc = normalizeRecipients(req.body?.cc);
-    const replyToRaw = typeof req.body?.replyTo === 'string' ? stripHeaderChars(req.body.replyTo).toLowerCase() : '';
-    const replyTo = replyToRaw && EMAIL_ADDR_RE.test(replyToRaw) ? replyToRaw : undefined;
-    const subject = typeof req.body?.subject === 'string' ? stripHeaderChars(req.body.subject).slice(0, 220) : '';
-    const body = typeof req.body?.body === 'string' ? req.body.body.trim().slice(0, 40_000) : '';
-
-    if (to.length === 0) {
-      res.status(400).json({ ok: false, error: 'Địa chỉ email người nhận không hợp lệ.' });
-      return;
-    }
-    if (!subject) {
-      res.status(400).json({ ok: false, error: 'Vui lòng nhập tiêu đề email.' });
-      return;
-    }
-    if (!body) {
-      res.status(400).json({ ok: false, error: 'Nội dung email không được để trống.' });
-      return;
-    }
-
-    if (!isSmtpConfigured()) {
-      res.status(200).json({
-        ok: false,
-        configured: false,
-        error:
-          'Máy chủ SMTP chưa được cấu hình (SMTP_HOST / SMTP_USER / SMTP_PASS). Thư đã được lưu nội bộ — bạn có thể gửi ngay qua Gmail hoặc ứng dụng Mail mặc định.',
-      });
-      return;
-    }
-
-    try {
-      const port = Number(process.env.SMTP_PORT || 587);
-      const secure = process.env.SMTP_SECURE === 'true' || port === 465;
-      const transporter = nodemailer.createTransport({
-        host: process.env.SMTP_HOST,
-        port,
-        secure,
-        auth: {
-          user: process.env.SMTP_USER,
-          pass: process.env.SMTP_PASS,
-        },
-      });
-
-      const fromAddress = stripHeaderChars(process.env.SMTP_FROM || process.env.SMTP_USER || '');
-      const info = await transporter.sendMail({
-        from: fromAddress,
-        to,
-        cc: cc.length > 0 ? cc : undefined,
-        replyTo,
-        subject,
-        text: body,
-      });
-
-      res.json({
-        ok: true,
-        configured: true,
-        messageId: info.messageId,
-      });
-    } catch (err: unknown) {
-      const msg = err instanceof Error ? err.message : 'SMTP delivery failed';
-      res.status(502).json({
-        ok: false,
-        configured: true,
-        error: `Không gửi được qua SMTP: ${msg}`,
-      });
-    }
+  app.get('/api/email/deliveries/:key', handleDeliveryStatus);
+  app.post('/api/email/send', mailLimiter, handleWorkspaceEmail);
+  app.post('/api/invites/:inviteId/send', inviteLimiter, handleInviteEmail);
+  app.use('/api', (_req, res) => {
+    res.status(404).json({ error: 'API endpoint not found.' });
   });
 
-  if (!isProduction) {
+  if (options.serveFrontend !== false && !isProduction) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
       plugins: [
@@ -1819,20 +1680,9 @@ async function startServer() {
       appType: 'spa',
     });
     app.use(vite.middlewares);
-  } else {
+  } else if (options.serveFrontend !== false) {
     const distDir = path.resolve(process.cwd(), 'dist');
-    app.use(
-      express.static(distDir, {
-        setHeaders: (res, filePath) => {
-          if (filePath.endsWith('sw.js') || filePath.endsWith('index.html')) {
-            res.setHeader('Cache-Control', 'no-cache, no-store, must-revalidate');
-          }
-          if (filePath.endsWith('sw.js')) {
-            res.setHeader('Service-Worker-Allowed', '/');
-          }
-        },
-      })
-    );
+    app.use(frontendFiles.assets);
     app.get('*', (req, res) => {
       if (req.path.startsWith('/api/')) {
         res.status(404).json({ error: 'API endpoint not found.' });
@@ -1843,9 +1693,30 @@ async function startServer() {
     });
   }
 
-  app.listen(PORT, '0.0.0.0', () => {
-    console.log(`Sunrise Business OS running on http://0.0.0.0:${PORT}`);
-  });
+  return app;
 }
 
-startServer();
+export async function startServer() {
+  // Direct `node server.ts` deployments must enforce the same checks as npm prestart.
+  assertProductionEnvironment();
+  const lifecycle = new HttpLifecycle();
+  const uninstallShutdown = installProcessShutdown(lifecycle);
+  try {
+    const app = await createApp({ lifecycle });
+    const server = app.listen(PORT, LISTEN_HOST, () => {
+      console.log(`Sunrise Business OS running on http://${LISTEN_HOST}:${PORT}`);
+    });
+    lifecycle.attach(server);
+    return server;
+  } catch (error) {
+    uninstallShutdown();
+    throw error;
+  }
+}
+
+if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+  void startServer().catch(() => {
+    console.error('Sunrise server failed to start. Check runtime configuration.');
+    process.exitCode = 1;
+  });
+}

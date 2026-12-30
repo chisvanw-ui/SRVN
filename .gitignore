@@ -6,3 +6,17 @@ coverage/
 *.log
 .env*
 !.env.example
+
+# Local test/emulator outputs
+test-results/
+playwright-report/
+.firebase/
+
+# PC/server credentials belong outside the source tree.
+**/secrets/
+**/.secrets/
+**/*credentials*.json
+**/*service-account*.json
+**/*serviceAccount*.json
+**/cloudflared.token
+**/runtime.env

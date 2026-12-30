@@ -1,3 +1,4 @@
+import { canAccessModule } from './domain/rbac';
 import React, { useEffect } from 'react';
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
 import { Loader2 } from 'lucide-react';
@@ -36,27 +37,36 @@ const queryClient = new QueryClient({
 });
 
 const ModuleRouter: React.FC = () => {
-  const { activeModule, syncCloudUser, reducedMotion } = useOs();
+  const { activeModule, setActiveModule, currentUser, syncCloudUser, reducedMotion } = useOs();
   const { authReady, authStatus, firebaseUser, profile } = useFirebaseAuth();
 
   useEffect(() => {
-    if (authStatus === 'ACTIVE' && firebaseUser && profile) {
+    if (authStatus === 'ACTIVE' && firebaseUser && profile?.uid === firebaseUser.uid) {
       syncCloudUser({
         uid: profile.uid,
         name: profile.displayName,
         email: firebaseUser.email || '',
         role: profile.role,
         departmentId: profile.departmentId,
+        managerId: profile.managerId,
         title: profile.title,
         photoUrl: profile.photoUrl || firebaseUser.photoURL || undefined,
       });
     }
   }, [authStatus, firebaseUser, profile, syncCloudUser]);
 
-  const isLoading = !authReady && authStatus === 'LOADING';
-  const isCloudAuthenticated = authStatus === 'ACTIVE' && Boolean(firebaseUser && profile);
+  const cloudIdentityReady = authStatus === 'ACTIVE' && profile?.status === 'ACTIVE' && Boolean(firebaseUser && profile?.uid === firebaseUser.uid);
+  const identitySynchronized = cloudIdentityReady && currentUser.id === profile?.uid && currentUser.role === profile?.role &&
+    (currentUser.managerId || '') === (profile?.managerId || '');
+  const isLoading = (!authReady && authStatus === 'LOADING') || (cloudIdentityReady && !identitySynchronized);
+  const isCloudAuthenticated = cloudIdentityReady && identitySynchronized;
+
+  useEffect(() => {
+    if (cloudIdentityReady && profile && !canAccessModule(profile.role, activeModule)) setActiveModule('dashboard');
+  }, [cloudIdentityReady, profile, activeModule, setActiveModule]);
 
   const renderModule = () => {
+    if (!profile || !canAccessModule(profile.role, activeModule)) return <div role="alert">Bạn không có quyền truy cập / Access unavailable.</div>;
     switch (activeModule) {
       case 'dashboard':
         return <DashboardModule />;

@@ -1,5 +1,6 @@
 import type {
   CompanySettings,
+  ContainerRecord,
   ContainerType,
   CurrencyCode,
   Customer,
@@ -7,7 +8,9 @@ import type {
   Quotation,
   QuotationRouteOption,
   Shipment,
+  ShipmentCostLine,
 } from './types.ts';
+import { workspaceDocId } from './workspaceAccess.ts';
 
 export const CONTAINER_TEU_MAP: Record<ContainerType, number> = {
   '20DC': 1,
@@ -111,6 +114,18 @@ export function calculateTeu(containers: { type: ContainerType; quantity?: numbe
   );
 }
 
+/** Record an actual container against the quoted equipment before adding extra capacity. */
+export function registerShipmentContainer(containers: ContainerRecord[], container: ContainerRecord): ContainerRecord[] {
+  const containerNo = container.containerNo.trim().toUpperCase();
+  if (!containerNo || containers.some((existing) => existing.containerNo.trim().toUpperCase() === containerNo)) {
+    return containers;
+  }
+  const incoming = { ...container, containerNo, sealNo: container.sealNo.trim().toUpperCase() };
+  const plannedIndex = containers.findIndex((existing) => existing.type === incoming.type && !existing.containerNo.trim());
+  if (plannedIndex === -1) return [...containers, incoming];
+  return containers.map((existing, index) => index === plannedIndex ? { ...incoming, id: existing.id } : existing);
+}
+
 /**
  * ISO 6346 basic container code check (4 uppercase letters ending with U/J/Z + 7 digits).
  */
@@ -163,8 +178,11 @@ export function calculateQuotationOptionFinancials(
 
   for (const line of option.lines) {
     const qty = Math.max(0, line.quantity);
-    const lineBuyUsd = toUsd(line.unitBuy * qty, line.currency, company.usdToCurrency);
-    const lineSellUsd = toUsd(line.unitSell * qty, line.currency, company.usdToCurrency);
+    // Round an invoice line in its original currency before exchanging it, just as
+    // the shipment ledger does. Otherwise fractional quantities can change the
+    // quoted total by a cent when the quote is converted into a shipment.
+    const lineBuyUsd = toUsd(roundCurrency(line.unitBuy * qty, line.currency), line.currency, company.usdToCurrency);
+    const lineSellUsd = toUsd(roundCurrency(line.unitSell * qty, line.currency), line.currency, company.usdToCurrency);
     totalBuyUsd += lineBuyUsd;
     grossSellUsd += lineSellUsd;
   }
@@ -246,6 +264,7 @@ export interface ShipmentFinancialSummary {
   varianceUsd: number;
   grossMarginPct: number;
   commissionUsd: number;
+  overheadUsd: number;
   netProfitUsd: number;
 }
 
@@ -279,7 +298,10 @@ export function calculateShipmentReconciliation(
     actualGrossProfitUsd > 0
       ? roundCurrency(actualGrossProfitUsd * shipment.commissionRate, 'USD')
       : 0;
-  const netProfitUsd = roundCurrency(actualGrossProfitUsd - commissionUsd, 'USD');
+  // Historical shipments do not carry an overhead snapshot; preserve their
+  // previous zero-overhead calculation rather than deriving it from a live quote.
+  const overheadUsd = roundCurrency(Math.max(0, shipment.overheadUsd ?? 0), 'USD');
+  const netProfitUsd = roundCurrency(actualGrossProfitUsd - commissionUsd - overheadUsd, 'USD');
 
   return {
     quotedBuyUsd,
@@ -291,6 +313,7 @@ export function calculateShipmentReconciliation(
     varianceUsd,
     grossMarginPct,
     commissionUsd,
+    overheadUsd,
     netProfitUsd,
   };
 }
@@ -305,7 +328,8 @@ export function buildQuotationIdempotencyKey(quoteId: string, version: number): 
 export function buildShipmentFromQuotation(
   quotation: Quotation,
   existingShipments: Shipment[],
-  opsOwnerName: string
+  opsOwnerName: string,
+  company: Pick<CompanySettings, 'usdToCurrency' | 'minMarginApprovalPct' | 'maxDiscountNoApprovalPct'>,
 ): { shipment: Shipment; duplicate: boolean } {
   const idempotencyKey = buildQuotationIdempotencyKey(quotation.id, quotation.version);
   const existing = existingShipments.find(
@@ -314,35 +338,47 @@ export function buildShipmentFromQuotation(
   if (existing) {
     return { shipment: existing, duplicate: true };
   }
+  if (quotation.convertedShipmentId) {
+    throw new Error('This quotation already references a shipment. Review its history before converting again.');
+  }
 
-  const selectedOption =
-    quotation.options.find((o) => o.id === quotation.selectedOptionId) || quotation.options[0];
+  const selectedOption = quotation.options.find((o) => o.id === quotation.selectedOptionId);
+  if (!selectedOption || !selectedOption.pol.trim() || !selectedOption.pod.trim() || !selectedOption.lines.length) {
+    throw new Error('Select a priced route before converting the quotation.');
+  }
+  if (![quotation.discountValue, quotation.commissionRate, quotation.overheadUsd].every(Number.isFinite)
+    || selectedOption.lines.some((line) =>
+      ![line.quantity, line.unitBuy, line.unitSell, line.unitBuy * line.quantity, line.unitSell * line.quantity].every(Number.isFinite)
+      || line.quantity < 0
+      || (line.currency !== 'USD' && (!Number.isFinite(company.usdToCurrency[line.currency]) || company.usdToCurrency[line.currency] <= 0)))
+    || selectedOption.containers.some((mix) => !Number.isSafeInteger(mix.quantity) || mix.quantity < 0)) {
+    throw new Error('Check the quotation amounts, quantities and exchange rates before converting.');
+  }
 
-  const seq = String(existingShipments.length + 101).padStart(4, '0');
+  // Independent clients may not have received each other's snapshots yet. A
+  // stable document identity lets the existing revision/create rules reject the
+  // competing write instead of persisting two shipments for one quotation.
+  const shipmentId = workspaceDocId('shipment', quotation.id);
+  const seq = shipmentId.slice('shipment__'.length);
   const today = new Date();
-  const etdDate = new Date(today.getTime() + 5 * 86400_000);
-  const etaDate = new Date(etdDate.getTime() + (selectedOption?.transitDays || 18) * 86400_000);
   const fmt = (d: Date) => d.toISOString().slice(0, 10);
 
-  const containers = (selectedOption?.containers || []).flatMap((mix, idx) =>
+  const containers = selectedOption.containers.flatMap((mix, idx) =>
     Array.from({ length: mix.quantity }, (_, i) => ({
       id: `cnt-${seq}-${idx}-${i}`,
-      containerNo: `SRLU${String(4100000 + existingShipments.length * 10 + idx * 3 + i)}`,
-      sealNo: `VN${String(880100 + idx * 10 + i)}`,
+      containerNo: '',
+      sealNo: '',
       type: mix.type,
-      grossWeightKg: mix.type.startsWith('40') ? 21500 : 14200,
-      vgmKg: mix.type.startsWith('40') ? 25300 : 16450,
-      volumeCbm: mix.type === '40HC' ? 62 : mix.type.startsWith('40') ? 54 : 27,
+      grossWeightKg: 0,
+      vgmKg: 0,
+      volumeCbm: 0,
     }))
   );
 
   const teu = calculateTeu(containers);
-  const costLines = (selectedOption?.lines || []).map((line, i) => ({
+  const costLines: ShipmentCostLine[] = selectedOption.lines.map((line, i) => ({
     id: `cl-${seq}-${i}`,
-    category: (i === 0 ? 'FREIGHT' : line.code === 'THC' || line.code === 'DOC' ? 'LOCAL' : 'SURCHARGE') as
-      | 'FREIGHT'
-      | 'SURCHARGE'
-      | 'LOCAL',
+    category: line.category || (i === 0 ? 'FREIGHT' : line.code === 'THC' || line.code === 'DOC' ? 'LOCAL' : 'SURCHARGE'),
     description: `${line.code} - ${line.description}`,
     vendorOrCustomer: selectedOption.carrierName,
     currency: line.currency,
@@ -351,16 +387,25 @@ export function buildShipmentFromQuotation(
     quotedSell: roundCurrency(line.unitSell * line.quantity, line.currency),
     actualSell: roundCurrency(line.unitSell * line.quantity, line.currency),
   }));
+  const financials = calculateQuotationOptionFinancials(selectedOption, quotation, company);
+  if (financials.discountUsd > 0) {
+    // Keep native-currency charge lines intact. A separate USD credit carries
+    // the exact agreed discount into reconciliation and the AR invoice amount.
+    costLines.push({
+      id: `cl-${seq}-discount`, category: 'OTHER',
+      description: `DISCOUNT - ${quotation.quoteNo} (${quotation.discountType === 'PERCENT' ? `${quotation.discountValue}%` : 'USD'})`,
+      vendorOrCustomer: quotation.customerName, currency: 'USD',
+      quotedBuy: 0, actualBuy: 0,
+      quotedSell: -financials.discountUsd, actualSell: -financials.discountUsd,
+    });
+  }
 
   const shipment: Shipment = {
-    id: `shp-${Date.now().toString(36)}`,
-    jobNo: `SR-2026-${seq}`,
-    bookingNo: `BKG-${selectedOption?.carrierName.slice(0, 3).toUpperCase() || 'SUN'}-${seq}`,
-    mblOrMawb:
-      quotation.mode === 'TRUCKING' || quotation.mode === 'INLAND'
-        ? `TRK-${seq}`
-        : `MBL${seq}VNSGN`,
-    hblOrHawb: `SRHBL${seq}`,
+    id: shipmentId,
+    jobNo: `SR-${seq}`,
+    bookingNo: '',
+    mblOrMawb: '',
+    hblOrHawb: '',
     idempotencyKey,
     sourceQuoteId: quotation.id,
     sourceQuoteNo: quotation.quoteNo,
@@ -371,26 +416,21 @@ export function buildShipmentFromQuotation(
     opsOwnerName,
     mode: quotation.mode,
     incoterm: quotation.incoterm,
-    carrierName: selectedOption?.carrierName || (quotation.mode === 'TRUCKING' || quotation.mode === 'INLAND' ? 'Trucking' : 'TBD'),
-    vesselOrFlight:
-      quotation.mode === 'TRUCKING' || quotation.mode === 'INLAND'
-        ? 'Xe đầu kéo 51D-882.41'
-        : 'MSC AURORA',
-    voyageNo:
-      quotation.mode === 'TRUCKING' || quotation.mode === 'INLAND'
-        ? 'TRIP-01'
-        : '426E',
-    pol: selectedOption?.pol || 'VNSGN',
-    pod: selectedOption?.pod || 'USLAX',
-    etd: fmt(etdDate),
-    eta: fmt(etaDate),
+    carrierName: selectedOption.carrierName,
+    vesselOrFlight: '',
+    voyageNo: '',
+    pol: selectedOption.pol,
+    pod: selectedOption.pod,
+    etd: '',
+    eta: '',
     status: 'BOOKING_REQUESTED',
     containers,
     teu,
-    chargeableWeightKg: selectedOption?.chargeableWeightKg || containers.reduce((s, c) => s + c.grossWeightKg, 0),
-    volumeCbm: selectedOption?.volumeCbm || containers.reduce((s, c) => s + c.volumeCbm, 0),
+    chargeableWeightKg: selectedOption.chargeableWeightKg ?? 0,
+    volumeCbm: selectedOption.volumeCbm ?? 0,
     costLines,
-    commissionRate: quotation.commissionRate,
+    commissionRate: Math.max(0, quotation.commissionRate),
+    overheadUsd: financials.overheadUsd,
     profitApproved: false,
     milestones: [
       {
@@ -399,7 +439,7 @@ export function buildShipmentFromQuotation(
         label: 'Booking Requested',
         plannedDate: fmt(today),
         actualDate: fmt(today),
-        location: selectedOption?.pol || 'VNSGN',
+        location: selectedOption.pol,
         completed: true,
         notes: `Converted from ${quotation.quoteNo} v${quotation.version}`,
       },
@@ -407,40 +447,40 @@ export function buildShipmentFromQuotation(
         id: `ms-${seq}-2`,
         stage: 'CONFIRMED',
         label: 'Carrier Booking Confirmed',
-        plannedDate: fmt(new Date(today.getTime() + 1 * 86400_000)),
-        location: selectedOption?.pol || 'VNSGN',
+        plannedDate: '',
+        location: selectedOption.pol,
         completed: false,
       },
       {
         id: `ms-${seq}-3`,
         stage: 'GATE_IN',
         label: 'Container Gate-In / VGM Cut-off',
-        plannedDate: fmt(new Date(today.getTime() + 3 * 86400_000)),
-        location: selectedOption?.pol || 'VNSGN',
+        plannedDate: '',
+        location: selectedOption.pol,
         completed: false,
       },
       {
         id: `ms-${seq}-4`,
         stage: 'DEPARTED',
         label: 'Vessel / Flight Departed (ETD)',
-        plannedDate: fmt(etdDate),
-        location: selectedOption?.pol || 'VNSGN',
+        plannedDate: '',
+        location: selectedOption.pol,
         completed: false,
       },
       {
         id: `ms-${seq}-5`,
         stage: 'ARRIVED',
         label: 'Arrived Destination Port (ETA)',
-        plannedDate: fmt(etaDate),
-        location: selectedOption?.pod || 'USLAX',
+        plannedDate: '',
+        location: selectedOption.pod,
         completed: false,
       },
       {
         id: `ms-${seq}-6`,
         stage: 'DELIVERED',
         label: 'Final Consignee Delivery',
-        plannedDate: fmt(new Date(etaDate.getTime() + 3 * 86400_000)),
-        location: selectedOption?.pod || 'USLAX',
+        plannedDate: '',
+        location: selectedOption.pod,
         completed: false,
       },
     ],

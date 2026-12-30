@@ -20,6 +20,7 @@ import { getDict } from '../../domain/i18n';
 import { CORE_5_ROLES, ROLE_LABELS } from '../../domain/rbac';
 import { ASSET_HERO_PORT } from '../../domain/seedData';
 import type { ResolvedSeason, RoleId } from '../../domain/types';
+import { inviteExpiryMillis, invitationExpired } from '../../domain/invitationPolicy';
 import { PrimaryButton, SecondaryButton } from '../ui/GlassPrimitives';
 import { SunriseLogo } from '../ui/SunriseLogo';
 import { SeasonalEffects, SeasonalHeaderTrim, SeasonalSidebarBadge } from '../shell/SeasonalEffects';
@@ -99,6 +100,7 @@ export const AuthScreen: React.FC = () => {
     profile,
     privateInfo,
     pendingInvite,
+    inviteNotice,
     urlInviteCode,
     authError,
     isBusy,
@@ -117,7 +119,7 @@ export const AuthScreen: React.FC = () => {
   const dict = getDict(lang);
   const heroMedia = SEASONAL_HERO_MEDIA[resolvedSeason];
   const [mode, setMode] = useState<'login' | 'recovery'>('login');
-  const [emailTab, setEmailTab] = useState<'signin' | 'signup'>(urlInviteCode ? 'signup' : 'signin');
+  const [emailTab, setEmailTab] = useState<'signin' | 'signup'>('signin');
   const [email, setEmail] = useState('');
   const [password, setPassword] = useState('');
   const [confirmPassword, setConfirmPassword] = useState('');
@@ -135,6 +137,13 @@ export const AuthScreen: React.FC = () => {
   const [regNote, setRegNote] = useState('');
   const [inviteCodeInput, setInviteCodeInput] = useState(urlInviteCode || '');
   const [showRequestFallback, setShowRequestFallback] = useState(false);
+  const inviteNoticeText = inviteNotice === 'EXPIRED'
+    ? lang === 'vi' ? 'Lời mời đã hết hạn. Hãy nhờ Admin cấp lại link mới.' : 'Your invitation has expired. Ask your Admin for a new link.'
+    : inviteNotice === 'REVOKED'
+    ? lang === 'vi' ? 'Lời mời đã bị thu hồi. Vui lòng liên hệ Admin.' : 'Your invitation was revoked. Contact your Admin.'
+    : inviteNotice === 'ACCEPTED'
+    ? lang === 'vi' ? 'Lời mời này đã được sử dụng. Admin cần kiểm tra tài khoản hiện có.' : 'This invitation was already used. Ask your Admin to review the existing account.'
+    : '';
 
   useEffect(() => {
     if (firebaseUser) {
@@ -325,6 +334,8 @@ export const AuthScreen: React.FC = () => {
     if (authStatus === 'NEEDS_REGISTRATION' && firebaseUser) {
       if (pendingInvite) {
         const invitedDept = state.departments.find((d) => d.id === pendingInvite.departmentId);
+        const expiresAt = inviteExpiryMillis(pendingInvite.expiresAt);
+        const expired = invitationExpired(pendingInvite);
         return (
           <>
             <div className="w-10 h-10 rounded-xl bg-emerald-500/15 text-emerald-600 dark:text-emerald-400 flex items-center justify-center mb-3">
@@ -350,6 +361,12 @@ export const AuthScreen: React.FC = () => {
                 <span className="text-slate-500">{lang === 'vi' ? 'Phòng ban' : 'Department'}:</span>{' '}
                 <strong>{invitedDept?.name || pendingInvite.departmentId}</strong>
               </p>
+              {pendingInvite.managerId && <p>{lang === 'vi' ? 'Team Sales đã được Admin phân công sẵn.' : 'Your Sales team has been assigned by your Admin.'}</p>}
+              <p>
+                <span className="text-slate-500">{lang === 'vi' ? 'Hạn xác nhận' : 'Accept before'}:</span>{' '}
+                <strong>{expiresAt === null ? '—' : new Date(expiresAt).toLocaleString(lang === 'vi' ? 'vi-VN' : 'en-GB')}</strong>
+              </p>
+              <p className="pt-1 text-emerald-700 dark:text-emerald-300">{lang === 'vi' ? 'Email đã xác minh · Xác nhận vai trò để vào workspace.' : 'Email verified · Confirm your role to enter the workspace.'}</p>
             </div>
 
             <form onSubmit={handleAcceptInvite} className="mt-4 space-y-3 text-xs">
@@ -358,9 +375,11 @@ export const AuthScreen: React.FC = () => {
                 <input
                   required
                   maxLength={24}
+                  autoComplete="one-time-code"
+                  autoCapitalize="characters"
                   value={inviteCodeInput}
                   onChange={(e) => setInviteCodeInput(e.target.value.toUpperCase())}
-                  placeholder="SR-XXXXXX"
+                  placeholder="SR-XXXXXXXXXX"
                   className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-bold tracking-wider uppercase tabular-nums"
                 />
               </div>
@@ -391,11 +410,16 @@ export const AuthScreen: React.FC = () => {
                 <p className="text-xs font-medium text-rose-600 dark:text-rose-400">{error || authError}</p>
               )}
 
-              <PrimaryButton type="submit" disabled={isBusy || !inviteCodeInput.trim()} className="w-full">
+              {expired && <p role="alert" className="text-xs font-medium text-amber-700 dark:text-amber-400">{lang === 'vi' ? 'Lời mời đã hết hạn. Hãy kiểm tra lại hoặc nhờ Admin cấp link mới.' : 'This invitation has expired. Refresh it or ask your Admin for a new link.'}</p>}
+              <PrimaryButton type="submit" disabled={isBusy || expired || !inviteCodeInput.trim()} className="w-full">
                 {isBusy
                   ? lang === 'vi' ? 'Đang kích hoạt...' : 'Activating...'
                   : lang === 'vi' ? 'Kích hoạt tài khoản ngay' : 'Activate Company Account'}
               </PrimaryButton>
+              <SecondaryButton type="button" onClick={refreshProfile} disabled={isBusy} className="w-full">
+                <RefreshCw className="w-4 h-4" />
+                {lang === 'vi' ? 'Kiểm tra lại lời mời' : 'Refresh Invitation'}
+              </SecondaryButton>
               <SecondaryButton type="button" onClick={signOutCloud} className="w-full">
                 <LogOut className="w-4 h-4" />
                 {lang === 'vi' ? 'Đổi tài khoản khác' : 'Use another account'}
@@ -420,6 +444,8 @@ export const AuthScreen: React.FC = () => {
                   ? `Email ${firebaseUser.email} chưa có lời mời còn hiệu lực trong hệ thống. Vui lòng nhờ Admin tạo lời mời cho đúng email công ty của bạn.`
                   : `No active invitation was found for ${firebaseUser.email}. Please ask your Admin to invite this company email.`}
               </p>
+              {inviteNoticeText && <p role="status" className="mt-2 text-xs font-semibold text-amber-700 dark:text-amber-400">{inviteNoticeText}</p>}
+              {(error || authError) && <p role="alert" className="mt-2 text-xs text-rose-600 dark:text-rose-400">{error || authError}</p>}
             </div>
             <div className="flex flex-col gap-2">
               <PrimaryButton type="button" onClick={refreshProfile} disabled={isBusy} className="w-full">
@@ -719,8 +745,8 @@ export const AuthScreen: React.FC = () => {
               <CheckCircle2 className="w-4 h-4 shrink-0 mt-0.5" />
               <span>
                 {lang === 'vi'
-                  ? `Phát hiện mã lời mời ${urlInviteCode}. Vui lòng đăng nhập Google hoặc đăng ký email công ty bên dưới bằng đúng email được mời.`
-                  : `Detected invite code ${urlInviteCode}. Sign in with Google or register your invited company email below.`}
+                  ? `Đã nhận mã mời ${urlInviteCode}. Dùng đúng email được mời: đăng nhập Google, đăng nhập Email nếu đã có tài khoản, hoặc chọn Đăng ký email mới.`
+                  : `Invitation ${urlInviteCode} received. Use the invited email: continue with Google, sign in to an existing email account, or choose Register Email.`}
               </span>
             </div>
           )}

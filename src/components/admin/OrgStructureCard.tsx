@@ -6,6 +6,7 @@ import {
   getDirectReportSales,
   getSalesManagers,
   getUnassignedSalesReps,
+  isValidManagerRole,
   ROLE_LABELS,
 } from '../../domain/rbac';
 import type { UserAccount } from '../../domain/types';
@@ -17,7 +18,7 @@ interface OrgStructureCardProps {
 }
 
 export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam = false }) => {
-  const { state, currentUser, lang, updateUserManager } = useOs();
+  const { state, currentUser, lang, updateUserManager, pendingManagerAssignmentIds } = useOs();
 
   const canEditAssignments = canAssignManager(currentUser);
   const admins = useMemo(
@@ -29,6 +30,10 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
     [state.users]
   );
   const allManagers = useMemo(() => getSalesManagers(state.users), [state.users]);
+  const managerSupervisors = useMemo(
+    () => state.users.filter((user) => user.status === 'ACTIVE' && isValidManagerRole('sales_manager', user.role)),
+    [state.users]
+  );
   const visibleManagers = useMemo(() => {
     if (focusMyTeam && currentUser.role === 'sales_manager') {
       return allManagers.filter((m) => m.id === currentUser.id);
@@ -112,8 +117,8 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
           <p className="text-[11px] text-slate-500 dark:text-slate-400 mt-0.5">
             {canEditAssignments
               ? lang === 'vi'
-                ? 'Admin & Giám đốc phân bổ nhân viên Sale về từng Sale Manager. Sale Manager chỉ xem và quản lý dữ liệu team mình.'
-                : 'Admin and Director assign sales reps to Sale Managers. Each manager only manages their own team.'
+                ? 'Admin & Giám đốc phân công quản lý phụ trách Sale Manager và phân bổ nhân viên Sale vào team. Sale Manager chỉ quản lý dữ liệu team mình.'
+                : 'Admin and Directors assign supervisors to Sale Managers and sales reps to their teams. Each manager manages their own team.'
               : lang === 'vi'
               ? 'Phạm vi hiển thị theo cơ cấu: Sale Manager chỉ theo dõi khách hàng, báo giá và lô hàng thuộc team mình.'
               : 'Scoped view: Sale Managers oversee customers, quotes, and shipments for their assigned team.'}
@@ -123,6 +128,10 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
           {allManagers.length} Manager · {state.users.filter((u) => u.role === 'sales_executive').length} Sale
         </div>
       </div>
+
+      {pendingManagerAssignmentIds.length > 0 && <p role="status" className="text-xs text-blue-700 dark:text-blue-300">
+        {lang === 'vi' ? 'Đang chờ Cloud xác nhận phân bổ team…' : 'Waiting for Cloud to confirm the team assignment…'}
+      </p>}
 
       {/* Top governance tiers (hidden when Sales Manager views focused own-team mode) */}
       {(!focusMyTeam || currentUser.role !== 'sales_manager') && (
@@ -195,6 +204,24 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
                   </div>
                 </div>
 
+                {canEditAssignments ? (
+                  <label className="flex flex-wrap items-center gap-2 text-[11px] text-slate-600 dark:text-slate-300">
+                    <span>{lang === 'vi' ? 'Giám đốc / Admin phụ trách' : 'Supervising Director / Admin'}</span>
+                    <select
+                      aria-label={lang === 'vi' ? `Quản lý của ${mgr.name}` : `Supervisor for ${mgr.name}`}
+                      disabled={pendingManagerAssignmentIds.includes(mgr.id)}
+                      value={mgr.managerId || ''}
+                      onChange={(event) => updateUserManager(mgr.id, event.target.value || undefined)}
+                      className="px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
+                    >
+                      <option value="">{lang === 'vi' ? '— Chưa phân công —' : '— Unassigned —'}</option>
+                      {managerSupervisors.map((supervisor) => <option key={supervisor.id} value={supervisor.id}>{supervisor.name}</option>)}
+                    </select>
+                  </label>
+                ) : mgr.managerId ? (
+                  <p className="text-[11px] text-slate-500">{lang === 'vi' ? 'Phụ trách: ' : 'Supervisor: '}{state.users.find((user) => user.id === mgr.managerId)?.name || '—'}</p>
+                ) : null}
+
                 {/* Team KPI summary strip */}
                 <div className="grid grid-cols-4 gap-2 text-center">
                   {[
@@ -237,6 +264,7 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
                           </div>
                           {canEditAssignments && (
                             <select
+                              disabled={pendingManagerAssignmentIds.includes(rep.id)}
                               value={rep.managerId || ''}
                               onChange={(e) => updateUserManager(rep.id, e.target.value || undefined)}
                               className="px-2 py-1 rounded-lg bg-slate-50 dark:bg-slate-800 border border-slate-200 dark:border-slate-700 text-[11px]"
@@ -281,6 +309,8 @@ export const OrgStructureCard: React.FC<OrgStructureCardProps> = ({ focusMyTeam 
                   <p className="text-[10.5px] text-slate-500 truncate">{rep.email || rep.title}</p>
                 </div>
                 <select
+                  aria-label={lang === 'vi' ? `Phân team cho ${rep.name}` : `Assign team for ${rep.name}`}
+                  disabled={pendingManagerAssignmentIds.includes(rep.id)}
                   value=""
                   onChange={(e) => {
                     if (e.target.value) updateUserManager(rep.id, e.target.value);

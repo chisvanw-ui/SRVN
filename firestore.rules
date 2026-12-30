@@ -10,9 +10,7 @@ service cloud.firestore {
     // --- Global Reusable Primitives ---
     function isValidId(id) {
       return id is string
-        && id.size() >= 1
-        && id.size() <= 128
-        && id.matches('^[a-zA-Z0-9_\\-]+$');
+        && id.matches('^[a-zA-Z0-9_\\-]{1,128}$');
     }
 
     function incoming() {
@@ -39,7 +37,8 @@ service cloud.firestore {
     function isAdmin() {
       return isVerified() && (
         isBootstrappedAdmin()
-        || exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+        || (exists(/databases/$(database)/documents/admins/$(request.auth.uid))
+          && hasUserProfile() && userProfile().role == 'super_admin' && userProfile().status == 'ACTIVE')
       );
     }
 
@@ -53,15 +52,16 @@ service cloud.firestore {
 
     function isActiveStaff() {
       return isVerified() && (
-        isAdmin()
+        // A non-bootstrap Admin already requires an ACTIVE user profile, so the
+        // ordinary active-profile branch covers it without repeating Admin checks.
+        isBootstrappedAdmin()
         || (hasUserProfile() && userProfile().status == 'ACTIVE')
       );
     }
 
     function currentRole() {
-      return isBootstrappedAdmin()
-        ? 'super_admin'
-        : (hasUserProfile() ? userProfile().role : 'none');
+      // Calls requiring a role are already gated by verified/active staff checks.
+      return userProfile().get('role', 'none');
     }
 
     function isDirectorOrAdmin() {
@@ -151,6 +151,18 @@ service cloud.firestore {
     }
 
     // --- Validation Blueprints (No existing() or diff() inside helpers) ---
+    function isValidManagerForRole(role, managerId) {
+      return managerId == '' || (
+        isValidId(managerId)
+        && exists(/databases/$(database)/documents/users/$(managerId))
+        && get(/databases/$(database)/documents/users/$(managerId)).data.status == 'ACTIVE'
+        && (
+          (role == 'sales_executive' && get(/databases/$(database)/documents/users/$(managerId)).data.role == 'sales_manager')
+          || (role == 'sales_manager' && get(/databases/$(database)/documents/users/$(managerId)).data.role in ['executive_director', 'super_admin'])
+        )
+      );
+    }
+
     function isValidUserProfile(data, uidPath) {
       return data.keys().hasAll(['uid', 'displayName', 'departmentId', 'role', 'status', 'createdAt', 'updatedAt'])
         && data.keys().hasOnly(['uid', 'displayName', 'title', 'departmentId', 'managerId', 'role', 'status', 'photoUrl', 'inviteId', 'createdAt', 'updatedAt'])
@@ -169,7 +181,7 @@ service cloud.firestore {
 
     function isValidInvite(data, inviteIdPath) {
       return data.keys().hasAll(['inviteId', 'inviteCode', 'email', 'departmentId', 'role', 'status', 'invitedBy', 'expiresAt', 'createdAt', 'updatedAt'])
-        && data.keys().hasOnly(['inviteId', 'inviteCode', 'email', 'displayName', 'departmentId', 'managerId', 'role', 'status', 'invitedBy', 'invitedByName', 'note', 'acceptedByUid', 'expiresAt', 'createdAt', 'updatedAt'])
+        && data.keys().hasOnly(['inviteId', 'inviteCode', 'email', 'displayName', 'departmentId', 'managerId', 'role', 'status', 'invitedBy', 'invitedByName', 'note', 'acceptedByUid', 'acceptedAt', 'expiresAt', 'createdAt', 'updatedAt'])
         && data.inviteId is string && data.inviteId == inviteIdPath && isValidId(data.inviteId)
         && data.inviteCode is string && data.inviteCode.size() >= 4 && data.inviteCode.size() <= 24 && data.inviteCode.matches('^[A-Z0-9\\-]+$')
         && data.email is string && data.email.size() >= 3 && data.email.size() <= 200
@@ -182,6 +194,7 @@ service cloud.firestore {
         && (!('invitedByName' in data) || (data.invitedByName is string && data.invitedByName.size() <= 120))
         && (!('note' in data) || (data.note is string && data.note.size() <= 400))
         && (!('acceptedByUid' in data) || (data.acceptedByUid is string && isValidId(data.acceptedByUid)))
+        && (!('acceptedAt' in data) || data.acceptedAt is timestamp)
         && data.expiresAt is timestamp
         && data.createdAt is timestamp
         && data.updatedAt is timestamp;
@@ -197,10 +210,11 @@ service cloud.firestore {
         && data.role == get(/databases/$(database)/documents/invites/$(data.inviteId)).data.role
         && data.role != 'super_admin'
         && data.departmentId == get(/databases/$(database)/documents/invites/$(data.inviteId)).data.departmentId
-        && (!('managerId' in get(/databases/$(database)/documents/invites/$(data.inviteId)).data) || (('managerId' in data) && data.managerId == get(/databases/$(database)/documents/invites/$(data.inviteId)).data.managerId))
+        && data.get('managerId', '') == get(/databases/$(database)/documents/invites/$(data.inviteId)).data.get('managerId', '')
         && data.status == 'ACTIVE'
         && getAfter(/databases/$(database)/documents/invites/$(data.inviteId)).data.status == 'ACCEPTED'
-        && getAfter(/databases/$(database)/documents/invites/$(data.inviteId)).data.acceptedByUid == uidPath;
+        && getAfter(/databases/$(database)/documents/invites/$(data.inviteId)).data.acceptedByUid == uidPath
+        && getAfter(/databases/$(database)/documents/invites/$(data.inviteId)).data.acceptedAt == request.time;
     }
 
     function isValidUserPrivateInfo(data, uidPath) {
@@ -352,32 +366,317 @@ service cloud.firestore {
         && data.updatedAt is timestamp;
     }
 
+    function workspaceReady() {
+      let readiness = get(/databases/$(database)/documents/settings/workspace_sync).data;
+      return readiness.schemaVersion == 2 && readiness.migrationCompleted == true;
+    }
+
+    function canReadCompanyCommercial() {
+      return isAdmin() || currentRole() in ['executive_director', 'pricing_ops', 'finance_controller'];
+    }
+
+    function isOwnSalesTeam(ownerId) {
+      let owner = get(/databases/$(database)/documents/users/$(ownerId)).data;
+      return ownerId == request.auth.uid
+        || (currentRole() == 'sales_manager' && owner.role == 'sales_executive' && owner.get('managerId', '') == request.auth.uid);
+    }
+
+    function canReadCommercialOwner(ownerId) {
+      return canReadCompanyCommercial() || isOwnSalesTeam(ownerId);
+    }
+
+    function canWriteCommercialOwner(ownerId) {
+      let role = currentRole();
+      return role == 'executive_director' || (role == 'super_admin' && isAdmin())
+        || (role in ['sales_manager', 'sales_executive'] && isOwnSalesTeam(ownerId));
+    }
+
+    function canReadFinance() {
+      return isAdmin() || currentRole() in ['executive_director', 'finance_controller'];
+    }
+
+    function canReadThread(data) {
+      return data.schemaVersion == 2 && data.kind == 'chat_thread' && data.deleted == false
+        && (!data.financeOnly || canReadFinance())
+        && (
+          (data.visibility == 'DM' && request.auth.uid in data.readerIds)
+          || (data.visibility == 'COMPANY')
+          || (data.visibility == 'PRIVATE' && (
+            // All callers have already checked verified/active workspace membership.
+            request.auth.uid in data.readerIds || isAdmin() || currentRole() == 'executive_director'
+            || (data.departmentId != '' && data.departmentId == userProfile().departmentId)
+          ))
+        );
+    }
+
+    function canReadDocument(data) {
+      return data.visibility == 'PUBLIC_TEAM'
+        || (data.visibility == 'FINANCE_ONLY' && canReadFinance())
+        || (data.visibility == 'CONFIDENTIAL' && (canReadFinance() || currentRole() == 'sales_manager'))
+        || (data.visibility == 'DEPARTMENT' && (data.departmentId == userProfile().departmentId || isDirectorOrAdmin()));
+    }
+
+    function canReadWorkspaceRecord(data) {
+      return data.schemaVersion == 2 && (
+        (data.kind in ['customer', 'quotation', 'shipment'] && canReadCommercialOwner(data.ownerId))
+        || (data.kind == 'invoice' && canReadFinance())
+        || (data.kind == 'kpi_target' && (canReadFinance() || currentRole() == 'sales_manager'))
+        || (data.kind in ['email', 'email_log', 'notification'] && data.ownerId == request.auth.uid)
+        || (data.kind == 'chat_thread' && canReadThread(data))
+        || (data.kind == 'chat_message'
+          && exists(/databases/$(database)/documents/workspace_records/$(data.channelId))
+          && canReadThread(get(/databases/$(database)/documents/workspace_records/$(data.channelId)).data))
+        || (data.kind == 'document' && canReadDocument(data))
+        || data.kind in ['carrier', 'rate', 'rfq', 'task', 'calendar_event', 'port', 'notice']
+      );
+    }
+
+    function isValidOtherWorkspaceAccess(data) {
+      return (
+        (data.kind == 'customer' && isValidId(data.ownerId) && data.ownerId == data.payload.ownerId && data.visibility == 'COMMERCIAL')
+        || (data.kind in ['quotation', 'shipment'] && isValidId(data.ownerId) && data.ownerId == data.payload.salesOwnerId && data.visibility == 'COMMERCIAL')
+        || (data.kind in ['email', 'email_log', 'notification'] && isValidId(data.ownerId) && data.visibility == 'PERSONAL')
+        || (data.kind in ['invoice', 'kpi_target'] && data.ownerId == '' && data.visibility == 'FINANCE' && data.financeOnly)
+        || (data.kind == 'chat_thread' && isValidId(data.ownerId)
+          && data.ownerId == data.payload.get('createdBy', data.ownerId)
+          && data.departmentId == data.payload.get('departmentId', '')
+          && data.readerIds == data.payload.get('participantIds', [])
+          && data.payload.get('adminIds', []).toSet().hasOnly(data.readerIds)
+          && data.financeOnly == (data.payload.get('linkedEntityType', '') == 'PROFIT_APPROVAL' || data.payload.get('channelKind', '') == 'PROFIT_APPROVAL')
+          && (
+            ((data.payload.type == 'DM' || data.entityId.matches('^dm:.*')) && data.visibility == 'DM' && data.readerIds.size() == 2)
+            || (data.payload.type != 'DM' && !data.entityId.matches('^dm:.*') && data.visibility == (data.payload.get('visibility', 'PUBLIC') == 'PRIVATE' ? 'PRIVATE' : 'COMPANY'))
+          ))
+        || (data.kind in ['carrier', 'rate', 'rfq', 'task', 'calendar_event', 'port', 'notice'] && data.ownerId == '' && data.visibility == 'COMPANY')
+      );
+    }
+
+    function isValidWorkspaceAccess(data) {
+      // Keep unrelated access branches outside the receipt evaluation path.
+      return data.kind == 'document'
+        ? (isValidId(data.ownerId) && data.visibility == data.payload.accessLevel
+          && data.visibility in ['PUBLIC_TEAM', 'DEPARTMENT', 'FINANCE_ONLY', 'CONFIDENTIAL']
+          && data.financeOnly == (data.visibility == 'FINANCE_ONLY'))
+        : data.kind == 'chat_message'
+        ? isValidChatWorkspaceAccess(data)
+        : isValidOtherWorkspaceAccess(data);
+    }
+
+    function isValidChatWorkspaceAccess(data) {
+      let thread = getAfter(/databases/$(database)/documents/workspace_records/$(data.channelId)).data;
+      return isValidId(data.ownerId) && data.ownerId == data.payload.senderId
+        && data.visibility == 'CHANNEL' && isValidId(data.channelId)
+        && thread.payload.id == data.payload.channel && canReadThread(thread);
+    }
+
     function isValidWorkspaceRecord(data) {
-      return data.keys().hasAll(['kind', 'entityId', 'payload', 'deleted', 'updatedBy', 'updatedAt'])
-        && data.keys().hasOnly(['kind', 'entityId', 'payload', 'deleted', 'updatedBy', 'updatedByName', 'updatedAt'])
+      // Every required field is accessed and validated below; a missing field fails
+      // closed without evaluating the same required-key list a second time.
+      return data.keys().hasOnly(['schemaVersion', 'kind', 'entityId', 'payload', 'deleted', 'revision', 'ownerId', 'departmentId', 'readerIds', 'channelId', 'visibility', 'financeOnly', 'updatedBy', 'updatedByName', 'updatedAt'])
+        && data.schemaVersion == 2
         && data.kind is string && isValidWorkspaceKind(data.kind)
         && data.entityId is string && data.entityId.size() >= 1 && data.entityId.size() <= 128
-        && data.payload is string && data.payload.size() >= 2 && data.payload.size() <= 120000
+        && data.payload is map && data.payload.size() <= 80
+        && (data.kind == 'port' ? data.payload.code == data.entityId : data.payload.id == data.entityId)
+        && (data.kind != 'shipment' || (data.payload.get('overheadUsd', 0) is number && data.payload.get('overheadUsd', 0) >= 0))
         && data.deleted is bool
+        && data.revision is int && data.revision >= 1
+        && data.ownerId is string && data.ownerId.size() <= 128
+        && data.departmentId is string && data.departmentId.size() <= 64
+        && data.readerIds is list && data.readerIds.size() <= 50
+        && data.channelId is string && data.channelId.size() <= 128
+        && data.visibility is string && data.financeOnly is bool
         && data.updatedBy is string && isValidId(data.updatedBy)
         && (!('updatedByName' in data) || (data.updatedByName is string && data.updatedByName.size() <= 120))
-        && data.updatedAt is timestamp;
+        && data.updatedAt is timestamp
+        && isValidWorkspaceAccess(data);
+    }
+
+    function canApproveQuote() {
+      return isDirectorOrAdmin() || currentRole() == 'sales_manager';
+    }
+
+    // Receipts carry metadata only. The authenticated file API checks the immutable
+    // upload binding and the current message/thread before releasing any bytes.
+    function isValidChatFileReceipt(attachment, allowedKeys) {
+      return attachment is map
+        && attachment.keys().hasOnly(allowedKeys)
+        // Every predicate must be true. The flat predicate list avoids a repeated
+        // nested boolean tree for four receipts; no validation is omitted.
+        && [
+          attachment.id.matches('^[a-zA-Z0-9_\\-]{1,128}$'),
+          attachment.fileId.matches('^fil_[a-f0-9]{64}$'),
+          attachment.fileName.matches('^.{1,255}$'),
+          attachment.mimeType.matches('^.{1,120}$'),
+          attachment.fileSizeKb is number, attachment.fileSizeKb >= 0, attachment.fileSizeKb <= 10240,
+          attachment.category.matches('^(BILL_OF_LADING|AIR_WAYBILL|COMMERCIAL_INVOICE|PACKING_LIST|CERT_OF_ORIGIN|CUSTOMS_DECLARATION|QUOTATION_PDF|CONTRACT)$'),
+          attachment.accessLevel.matches('^(PUBLIC_TEAM|DEPARTMENT|FINANCE_ONLY|CONFIDENTIAL)$'),
+          attachment.uploadStatus == 'UPLOADED',
+          attachment.sizeBytes is int, attachment.sizeBytes >= 1, attachment.sizeBytes <= 10485760,
+          attachment.checksumSha256.matches('^[a-f0-9]{64}$'),
+          attachment.uploadedAt.matches('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}[.][0-9]{3}Z$')
+        ].toSet().hasOnly([true]);
+    }
+
+    function isValidChatAttachments(payload) {
+      let attachments = payload.get('attachments', []);
+      let count = attachments.size();
+      // New receipts are exactly the metadata emitted by the private-file API.
+      // Historical optional display fields are permitted only when unchanged.
+      let allowedKeys = ['id', 'fileId', 'fileName', 'mimeType', 'fileSizeKb', 'category', 'accessLevel', 'uploadStatus', 'sizeBytes', 'checksumSha256', 'uploadedAt'];
+      return attachments is list && count <= 4
+        && (count < 1 || isValidChatFileReceipt(attachments[0], allowedKeys))
+        && (count < 2 || isValidChatFileReceipt(attachments[1], allowedKeys))
+        && (count < 3 || isValidChatFileReceipt(attachments[2], allowedKeys))
+        && (count < 4 || isValidChatFileReceipt(attachments[3], allowedKeys));
+    }
+
+    function canCreateOtherWorkspaceRecord(data) {
+      // Customer/document creation uses the authenticated backend and authoritative registries.
+      return (data.kind == 'quotation' && canWriteCommercialOwner(data.ownerId)
+          && (canApproveQuote() || (!data.payload.keys().hasAny(['approvedBy', 'approvedAt', 'managerReviewedBy', 'managerReviewedAt']) && !(data.payload.status in ['APPROVED', 'REJECTED']))))
+        || (data.kind == 'shipment' && (isPricingWriter() || canWriteCommercialOwner(data.ownerId)) && data.payload.profitApproved == false)
+        || (data.kind == 'invoice' && (isAdmin() || currentRole() == 'finance_controller'))
+        || (data.kind == 'kpi_target' && (canReadFinance() || currentRole() == 'sales_manager'))
+        || (data.kind in ['email', 'email_log', 'notification'] && data.ownerId == request.auth.uid)
+        || (data.kind == 'chat_thread' && data.ownerId == request.auth.uid && canReadThread(data))
+        || (data.kind in ['carrier', 'rate', 'rfq', 'task', 'calendar_event', 'port', 'notice'] && canWriteWorkspaceKind(data.kind));
+    }
+
+    function canCreateWorkspaceRecord(data) {
+      return data.kind == 'chat_message'
+        ? (data.ownerId == request.auth.uid && isValidChatAttachments(data.payload))
+        : canCreateOtherWorkspaceRecord(data);
+    }
+
+    function canApproveProfit(data) {
+      return canReadFinance() && (
+        isAdmin() || data.ownerId != request.auth.uid
+        || (exists(/databases/$(database)/documents/settings/company)
+          && get(/databases/$(database)/documents/settings/company).data.enforceMakerCheckerProfit == false)
+      );
+    }
+
+    function canUpdateShipment(before, after) {
+      let changed = after.payload.diff(before.payload).affectedKeys();
+      let approvalFields = ['profitApproved', 'profitApprovedBy', 'profitApprovedAt'];
+      let moneyChanged = changed.hasAny(['costLines', 'commissionRate', 'overheadUsd']);
+      return before.ownerId == after.ownerId && (
+        (isAdmin() || currentRole() in ['executive_director', 'pricing_ops'])
+        || (currentRole() == 'finance_controller' && changed.hasOnly(approvalFields) && before.deleted == after.deleted)
+      )
+      && (!moneyChanged || after.payload.profitApproved == false)
+      && (
+        !changed.hasAny(approvalFields)
+        || (moneyChanged && after.payload.profitApproved == false)
+        || (canApproveProfit(after) && !moneyChanged)
+      );
+    }
+
+    function canManageThread(data) {
+      return data.visibility != 'DM' && (isDirectorOrAdmin() || data.ownerId == request.auth.uid || request.auth.uid in data.payload.get('adminIds', []));
+    }
+
+    function canUpdateQuotation(before, after) {
+      let changed = after.payload.diff(before.payload).affectedKeys();
+      let approvalFields = ['approvedBy', 'approvedAt', 'approvalNote', 'managerReviewedBy', 'managerReviewedAt', 'managerWatchNote'];
+      let moneyChanged = changed.hasAny(['options', 'selectedOptionId', 'discountType', 'discountValue', 'commissionRate', 'overheadUsd']);
+      let clearedApproval = !after.payload.keys().hasAny(approvalFields) && !(after.payload.status in ['APPROVED', 'REJECTED']);
+      return before.ownerId == after.ownerId && canWriteCommercialOwner(before.ownerId)
+        && (!moneyChanged || clearedApproval)
+        && (canApproveQuote() || (
+          (!changed.hasAny(approvalFields) || clearedApproval)
+          && (!changed.hasAny(['status']) || !(after.payload.status in ['APPROVED', 'REJECTED']))
+        ));
+    }
+
+    function canUpdateCustomerRecord(before, after) {
+      let changed = after.payload.diff(before.payload).affectedKeys();
+      // Normal CRM edits keep scoped/revisioned client sync. Identity, ownership and
+      // lifecycle changes must update the server-only registry in the same transaction.
+      return canWriteCommercialOwner(before.ownerId)
+        && before.ownerId == after.ownerId && before.deleted == after.deleted
+        && !changed.hasAny(['ownerId', 'ownerName', 'taxCode', 'country', 'taxIdentityKey', 'normalizedTaxCode', 'countryCode']);
+    }
+
+    function canUpdateDocumentRecord(before, after) {
+      let changed = after.payload.diff(before.payload).affectedKeys();
+      // Version receipts can only be minted/appended with a durable private file.
+      return !changed.hasAny(['versions', 'currentVersion'])
+        && before.ownerId == after.ownerId && before.departmentId == after.departmentId
+        && before.channelId == after.channelId && before.readerIds == after.readerIds
+        && canReadDocument(before)
+        && (before.visibility == after.visibility
+          || ((before.ownerId == request.auth.uid || isDirectorOrAdmin()) && canReadDocument(after)));
+    }
+
+    function canUpdateOtherWorkspaceRecord(before, after) {
+      return (after.kind == 'customer' && canUpdateCustomerRecord(before, after))
+        || (after.kind == 'quotation' && canUpdateQuotation(before, after))
+        || (after.kind == 'shipment' && canUpdateShipment(before, after))
+        || (after.kind == 'invoice' && (isAdmin() || currentRole() == 'finance_controller'))
+        || (after.kind == 'kpi_target' && (canReadFinance() || currentRole() == 'sales_manager'))
+        || (after.kind in ['email', 'email_log', 'notification'] && before.ownerId == request.auth.uid && after.ownerId == before.ownerId)
+        || (after.kind == 'chat_thread' && before.ownerId == after.ownerId && canManageThread(before))
+        || (after.kind in ['carrier', 'rate', 'rfq', 'task', 'calendar_event', 'port', 'notice'] && canWriteWorkspaceKind(after.kind));
+    }
+
+    function canUpdateWorkspaceRecord(before, after) {
+      let changed = after.payload.diff(before.payload).affectedKeys();
+      return after.kind == 'document' ? canUpdateDocumentRecord(before, after)
+        : after.kind == 'chat_message'
+        ? (before.ownerId == after.ownerId && before.channelId == after.channelId
+          // Published attachment metadata is immutable, including on soft-delete.
+          // Explicit legacy import is a server transaction that preserves originals.
+          && !changed.hasAny(['attachments'])
+          && ((before.ownerId == request.auth.uid || isAdmin())
+            || (before.deleted == after.deleted && changed.hasOnly(['reactions', 'readBy', 'pinned', 'important']))))
+        : canUpdateOtherWorkspaceRecord(before, after);
+    }
+
+    function isValidWorkspaceCreateEnvelope() {
+      let after = incoming();
+      return isValidWorkspaceRecord(after) && after.revision == 1
+        && after.updatedBy == request.auth.uid && after.updatedAt == request.time
+        && canCreateWorkspaceRecord(after);
+    }
+
+    function isValidWorkspaceUpdateEnvelope() {
+      let before = existing();
+      let after = incoming();
+      return before.schemaVersion == 2 && isValidWorkspaceRecord(after)
+        && after.kind == before.kind && after.entityId == before.entityId
+        && after.revision == before.revision + 1
+        && after.updatedBy == request.auth.uid && after.updatedAt == request.time
+        && canUpdateWorkspaceRecord(before, after);
     }
 
     // --- /users/{userId} (Directory profile, no PII) ---
+    function canReadDirectoryProfile(data) {
+      return isActiveStaff() && (
+        data.status == 'ACTIVE'
+        || (currentRole() == 'sales_manager'
+          && data.role == 'sales_executive'
+          && data.status == 'SUSPENDED'
+          && data.get('managerId', '') == request.auth.uid)
+      );
+    }
+
     match /users/{userId} {
       allow get: if isVerified() && isValidId(userId) && (
         request.auth.uid == userId
         || isAdmin()
-        || (isActiveStaff() && existing().status == 'ACTIVE')
+        || canReadDirectoryProfile(existing())
       );
       allow list: if isVerified() && (
         isAdmin()
-        || (isActiveStaff() && existing().status == 'ACTIVE')
+        || canReadDirectoryProfile(existing())
       );
       allow create: if isVerified()
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
+        && incoming().get('managerId', '') != userId
+        && isValidManagerForRole(incoming().role, incoming().get('managerId', ''))
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
         && (
@@ -389,12 +688,15 @@ service cloud.firestore {
       allow update: if isVerified()
         && isValidId(userId)
         && isValidUserProfile(incoming(), userId)
+        && (!incoming().diff(existing()).affectedKeys().hasAny(['managerId', 'role']) && !(existing().status != 'ACTIVE' && incoming().status == 'ACTIVE')
+          || (incoming().get('managerId', '') != userId && isValidManagerForRole(incoming().role, incoming().get('managerId', ''))))
         && incoming().uid == existing().uid
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
           (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['role', 'status', 'departmentId', 'managerId', 'title', 'displayName', 'photoUrl', 'updatedAt']))
           || (isDirectorOrAdmin() && existing().role in ['sales_executive', 'sales_manager'] && incoming().diff(existing()).affectedKeys().hasOnly(['managerId', 'departmentId', 'title', 'updatedAt']))
+          || (request.auth.uid == userId && existing().status == 'PENDING' && isValidInviteAcceptance(incoming(), userId) && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'title', 'departmentId', 'managerId', 'role', 'status', 'photoUrl', 'inviteId', 'updatedAt']))
           || (request.auth.uid == userId && incoming().diff(existing()).affectedKeys().hasOnly(['displayName', 'title', 'photoUrl', 'updatedAt']))
         );
       allow delete: if isVerified() && isValidId(userId) && isAdmin() && userId != request.auth.uid;
@@ -458,6 +760,7 @@ service cloud.firestore {
         && isValidId(inviteId)
         && isValidInvite(incoming(), inviteId)
         && incoming().status == 'PENDING'
+        && !('acceptedByUid' in incoming()) && !('acceptedAt' in incoming())
         && incoming().invitedBy == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -472,17 +775,23 @@ service cloud.firestore {
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
         && (
-          (isAdmin() && incoming().diff(existing()).affectedKeys().hasOnly(['inviteCode', 'displayName', 'departmentId', 'managerId', 'role', 'status', 'note', 'expiresAt', 'updatedAt']))
+          (isAdmin() && existing().status != 'ACCEPTED' && incoming().status in ['PENDING', 'REVOKED'] && !('acceptedByUid' in incoming()) && !('acceptedAt' in incoming()) && incoming().diff(existing()).affectedKeys().hasOnly(['inviteCode', 'displayName', 'departmentId', 'managerId', 'role', 'status', 'note', 'expiresAt', 'acceptedByUid', 'acceptedAt', 'updatedAt']))
           || (
             existing().status == 'PENDING'
             && existing().email == request.auth.token.email.lower()
             && existing().expiresAt > request.time
             && incoming().status == 'ACCEPTED'
             && incoming().acceptedByUid == request.auth.uid
-            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'updatedAt'])
+            && incoming().acceptedAt == request.time
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.status == 'ACTIVE'
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.inviteId == inviteId
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.role == existing().role
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.departmentId == existing().departmentId
+            && getAfter(/databases/$(database)/documents/users/$(request.auth.uid)).data.get('managerId', '') == existing().get('managerId', '')
+            && incoming().diff(existing()).affectedKeys().hasOnly(['status', 'acceptedByUid', 'acceptedAt', 'updatedAt'])
           )
         );
-      allow delete: if isVerified() && isValidId(inviteId) && isAdmin();
+      allow delete: if isVerified() && isValidId(inviteId) && isAdmin() && existing().status != 'ACCEPTED';
     }
 
     // --- /settings/{settingId} ---
@@ -505,28 +814,50 @@ service cloud.firestore {
       allow delete: if false;
     }
 
+    match /settings/workspace_sync {
+      allow get: if isActiveStaff();
+      allow create, update: if isAdmin()
+        && incoming().keys().hasAll(['schemaVersion', 'migrationCompleted', 'updatedBy', 'updatedAt'])
+        && incoming().keys().hasOnly(['schemaVersion', 'migrationCompleted', 'updatedBy', 'updatedAt'])
+        && incoming().schemaVersion == 2 && incoming().migrationCompleted is bool
+        && incoming().updatedBy == request.auth.uid && incoming().updatedAt == request.time;
+      allow delete: if false;
+    }
+
+    // SMTP delivery ledger is server-only. It contains recipient/delivery evidence.
+    match /email_deliveries/{deliveryId} {
+      allow read, write: if false;
+    }
+
+    // Private file bytes live outside Firestore. Only the backend can inspect or
+    // change their binding, upload evidence and storage key; clients use file APIs.
+    match /private_files/{fileId} {
+      allow read, write: if false;
+    }
+
+    // Exact tax matches, consent/approval and replay receipts use authenticated APIs.
+    // No client, including Admin, can enumerate or mutate these server-owned records.
+    match /customer_tax_identities/{identityId} {
+      allow read, write: if false;
+    }
+    match /customer_transfer_requests/{requestId} {
+      allow read, write: if false;
+    }
+    match /customer_commands/{commandId} {
+      allow read, write: if false;
+    }
+    match /settings/customer_identity {
+      allow get: if isActiveStaff();
+      // Only the reviewed backend migration may enable this marker.
+      allow list, write: if false;
+    }
+
     // --- /customers/{customerId} ---
     match /customers/{customerId} {
-      allow get: if isVerified() && isValidId(customerId) && isActiveStaff();
-      allow list: if isVerified() && isActiveStaff();
-      allow create: if isVerified()
-        && isValidId(customerId)
-        && isValidCustomer(incoming())
-        && incoming().createdBy == request.auth.uid
-        && incoming().createdAt == request.time
-        && incoming().updatedAt == request.time
-        && isCommercialWriter();
-      allow update: if isVerified()
-        && isValidId(customerId)
-        && isValidCustomer(incoming())
-        && incoming().createdBy == existing().createdBy
-        && incoming().createdAt == existing().createdAt
-        && incoming().updatedAt == request.time
-        && (
-          isAdmin()
-          || (isCommercialWriter() && incoming().diff(existing()).affectedKeys().hasOnly(['companyName', 'taxCode', 'industry', 'ownerId', 'ownerName', 'stage', 'tier', 'currency', 'paymentTermDays', 'creditLimitUsd', 'notes', 'updatedAt']))
-        );
-      allow delete: if isVerified() && isValidId(customerId) && isAdmin();
+      allow get: if isVerified() && isValidId(customerId) && isActiveStaff() && canReadCommercialOwner(existing().ownerId);
+      allow list: if isVerified() && isActiveStaff() && canReadCommercialOwner(existing().ownerId);
+      // Retained for scoped historical reads only; never bypass the v2 tax registry.
+      allow write: if false;
     }
 
     // --- /rates/{rateId} ---
@@ -555,11 +886,12 @@ service cloud.firestore {
 
     // --- /quotations/{quotationId} ---
     match /quotations/{quotationId} {
-      allow get: if isVerified() && isValidId(quotationId) && isActiveStaff();
-      allow list: if isVerified() && isActiveStaff();
+      allow get: if isVerified() && isValidId(quotationId) && isActiveStaff() && canReadCommercialOwner(existing().salesOwnerId);
+      allow list: if isVerified() && isActiveStaff() && canReadCommercialOwner(existing().salesOwnerId);
       allow create: if isVerified()
         && isValidId(quotationId)
         && isValidQuotation(incoming())
+        && canWriteCommercialOwner(incoming().salesOwnerId)
         && incoming().salesOwnerId == request.auth.uid
         && incoming().createdAt == request.time
         && incoming().updatedAt == request.time
@@ -567,6 +899,7 @@ service cloud.firestore {
       allow update: if isVerified()
         && isValidId(quotationId)
         && isValidQuotation(incoming())
+        && canWriteCommercialOwner(incoming().salesOwnerId)
         && incoming().salesOwnerId == existing().salesOwnerId
         && incoming().createdAt == existing().createdAt
         && incoming().updatedAt == request.time
@@ -639,27 +972,17 @@ service cloud.firestore {
         && (isAdmin() || isCommercialWriter() || isPricingWriter());
     }
 
-    // --- /workspace_records/{recordId} (Unified real-time ERP state sync for 15 staff) ---
+    // v2 reads and writes remain closed until the reviewed migration readiness marker exists.
     match /workspace_records/{recordId} {
-      allow get: if isVerified() && isValidId(recordId) && isActiveStaff();
-      allow list: if isVerified() && isActiveStaff();
-      allow create: if isVerified()
-        && isValidId(recordId)
-        && isActiveStaff()
-        && isValidWorkspaceRecord(incoming())
-        && canWriteWorkspaceKind(incoming().kind)
-        && incoming().updatedBy == request.auth.uid
-        && incoming().updatedAt == request.time;
-      allow update: if isVerified()
-        && isValidId(recordId)
-        && isActiveStaff()
-        && isValidWorkspaceRecord(incoming())
-        && incoming().kind == existing().kind
-        && incoming().entityId == existing().entityId
-        && canWriteWorkspaceKind(existing().kind)
-        && incoming().updatedBy == request.auth.uid
-        && incoming().updatedAt == request.time;
-      allow delete: if isVerified() && isValidId(recordId) && isAdmin();
+      allow get: if isValidId(recordId) && isActiveStaff() && workspaceReady()
+        && (!exists(/databases/$(database)/documents/workspace_records/$(recordId)) || canReadWorkspaceRecord(existing()));
+      allow list: if isActiveStaff() && workspaceReady() && canReadWorkspaceRecord(existing());
+      allow create: if isValidId(recordId) && isActiveStaff() && workspaceReady()
+        && isValidWorkspaceCreateEnvelope();
+      allow update: if isValidId(recordId) && isActiveStaff() && workspaceReady()
+        && isValidWorkspaceUpdateEnvelope();
+      // Business deletion is a revisioned tombstone. Physical purge uses a separately approved server process.
+      allow delete: if false;
     }
   }
 }

@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Plus,
   CheckCircle2,
@@ -39,6 +39,7 @@ import {
 import { QuotationWizardModal } from '../components/quotations/QuotationWizardModal';
 import { QuotePdfTemplateModal } from '../components/quotations/QuotePdfTemplateModal';
 import { QuoteEmailModal } from '../components/quotations/QuoteEmailModal';
+import { isCurrentQuoteAttachment, quoteAttachmentRevision, type QuotePdfAttachment } from '../domain/quoteAttachment';
 
 export const QuotationsModule: React.FC = () => {
   const {
@@ -65,6 +66,7 @@ export const QuotationsModule: React.FC = () => {
   const [wizardProvinceIdx, setWizardProvinceIdx] = useState<number | null>(null);
   const [emailModalOpen, setEmailModalOpen] = useState(false);
   const [printPreviewOpen, setPrintPreviewOpen] = useState(false);
+  const [preparedPdfAttachment, setPreparedPdfAttachment] = useState<QuotePdfAttachment | null>(null);
 
   // Trucking tab filters
   const [truckRegion, setTruckRegion] = useState<'ALL' | 'SOUTH' | 'NORTH' | 'CENTRAL'>('ALL');
@@ -141,6 +143,29 @@ export const QuotationsModule: React.FC = () => {
     () => ownerScopedQuotes.find((q) => q.id === selectedId) || filteredQuotes[0],
     [filteredQuotes, ownerScopedQuotes, selectedId]
   );
+  const attachmentContext = useMemo(() => selectedQuote ? {
+    actorId: currentUser.id,
+    quoteId: selectedQuote.id,
+    contentRevision: quoteAttachmentRevision(selectedQuote, state.company),
+  } : null, [currentUser.id, selectedQuote, state.company]);
+  const attachmentContextRef = useRef(attachmentContext);
+  attachmentContextRef.current = attachmentContext;
+  useEffect(() => {
+    setPreparedPdfAttachment((previous) => attachmentContext && isCurrentQuoteAttachment(previous, attachmentContext) ? previous : null);
+  }, [attachmentContext]);
+  useEffect(() => {
+    setEmailModalOpen(false);
+    setPrintPreviewOpen(false);
+    setPreparedPdfAttachment(null);
+  }, [currentUser.id, selectedQuote?.id]);
+
+  const openEmailWithPdf = (attachment: QuotePdfAttachment) => {
+    const context = attachmentContextRef.current;
+    if (!context || !isCurrentQuoteAttachment(attachment, context)) return;
+    setPreparedPdfAttachment(attachment);
+    setPrintPreviewOpen(false);
+    setEmailModalOpen(true);
+  };
 
   const savedTruckingRates = useMemo(
     () => state.rates.filter((r) => r.mode === 'TRUCKING' || r.mode === 'INLAND'),
@@ -928,11 +953,12 @@ export const QuotationsModule: React.FC = () => {
       {selectedQuote && (
         <QuoteEmailModal
           open={emailModalOpen}
-          onClose={() => setEmailModalOpen(false)}
+          onClose={() => { setEmailModalOpen(false); setPreparedPdfAttachment(null); }}
           quote={selectedQuote}
           company={state.company}
           lang={lang}
-          onOpenPdfExport={() => setPrintPreviewOpen(true)}
+          preparedAttachment={preparedPdfAttachment}
+          onOpenPdfExport={() => { setPreparedPdfAttachment(null); setPrintPreviewOpen(true); }}
           onMarkSent={() => markQuotationStatus(selectedQuote.id, 'SENT')}
           onNotify={(title, tone = 'success') => pushToast({ title, tone })}
         />
@@ -947,7 +973,7 @@ export const QuotationsModule: React.FC = () => {
           company={state.company}
           lang={lang}
           onNotify={(title, tone = 'success') => pushToast({ title, tone })}
-          onOpenEmail={() => setEmailModalOpen(true)}
+          onOpenEmail={openEmailWithPdf}
         />
       )}
     </div>

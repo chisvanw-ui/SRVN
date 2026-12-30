@@ -1,4 +1,4 @@
-import React, { useCallback, useEffect, useState } from 'react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
 import { AnimatePresence, motion } from 'framer-motion';
 import { MOTION_EASE, MOTION_SPRING } from '../ui/MotionPrimitives';
 import {
@@ -14,7 +14,6 @@ import {
   RefreshCw,
   ShieldCheck,
   Trash2,
-  UploadCloud,
   UserPlus,
   X,
 } from 'lucide-react';
@@ -29,22 +28,34 @@ import {
 import {
   adminUpdateCloudUser,
   createAdminInvite,
+  fetchUserProfile,
   getCloudCollectionCounts,
   isInviteExpired,
   listAdminInvites,
   listCloudAuditLogs,
   listWorkspaceUsers,
   revokeAdminInvite,
-  saveCloudRateSummary,
-  saveCompanySettingsToCloud,
+  renewAdminInvite,
   writeCloudAuditLog,
   type CloudAccountStatus,
   type CloudAuditLog,
   type CloudUserCombined,
   type CloudUserInvite,
 } from '../../lib/cloudStore';
-import { CORE_5_ROLES, ROLE_LABELS } from '../../domain/rbac';
+import { CORE_5_ROLES, ROLE_LABELS, isValidManagerRole } from '../../domain/rbac';
 import type { RoleId } from '../../domain/types';
+import type { BulkInviteRow, BulkInviteSettings } from '../../domain/bulkInvitations';
+import { BulkInvitePanel } from './BulkInvitePanel';
+import { buildCompanyInviteLink, inviteExpiryMillis, INVITE_ROLES } from '../../domain/invitationPolicy';
+import { authenticatedFetch } from '../../lib/apiClient';
+import { auth } from '../../lib/firebase';
+import {
+  beginInviteDeliveryAttempt,
+  inviteDeliveryStorageKey,
+  readInviteDeliveryAttempt,
+  saveInviteDeliveryAttempt,
+  type InviteDeliveryState,
+} from '../../lib/inviteDelivery';
 import {
   GlassCard,
   PrimaryButton,
@@ -52,10 +63,22 @@ import {
   StatusText,
 } from '../ui/GlassPrimitives';
 
-export const CloudRbacPanel: React.FC = () => {
+export const CloudRbacPanel: React.FC<{ onOpenCompanySettings?: () => void }> = ({ onOpenCompanySettings }) => {
   const { state, currentUser, lang, pushToast, openEmailComposer, beginSync } = useOs();
   const { firebaseUser, profile, authStatus, isCloudAdmin, signInWithGoogle, sendPasswordReset } = useFirebaseAuth();
   const mailPrefs = loadPersonalEmailPrefs(currentUser.id, currentUser);
+  const deliverySessionRef = useRef({ mounted: false, uid: firebaseUser?.uid ?? null, generation: 0 });
+  if (deliverySessionRef.current.uid !== (firebaseUser?.uid ?? null)) {
+    deliverySessionRef.current.uid = firebaseUser?.uid ?? null;
+    deliverySessionRef.current.generation += 1;
+  }
+  useEffect(() => {
+    deliverySessionRef.current.mounted = true;
+    return () => {
+      deliverySessionRef.current.mounted = false;
+      deliverySessionRef.current.generation += 1;
+    };
+  }, []);
 
   const [users, setUsers] = useState<CloudUserCombined[]>([]);
   const [invites, setInvites] = useState<CloudUserInvite[]>([]);
@@ -69,7 +92,6 @@ export const CloudRbacPanel: React.FC = () => {
   } | null>(null);
   const [loading, setLoading] = useState(false);
   const [busyUid, setBusyUid] = useState<string | null>(null);
-  const [syncingSamples, setSyncingSamples] = useState(false);
 
   // Admin invite form state
   const [inviteEmail, setInviteEmail] = useState('');
@@ -80,13 +102,14 @@ export const CloudRbacPanel: React.FC = () => {
   const [inviteDays, setInviteDays] = useState(7);
   const [inviteNote, setInviteNote] = useState('');
   const [creatingInvite, setCreatingInvite] = useState(false);
+  const [bulkInviting, setBulkInviting] = useState(false);
   const [lastInvite, setLastInvite] = useState<CloudUserInvite | null>(null);
-  const [lastInviteAutoSent, setLastInviteAutoSent] = useState<boolean | null>(null);
+  const [deliveryById, setDeliveryById] = useState<Record<string, InviteDeliveryState>>({});
   const [resettingUid, setResettingUid] = useState<string | null>(null);
   const [editingUid, setEditingUid] = useState<string | null>(null);
   const [editUserDraft, setEditUserDraft] = useState({ displayName: '', title: '', departmentId: '', managerId: '' });
 
-  const cloudManagers = users.filter((u) => u.role === 'sales_manager' && u.status !== 'SUSPENDED');
+  const managersForRole = (role: RoleId) => users.filter((user) => user.status === 'ACTIVE' && isValidManagerRole(role, user.role));
 
   const loadCloudData = useCallback(async () => {
     if (authStatus !== 'ACTIVE' || !firebaseUser) return;
@@ -94,12 +117,17 @@ export const CloudRbacPanel: React.FC = () => {
     try {
       const [uList, cStats, invList] = await Promise.all([
         listWorkspaceUsers(isCloudAdmin),
-        isCloudAdmin ? getCloudCollectionCounts() : Promise.resolve(null),
+        isCloudAdmin ? getCloudCollectionCounts().catch(() => null) : Promise.resolve(null),
         isCloudAdmin ? listAdminInvites() : Promise.resolve([]),
       ]);
       setUsers(uList);
       setCounts(cStats);
       setInvites(invList);
+      setLastInvite((current) => current ? invList.find((invite) => invite.inviteId === current.inviteId) || null : null);
+      setDeliveryById(Object.fromEntries(invList.flatMap((invite) => {
+        const attempt = readInviteDeliveryAttempt(inviteDeliveryStorageKey(firebaseUser.uid, invite.inviteId, invite.inviteCode));
+        return attempt ? [[invite.inviteId, attempt.state]] : [];
+      })));
       if (isCloudAdmin || profile?.role === 'executive_director' || profile?.role === 'finance_controller') {
         const logs = await listCloudAuditLogs();
         setAuditLogs(logs);
@@ -140,7 +168,7 @@ export const CloudRbacPanel: React.FC = () => {
         role: nextRole,
         status: nextStatus,
         departmentId: target.departmentId,
-        managerId: nextRole === 'sales_executive' ? target.managerId || '' : '',
+        managerId: managersForRole(nextRole).some((manager) => manager.uid === target.managerId) ? target.managerId || '' : '',
         title: target.title,
       });
       void writeCloudAuditLog({
@@ -187,7 +215,7 @@ export const CloudRbacPanel: React.FC = () => {
     const nextDisplayName = editUserDraft.displayName.trim() || target.displayName;
     const nextTitle = editUserDraft.title.trim();
     const nextDept = editUserDraft.departmentId || target.departmentId;
-    const nextManagerId = target.role === 'sales_executive' ? editUserDraft.managerId : '';
+    const nextManagerId = ['sales_executive', 'sales_manager'].includes(target.role) ? editUserDraft.managerId : '';
     const doneSync = beginSync();
     setBusyUid(target.uid);
     // Optimistic update & close editor immediately
@@ -243,100 +271,43 @@ export const CloudRbacPanel: React.FC = () => {
     }
   };
 
-  const handleSyncBaselineToCloud = async () => {
-    if (!firebaseUser || !isCloudAdmin) return;
-    setSyncingSamples(true);
-    try {
-      await saveCompanySettingsToCloud({
-        companyName: state.company.companyName,
-        minMarginApprovalPct: state.company.minMarginApprovalPct,
-        maxDiscountNoApprovalPct: state.company.maxDiscountNoApprovalPct,
-        enforceMakerCheckerProfit: state.company.enforceMakerCheckerProfit,
-        usdToVnd: state.company.usdToCurrency.VND,
-        usdToEur: state.company.usdToCurrency.EUR,
-        usdToCny: state.company.usdToCurrency.CNY,
-        usdToSgd: state.company.usdToCurrency.SGD,
-        usdToJpy: state.company.usdToCurrency.JPY,
-        updatedBy: firebaseUser.uid,
-      });
-
-      const sampleRates = state.rates.slice(0, 6);
-      await Promise.all(
-        sampleRates.map((r) =>
-          saveCloudRateSummary({
-            id: r.id,
-            code: r.code,
-            mode: r.mode,
-            carrierId: r.carrierId,
-            carrierName: r.carrierName,
-            pol: r.pol,
-            pod: r.pod,
-            containerType: r.containerType,
-            transitDays: r.transitDays,
-            frequency: r.frequency,
-            currency: r.currency,
-            baseBuyRate: r.baseBuyRate,
-            validFrom: r.validFrom,
-            validTo: r.validTo,
-            freeTimeDemDet: r.freeTimeDemDet,
-            localChargeCount: r.localCharges.length,
-            notes: r.notes,
-            createdBy: firebaseUser.uid,
-          })
-        )
-      );
-
-      await writeCloudAuditLog({
-        actorUid: firebaseUser.uid,
-        actorName: profile?.displayName || 'Admin',
-        actorRole: 'super_admin',
-        module: 'admin',
-        action: 'CLOUD_BASELINE_SYNC',
-        summary: `Synced company settings and ${sampleRates.length} rate cards to Firestore.`,
-        severity: 'INFO',
-      });
-
-      pushToast({
-        title:
-          lang === 'vi'
-            ? `Đã đồng bộ cấu hình & ${sampleRates.length} biểu giá lên Cloud Firestore`
-            : `Synced settings & ${sampleRates.length} rate cards to Firestore`,
-        tone: 'success',
-      });
-      await loadCloudData();
-    } catch (err) {
-      pushToast({
-        title: lang === 'vi' ? 'Đồng bộ thất bại' : 'Cloud sync failed',
-        description: err instanceof Error ? err.message : undefined,
-        tone: 'error',
-      });
-    } finally {
-      setSyncingSamples(false);
-    }
-  };
-
   const buildInviteLink = (invite: CloudUserInvite) => {
     try {
-      return `${window.location.origin}/?invite=${encodeURIComponent(invite.inviteCode)}`;
+      return buildCompanyInviteLink(window.location.origin, invite.inviteCode);
     } catch {
       return `?invite=${invite.inviteCode}`;
     }
   };
 
+  const formatInviteExpiry = (invite: CloudUserInvite) => {
+    const expires = inviteExpiryMillis(invite.expiresAt);
+    return expires === null
+      ? lang === 'vi' ? 'Cần cấp lại hạn dùng' : 'Renewal required'
+      : new Date(expires).toLocaleString(lang === 'vi' ? 'vi-VN' : 'en-GB', { dateStyle: 'short', timeStyle: 'short' });
+  };
+
   const buildInviteEmailParts = (invite: CloudUserInvite) => {
     const link = buildInviteLink(invite);
-    const roleLabel = ROLE_LABELS[invite.role]?.shortLabel || invite.role;
-    const subject = `[Sunrise Business OS] Lời mời kích hoạt tài khoản (${roleLabel})`;
-    const body =
-      `Xin chào ${invite.displayName || 'Anh/Chị'},\n\n` +
-      `Admin đã tạo lời mời tham gia hệ thống Sunrise Business OS cho email công ty ${invite.email}.\n` +
-      `• Vai trò được cấp: ${roleLabel}\n` +
-      `• Mã lời mời: ${invite.inviteCode}\n` +
-      `• Đường dẫn kích hoạt: ${link}\n\n` +
-      `Hướng dẫn kích hoạt:\n` +
-      `1) Nếu dùng Google / Gmail: Mở đường dẫn trên và bấm "Đăng nhập / Đăng ký bằng Google" với đúng email ${invite.email}.\n` +
-      `2) Nếu dùng Email công ty & mật khẩu: Mở đường dẫn trên → chọn tab "Đăng ký email mới" → xác minh email từ noreply@named-howl-6km2h.firebaseapp.com (kiểm tra cả Spam/Junk) → nhập mã lời mời ${invite.inviteCode}.\n\n` +
-      `Trân trọng,\n${mailPrefs.senderName || profile?.displayName || 'Sunrise Admin'}`;
+    const roleLabel = ROLE_LABELS[invite.role]?.[lang] || invite.role;
+    const sender = mailPrefs.senderName || profile?.displayName || 'Sunrise Admin';
+    const subject = lang === 'vi'
+      ? `[Sunrise Business OS] Lời mời kích hoạt tài khoản (${roleLabel})`
+      : `[Sunrise Business OS] Activate your account (${roleLabel})`;
+    const body = lang === 'vi'
+      ? `Xin chào ${invite.displayName || 'Anh/Chị'},\n\n` +
+        `Bạn được mời tham gia Sunrise Business OS bằng email ${invite.email}.\n` +
+        `Vai trò: ${roleLabel}\nMã lời mời: ${invite.inviteCode}\nHạn xác nhận: ${formatInviteExpiry(invite)}\n` +
+        `Đường dẫn kích hoạt: ${link}\n\n` +
+        `1) Mở link và đăng nhập Google bằng đúng email được mời; hoặc dùng Email/Mật khẩu.\n` +
+        `2) Với Email/Mật khẩu: đăng nhập nếu đã có tài khoản; nếu chưa, chọn Đăng ký email mới và xác minh email (kiểm tra cả Spam/Junk).\n` +
+        `3) Kiểm tra vai trò rồi xác nhận mã lời mời để vào workspace. Lời mời được sử dụng một lần.\n\nTrân trọng,\n${sender}`
+      : `Hello ${invite.displayName || 'there'},\n\n` +
+        `You are invited to Sunrise Business OS using ${invite.email}.\n` +
+        `Role: ${roleLabel}\nInvitation code: ${invite.inviteCode}\nAccept before: ${formatInviteExpiry(invite)}\n` +
+        `Activation link: ${link}\n\n` +
+        `1) Open the link and continue with Google using the invited email, or use Email/Password.\n` +
+        `2) For Email/Password, sign in to your existing account. If you do not have one, choose Register Email and verify your email (check Spam/Junk).\n` +
+        `3) Review your role and confirm the invitation code to enter the workspace. This invitation can be accepted once.\n\nBest regards,\n${sender}`;
     return { subject, body, link };
   };
 
@@ -432,114 +403,54 @@ export const CloudRbacPanel: React.FC = () => {
 
   const handleCreateInvite = async (e: React.FormEvent) => {
     e.preventDefault();
-    if (!firebaseUser || !isCloudAdmin) return;
-    const prevInvites = invites;
-    const submittedEmail = inviteEmail.trim().toLowerCase();
-    const submittedName = inviteName.trim();
-    const submittedDept = inviteDept;
-    const submittedRole = inviteRole;
-    const submittedManagerId = inviteRole === 'sales_executive' ? inviteManagerId : '';
-    const submittedDays = inviteDays;
-    const submittedNote = inviteNote;
-    const tempId = `temp-invite-${Date.now()}`;
-    const optimisticInvite: CloudUserInvite = {
-      inviteId: tempId,
-      inviteCode: 'SR-••••••',
-      email: submittedEmail,
-      displayName: submittedName || submittedEmail,
-      departmentId: submittedDept,
-      ...(submittedManagerId ? { managerId: submittedManagerId } : {}),
-      role: submittedRole,
-      status: 'PENDING',
-      expiresAt: new Date(Date.now() + submittedDays * 86_400_000).toISOString(),
-      createdAt: new Date().toISOString(),
-      invitedBy: firebaseUser.uid,
-      invitedByName: profile?.displayName || firebaseUser.email || 'Admin',
-      note: submittedNote,
-    };
+    if (!firebaseUser || !isCloudAdmin || creatingInvite || bulkInviting) return;
+    const normalizedEmail = inviteEmail.trim().toLowerCase();
+    const existingAccount = users.find((user) => user.email?.toLowerCase() === normalizedEmail && user.status !== 'PENDING');
+    if (existingAccount) {
+      pushToast({ title: lang === 'vi' ? 'Email đã có tài khoản. Hãy quản lý quyền trong danh sách nhân sự.' : 'This email already has an account. Manage its access in the staff list.', tone: 'warning' });
+      return;
+    }
     const doneSync = beginSync();
     setCreatingInvite(true);
-    // Optimistically insert invite row & reset inputs right away
-    setInvites((curr) => [optimisticInvite, ...curr]);
-    setInviteEmail('');
-    setInviteName('');
-    setInviteManagerId('');
-    setInviteNote('');
     try {
       const created = await createAdminInvite({
         adminUid: firebaseUser.uid,
         adminName: profile?.displayName || firebaseUser.email || 'Admin',
-        email: submittedEmail,
-        displayName: submittedName,
-        departmentId: submittedDept,
-        managerId: submittedManagerId || undefined,
-        role: submittedRole,
-        expiresInDays: submittedDays,
-        note: submittedNote,
+        email: normalizedEmail,
+        displayName: inviteName.trim(),
+        departmentId: inviteDept,
+        managerId: ['sales_executive', 'sales_manager'].includes(inviteRole) ? inviteManagerId || undefined : undefined,
+        role: inviteRole,
+        expiresInDays: inviteDays,
+        note: inviteNote,
       });
-      // Replace temporary row with authoritative server invite
-      setInvites((curr) => curr.map((inv) => (inv.inviteId === tempId ? created : inv)));
+      setInvites((current) => [created, ...current.filter((invite) => invite.inviteId !== created.inviteId)]);
       setLastInvite(created);
-      setLastInviteAutoSent(null);
-
+      setDeliveryById((current) => {
+        const next = { ...current };
+        delete next[created.inviteId];
+        return next;
+      });
+      setInviteEmail('');
+      setInviteName('');
+      setInviteManagerId('');
+      setInviteNote('');
       void writeCloudAuditLog({
         actorUid: firebaseUser.uid,
         actorName: profile?.displayName || 'Admin',
         actorRole: profile?.role || 'super_admin',
         module: 'admin',
         action: 'INVITE_CREATED',
-        summary: `Invited ${created.email} as ${created.role} (code ${created.inviteCode}, ${submittedDays}d).`,
+        summary: `Invited ${created.email} as ${created.role}, valid for ${inviteDays} days.`,
         severity: 'INFO',
       }).catch(() => {});
-
-      // Attempt automatic delivery via server SMTP asynchronously; never block UI
-      void (async () => {
-        let autoSent = false;
-        try {
-          const { subject, body } = buildInviteEmailParts(created);
-          const resp = await fetch('/api/email/send', {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({
-              to: [created.email],
-              cc: mailPrefs.ccDefault ? [mailPrefs.ccDefault] : [],
-              replyTo: mailPrefs.senderEmail || firebaseUser.email || undefined,
-              subject,
-              body,
-            }),
-          });
-          if (resp.ok) {
-            const result = (await resp.json()) as { ok?: boolean };
-            autoSent = Boolean(result.ok);
-          }
-        } catch {
-          autoSent = false;
-        }
-        setLastInviteAutoSent(autoSent);
-        pushToast({
-          title: autoSent
-            ? lang === 'vi'
-              ? `Đã tạo & gửi email mời tự động tới ${created.email}`
-              : `Invite created & emailed to ${created.email}`
-            : lang === 'vi'
-            ? `Đã tạo mã mời ${created.inviteCode} — hãy bấm Gmail / Outlook / Mail để gửi`
-            : `Created invite ${created.inviteCode} — click Gmail / Outlook / Mail to send`,
-          description: autoSent
-            ? undefined
-            : lang === 'vi'
-            ? 'Hệ thống chưa bật gửi email tự động nên chưa tự gửi tới hộp thư nhân sự.'
-            : 'Auto-email is not enabled on the server; send manually using the buttons below.',
-          tone: autoSent ? 'success' : 'info',
-        });
-      })();
-    } catch (err) {
-      // Roll back optimistic invite & restore draft inputs
-      setInvites(prevInvites);
-      setInviteEmail(submittedEmail);
-      setInviteName(submittedName);
-      setInviteNote(submittedNote);
       pushToast({
-        title: lang === 'vi' ? 'Không thể tạo lời mời — đã hoàn tác' : 'Failed to create invite — reverted',
+        title: lang === 'vi' ? 'Đã lưu lời mời. Chọn Gửi email hoặc Sao chép link để chia sẻ.' : 'Invitation saved. Choose Send Email or Copy Link to share it.',
+        tone: 'success',
+      });
+    } catch (err) {
+      pushToast({
+        title: lang === 'vi' ? 'Chưa tạo được lời mời' : 'Invitation was not created',
         description: err instanceof Error ? err.message : undefined,
         tone: 'error',
       });
@@ -547,6 +458,211 @@ export const CloudRbacPanel: React.FC = () => {
       setCreatingInvite(false);
       doneSync();
     }
+  };
+
+  const createBulkInvite = async (row: BulkInviteRow, selection: BulkInviteSettings) => {
+    if (!firebaseUser || !isCloudAdmin || profile?.uid !== firebaseUser.uid || profile.status !== 'ACTIVE' || profile.role !== 'super_admin') {
+      throw Object.assign(new Error('Admin access is required to create company invitations.'), { code: 'permission-denied' });
+    }
+    if (users.some((user) => user.email?.trim().toLowerCase() === row.email && user.status !== 'PENDING')) {
+      throw Object.assign(new Error('An active or suspended account already exists. Manage its current profile.'), { code: 'invite/already-exists' });
+    }
+    return createAdminInvite({
+      adminUid: firebaseUser.uid,
+      adminName: profile.displayName || firebaseUser.email || 'Admin',
+      email: row.email,
+      displayName: row.displayName,
+      role: selection.role,
+      departmentId: selection.departmentId,
+      managerId: selection.managerId,
+      expiresInDays: selection.expiresInDays,
+      note: selection.note,
+      rejectExisting: true,
+    });
+  };
+
+  const handleBulkInviteCreated = (created: CloudUserInvite) => {
+    setInvites((current) => [created, ...current.filter((invite) => invite.inviteId !== created.inviteId)]);
+    if (!firebaseUser) return;
+    void writeCloudAuditLog({
+      actorUid: firebaseUser.uid,
+      actorName: profile?.displayName || 'Admin',
+      actorRole: profile?.role || 'super_admin',
+      module: 'admin',
+      action: 'BULK_INVITE_CREATED',
+      summary: `Created invitation for ${created.email} as ${created.role} from a reviewed member list.`,
+      severity: 'INFO',
+    }).catch(() => {});
+  };
+
+  const handleCheckInviteDelivery = async (invite: CloudUserInvite) => {
+    if (!firebaseUser || !isCloudAdmin || busyUid === invite.inviteId) return;
+    const sessionUser = auth.currentUser;
+    const generation = deliverySessionRef.current.generation;
+    const isCurrentSession = () => deliverySessionRef.current.mounted && deliverySessionRef.current.generation === generation &&
+      sessionUser !== null && sessionUser.uid === firebaseUser.uid && auth.currentUser === sessionUser;
+    if (!isCurrentSession()) return;
+    const storageKey = inviteDeliveryStorageKey(firebaseUser.uid, invite.inviteId, invite.inviteCode);
+    const attempt = readInviteDeliveryAttempt(storageKey);
+    if (!attempt) return;
+    setBusyUid(invite.inviteId);
+    try {
+      const response = await authenticatedFetch(`/api/email/deliveries/${encodeURIComponent(attempt.key)}`);
+      const result = await response.json().catch(() => ({})) as { ok?: boolean; deliveryState?: InviteDeliveryState; error?: string };
+      if (!isCurrentSession()) return;
+      const delivery = response.status === 404 ? 'FAILED' : result.deliveryState;
+      if ((response.ok && result.ok || response.status === 404) && delivery && ['SENT', 'PENDING', 'UNKNOWN', 'FAILED'].includes(delivery)) {
+        saveInviteDeliveryAttempt(storageKey, { ...attempt, state: delivery });
+        setDeliveryById((previous) => ({ ...previous, [invite.inviteId]: delivery }));
+        pushToast({
+          title: delivery === 'SENT'
+            ? lang === 'vi' ? 'Máy chủ email đã xác nhận nhận yêu cầu gửi.' : 'The mail server confirmed acceptance.'
+            : delivery === 'FAILED'
+            ? lang === 'vi' ? 'Chưa gửi thành công. Bạn có thể thử lại cùng yêu cầu.' : 'The send did not complete. You can retry the same request.'
+            : lang === 'vi' ? 'Kết quả chưa xác định. Hãy kiểm tra nhật ký SMTP trước khi gửi lại.' : 'Delivery is still unconfirmed. Review the SMTP logs before resending.',
+          tone: delivery === 'SENT' ? 'success' : 'warning',
+        });
+      } else {
+        pushToast({ title: lang === 'vi' ? 'Chưa kiểm tra được trạng thái gửi' : 'Unable to check delivery status', description: result.error, tone: 'warning' });
+      }
+    } catch {
+      if (!isCurrentSession()) return;
+      pushToast({ title: lang === 'vi' ? 'Chưa kết nối được để kiểm tra. Lần gửi vẫn được giữ nguyên.' : 'Unable to connect. The existing send attempt was preserved.', tone: 'warning' });
+    } finally {
+      if (isCurrentSession()) setBusyUid(null);
+    }
+  };
+
+  const handleSendInvite = async (invite: CloudUserInvite) => {
+    if (!firebaseUser || !isCloudAdmin || busyUid === invite.inviteId) return;
+    const sessionUser = auth.currentUser;
+    const generation = deliverySessionRef.current.generation;
+    const isCurrentSession = () => deliverySessionRef.current.mounted && deliverySessionRef.current.generation === generation &&
+      sessionUser !== null && sessionUser.uid === firebaseUser.uid && auth.currentUser === sessionUser;
+    if (!isCurrentSession()) return;
+    const storageKey = inviteDeliveryStorageKey(firebaseUser.uid, invite.inviteId, invite.inviteCode);
+    const previous = readInviteDeliveryAttempt(storageKey);
+    if (previous && ['UNKNOWN', 'PENDING', 'SENDING'].includes(previous.state)) {
+      await handleCheckInviteDelivery(invite);
+      return;
+    }
+    if (invite.status !== 'PENDING' || isInviteExpired(invite)) {
+      pushToast({ title: lang === 'vi' ? 'Lời mời không còn hiệu lực. Hãy cấp lại trước khi gửi.' : 'Renew this invitation before sending it.', tone: 'warning' });
+      return;
+    }
+    if (!INVITE_ROLES.includes(invite.role)) {
+      pushToast({ title: lang === 'vi' ? 'Vai trò trong lời mời không hợp lệ hoặc là Admin. Hãy sửa lời mời trước khi gửi.' : 'The invitation role is invalid or Admin. Correct the invitation before sending it.', tone: 'warning' });
+      return;
+    }
+    setBusyUid(invite.inviteId);
+    if (invite.managerId) {
+      try {
+        // Re-read the manager: the directory displayed in this panel may be stale.
+        const manager = await fetchUserProfile(invite.managerId);
+        if (!isCurrentSession()) return;
+        if (!manager || manager.status !== 'ACTIVE' || !isValidManagerRole(invite.role, manager.role)) {
+          pushToast({
+            title: lang === 'vi' ? 'Chưa gửi: quản lý được gán không còn hợp lệ.' : 'Not sent: the assigned manager is no longer valid.',
+            description: invite.role === 'sales_executive'
+              ? lang === 'vi' ? 'Cần Sale Manager đang hoạt động. Thu hồi và tạo lại lời mời với quản lý hợp lệ.' : 'An active Sale Manager is required. Revoke and recreate the invitation with a valid manager.'
+              : invite.role === 'sales_manager'
+              ? lang === 'vi' ? 'Sale Manager cần Giám đốc hoặc Admin đang hoạt động. Thu hồi và tạo lại lời mời với phân công hợp lệ.' : 'A Sale Manager requires an active Director or Admin. Revoke and recreate the invitation with a valid assignment.'
+              : lang === 'vi' ? 'Vai trò này không hỗ trợ phân công quản lý Sales. Thu hồi và tạo lại lời mời với phân công hợp lệ.' : 'This role does not support a Sales manager assignment. Revoke and recreate the invitation with a valid assignment.',
+            tone: 'warning',
+          });
+          setBusyUid(null);
+          return;
+        }
+      } catch {
+        if (!isCurrentSession()) return;
+        pushToast({ title: lang === 'vi' ? 'Chưa xác minh được quản lý trên Firestore; chưa gửi email. Kiểm tra kết nối rồi thử lại.' : 'Unable to verify the manager in Firestore; no email was sent. Check the connection and retry.', tone: 'warning' });
+        setBusyUid(null);
+        return;
+      }
+    }
+    if (!isCurrentSession()) return;
+    const attempt = beginInviteDeliveryAttempt(storageKey, lang);
+    const setDelivery = (deliveryState: InviteDeliveryState) => {
+      if (!isCurrentSession()) return;
+      saveInviteDeliveryAttempt(storageKey, { ...attempt, state: deliveryState });
+      setDeliveryById((previous) => ({ ...previous, [invite.inviteId]: deliveryState }));
+    };
+    setDelivery('SENDING');
+    try {
+      const response = await authenticatedFetch(`/api/invites/${encodeURIComponent(invite.inviteId)}/send`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': attempt.key },
+        body: JSON.stringify({ lang: attempt.lang }),
+      });
+      const result = await response.json().catch(() => ({})) as {
+        ok?: boolean; code?: string; error?: string; message?: string; configured?: boolean; deliveryState?: string;
+      };
+      if (!isCurrentSession()) return;
+      if (response.ok && result.ok && result.deliveryState === 'SENT') {
+        setDelivery('SENT');
+        pushToast({ title: lang === 'vi' ? `Máy chủ email đã nhận lời mời gửi tới ${invite.email}` : `The mail server accepted the invitation for ${invite.email}`, tone: 'success' });
+      } else {
+        const code = result.code || result.error;
+        const uncertain = code === 'DELIVERY_UNKNOWN' || code === 'DELIVERY_PENDING';
+        setDelivery(code === 'DELIVERY_PENDING' ? 'PENDING' : uncertain ? 'UNKNOWN' : 'FAILED');
+        pushToast({
+          title: uncertain
+            ? lang === 'vi' ? 'Chưa xác nhận được kết quả gửi. Giữ nguyên lần gửi để kiểm tra lại.' : 'Delivery is not confirmed. Recheck this same send attempt.'
+            : lang === 'vi' ? 'Chưa gửi được email mời' : 'Invitation email was not sent',
+          description: result.configured === false
+            ? lang === 'vi' ? 'SMTP chưa sẵn sàng. Bạn vẫn có thể sao chép link hoặc mở bản nháp email.' : 'SMTP is unavailable. You can still copy the link or open an email draft.'
+            : result.message || result.error,
+          tone: uncertain ? 'warning' : 'error',
+        });
+      }
+    } catch {
+      if (!isCurrentSession()) return;
+      setDelivery('UNKNOWN');
+      pushToast({
+        title: lang === 'vi' ? 'Mất kết nối khi gửi. Kết quả chưa xác định.' : 'The connection was lost. Delivery status is unknown.',
+        description: lang === 'vi' ? 'Bấm Kiểm tra lần gửi để truy vấn lại cùng yêu cầu.' : 'Choose Check Delivery to reuse the same request.',
+        tone: 'warning',
+      });
+    } finally {
+      if (isCurrentSession()) setBusyUid(null);
+    }
+  };
+
+  const handleRenewInvite = async (invite: CloudUserInvite) => {
+    if (!firebaseUser || !isCloudAdmin || busyUid === invite.inviteId) return;
+    setBusyUid(invite.inviteId);
+    const endSync = beginSync();
+    try {
+      const renewed = await renewAdminInvite(invite.inviteId, inviteDays);
+      setInvites((current) => current.map((item) => item.inviteId === renewed.inviteId ? renewed : item));
+      setLastInvite(renewed);
+      setDeliveryById((current) => {
+        const next = { ...current };
+        delete next[renewed.inviteId];
+        return next;
+      });
+      void writeCloudAuditLog({
+        actorUid: firebaseUser.uid, actorName: profile?.displayName || 'Admin', actorRole: profile?.role || 'super_admin',
+        module: 'admin', action: 'INVITE_RENEWED', summary: `Renewed invitation for ${renewed.email} for ${inviteDays} days.`, severity: 'INFO',
+      }).catch(() => {});
+      pushToast({
+        title: lang === 'vi' ? `Đã cấp mã mới, hiệu lực ${inviteDays} ngày. Chia sẻ lại link mới cho nhân sự.` : `Issued a new code valid for ${inviteDays} days. Share the new link with your colleague.`,
+        tone: 'success',
+      });
+    } catch (error) {
+      pushToast({ title: lang === 'vi' ? 'Không thể cấp lại lời mời' : 'Unable to renew invitation', description: error instanceof Error ? error.message : undefined, tone: 'error' });
+    } finally {
+      setBusyUid(null);
+      endSync();
+    }
+  };
+
+  const inviteSendLabel = (invite: CloudUserInvite) => {
+    const delivery = deliveryById[invite.inviteId];
+    if (delivery === 'SENDING' && busyUid === invite.inviteId) return lang === 'vi' ? 'Đang gửi...' : 'Sending...';
+    if (delivery === 'UNKNOWN' || delivery === 'PENDING' || delivery === 'SENDING') return lang === 'vi' ? 'Kiểm tra lần gửi' : 'Check Delivery';
+    if (delivery === 'SENT') return lang === 'vi' ? 'Gửi lại email' : 'Resend Email';
+    return lang === 'vi' ? 'Gửi email' : 'Send Email';
   };
 
   const handleRevokeInvite = async (invite: CloudUserInvite) => {
@@ -560,6 +676,7 @@ export const CloudRbacPanel: React.FC = () => {
     );
     try {
       await revokeAdminInvite(invite.inviteId);
+      setLastInvite((current) => current?.inviteId === invite.inviteId ? null : current);
       void writeCloudAuditLog({
         actorUid: firebaseUser.uid,
         actorName: profile?.displayName || 'Admin',
@@ -629,10 +746,10 @@ export const CloudRbacPanel: React.FC = () => {
             </p>
           </div>
           <div className="flex flex-wrap items-center gap-2">
-            {isCloudAdmin && (
-              <SecondaryButton size="sm" type="button" disabled={syncingSamples} onClick={handleSyncBaselineToCloud}>
-                {syncingSamples ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <UploadCloud className="w-3.5 h-3.5" />}
-                {lang === 'vi' ? 'Đồng bộ cấu hình & giá mẫu' : 'Sync Settings & Rates'}
+            {isCloudAdmin && onOpenCompanySettings && (
+              <SecondaryButton size="sm" type="button" onClick={onOpenCompanySettings}>
+                <Pencil className="w-3.5 h-3.5" />
+                {lang === 'vi' ? 'Mở cấu hình công ty' : 'Open Company Settings'}
               </SecondaryButton>
             )}
             <SecondaryButton size="sm" type="button" disabled={loading} onClick={() => void loadCloudData()}>
@@ -707,14 +824,14 @@ export const CloudRbacPanel: React.FC = () => {
                                 <option key={d.id} value={d.id}>{d.name}</option>
                               ))}
                             </select>
-                            {u.role === 'sales_executive' && (
+                            {['sales_executive', 'sales_manager'].includes(u.role) && (
                               <select
                                 value={editUserDraft.managerId}
                                 onChange={(e) => setEditUserDraft({ ...editUserDraft, managerId: e.target.value })}
                                 className="w-full px-2 py-1 rounded-lg bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800 text-xs"
                               >
-                                <option value="">{lang === 'vi' ? '— Chưa gán Sale Manager —' : '— No Sale Manager —'}</option>
-                                {cloudManagers.map((m) => (
+                                <option value="">{lang === 'vi' ? '— Chưa gán quản lý —' : '— No supervisor —'}</option>
+                                {managersForRole(u.role).filter((manager) => manager.uid !== u.uid).map((m) => (
                                   <option key={m.uid} value={m.uid}>
                                     Manager: {m.displayName}
                                   </option>
@@ -728,7 +845,7 @@ export const CloudRbacPanel: React.FC = () => {
                             <p className="text-[11px] text-slate-600 dark:text-slate-300">
                               {u.title || (lang === 'vi' ? 'Chưa đặt chức vụ' : 'No title')} · {deptName}
                             </p>
-                            {u.role === 'sales_executive' && (
+                            {['sales_executive', 'sales_manager'].includes(u.role) && (
                               <p className="text-[10.5px] text-blue-600 dark:text-blue-400">
                                 Manager: {users.find((m) => m.uid === u.managerId)?.displayName || (lang === 'vi' ? 'Chưa phân team' : 'Unassigned')}
                               </p>
@@ -867,18 +984,19 @@ export const CloudRbacPanel: React.FC = () => {
               <h3 className="text-sm font-bold text-slate-900 dark:text-white flex items-center gap-2">
                 <UserPlus className="w-4 h-4 text-blue-600 dark:text-blue-400" />
                 {lang === 'vi'
-                  ? 'Mời tài khoản công ty (Invite-Only)'
-                  : 'Invite Company Account (Invite-Only)'}
+                  ? 'Mời thành viên vào công ty'
+                  : 'Invite Company Members'}
               </h3>
               <p className="text-[11px] text-slate-500 dark:text-slate-400">
                 {lang === 'vi'
-                  ? 'Gán sẵn email công ty, phòng ban và vai trò 5 cấp. Nhân sự đăng nhập Google hoặc xác minh Email/Mật khẩu đúng email + mã mời sẽ được kích hoạt ngay.'
-                  : 'Bind a company email to a pre-approved department and role. Invited staff activate immediately after Google or verified Email/Password sign-in.'}
+                  ? 'Chọn email, vai trò và team. Nhân sự đăng nhập đúng email được mời bằng Google hoặc Email/Mật khẩu đã xác minh, rồi xác nhận lời mời một lần.'
+                  : 'Assign an email, role and team. Your colleague signs in with the invited email using Google or verified Email/Password, then accepts this single-use invitation.'}
               </p>
             </div>
           </div>
 
           <form onSubmit={handleCreateInvite} className="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-6 gap-2.5 text-xs items-end">
+            <fieldset disabled={bulkInviting} className="contents">
             <div className="lg:col-span-2">
               <label className="block font-semibold mb-1">{lang === 'vi' ? 'Email công ty *' : 'Company Email *'}</label>
               <input
@@ -903,7 +1021,7 @@ export const CloudRbacPanel: React.FC = () => {
               <label className="block font-semibold mb-1">{lang === 'vi' ? 'Vai trò cấp sẵn' : 'Role'}</label>
               <select
                 value={inviteRole}
-                onChange={(e) => setInviteRole(e.target.value as Exclude<RoleId, 'super_admin'>)}
+                onChange={(e) => { setInviteRole(e.target.value as Exclude<RoleId, 'super_admin'>); setInviteManagerId(''); }}
                 className="w-full px-2.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700"
               >
                 {CORE_5_ROLES.filter((r) => r !== 'super_admin').map((r) => (
@@ -926,16 +1044,16 @@ export const CloudRbacPanel: React.FC = () => {
                 ))}
               </select>
             </div>
-            {inviteRole === 'sales_executive' && (
+            {['sales_executive', 'sales_manager'].includes(inviteRole) && (
               <div className="lg:col-span-2">
-                <label className="block font-semibold mb-1">{lang === 'vi' ? 'Quản lý trực tiếp (Sale Manager)' : 'Direct Sale Manager'}</label>
+                <label className="block font-semibold mb-1">{inviteRole === 'sales_executive' ? lang === 'vi' ? 'Sale Manager trực tiếp' : 'Direct Sale Manager' : lang === 'vi' ? 'Giám đốc / Admin phụ trách' : 'Supervising Director / Admin'}</label>
                 <select
                   value={inviteManagerId}
                   onChange={(e) => setInviteManagerId(e.target.value)}
                   className="w-full px-2.5 py-2 rounded-xl bg-white dark:bg-slate-900 border border-blue-200 dark:border-blue-800"
                 >
                   <option value="">{lang === 'vi' ? '— Chưa phân team —' : '— Unassigned —'}</option>
-                  {cloudManagers.map((m) => (
+                  {managersForRole(inviteRole).map((m) => (
                     <option key={m.uid} value={m.uid}>
                       {m.displayName}
                     </option>
@@ -960,10 +1078,27 @@ export const CloudRbacPanel: React.FC = () => {
                 {lang === 'vi' ? 'Tạo lời mời' : 'Invite'}
               </PrimaryButton>
             </div>
+            </fieldset>
           </form>
 
+          <BulkInvitePanel
+            key={firebaseUser?.uid || 'signed-out'}
+            lang={lang}
+            actorId={firebaseUser?.uid || ''}
+            canManage={isCloudAdmin && authStatus === 'ACTIVE' && profile?.status === 'ACTIVE' && profile.role === 'super_admin' && profile.uid === firebaseUser?.uid}
+            disabled={creatingInvite || loading}
+            settings={{ role: inviteRole, departmentId: inviteDept, managerId: inviteManagerId || undefined, expiresInDays: inviteDays, note: inviteNote }}
+            departmentName={state.departments.find((department) => department.id === inviteDept)?.name || inviteDept}
+            directory={users}
+            existingInvites={invites}
+            isSessionCurrent={() => deliverySessionRef.current.mounted && auth.currentUser === firebaseUser}
+            createInvite={createBulkInvite}
+            onCreated={handleBulkInviteCreated}
+            onBusyChange={setBulkInviting}
+          />
+
           <AnimatePresence>
-          {lastInvite && (
+          {lastInvite && lastInvite.status === 'PENDING' && !isInviteExpired(lastInvite) && (
             <motion.div
               key={lastInvite.inviteId}
               initial={{ opacity: 0, y: -8, scale: 0.985 }}
@@ -974,27 +1109,24 @@ export const CloudRbacPanel: React.FC = () => {
             >
               <div>
                 <p className="font-bold text-emerald-800 dark:text-emerald-300">
-                  {lastInviteAutoSent
-                    ? lang === 'vi'
-                      ? 'Đã tạo & gửi email mời tự động:'
-                      : 'Invite created & emailed:'
-                    : lang === 'vi'
-                    ? 'Đã tạo mã mời — bấm ứng dụng mail để gửi cho nhân sự:'
-                    : 'Invite created — click a mail app to send it:'}{' '}
+                  {lang === 'vi' ? 'Lời mời đã lưu:' : 'Invitation saved:'}{' '}
                   <span className="tabular-nums tracking-wide">{lastInvite.inviteCode}</span>
                 </p>
                 <p className="text-[11px] text-emerald-700/90 dark:text-emerald-400 break-all">
                   {lastInvite.email} · {buildInviteLink(lastInvite)}
                 </p>
-                {lastInviteAutoSent === false && (
-                  <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
-                    {lang === 'vi'
-                      ? 'Lưu ý: hệ thống chưa tự động gửi mail mời tới hộp thư nhân sự — hãy gửi qua Gmail Web, Outlook Web, Mail app hoặc copy gửi Zalo/Teams.'
-                      : 'Note: auto-email is not enabled — send via Gmail Web, Outlook Web, Mail app, or copy to chat.'}
-                  </p>
-                )}
+                <p className="mt-1 text-[11px] text-slate-600 dark:text-slate-300">
+                  {lang === 'vi' ? 'Hết hạn: ' : 'Expires: '}{formatInviteExpiry(lastInvite)}
+                  {' · '}{deliveryById[lastInvite.inviteId] === 'SENT'
+                    ? lang === 'vi' ? 'Máy chủ email đã nhận yêu cầu gửi.' : 'The mail server accepted the send request.'
+                    : lang === 'vi' ? 'Chọn cách chia sẻ bên dưới.' : 'Choose a sharing method below.'}
+                </p>
               </div>
               <div className="flex flex-wrap items-center gap-2">
+                <PrimaryButton size="sm" type="button" disabled={busyUid === lastInvite.inviteId} onClick={() => void handleSendInvite(lastInvite)}>
+                  {busyUid === lastInvite.inviteId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5" />}
+                  {inviteSendLabel(lastInvite)}
+                </PrimaryButton>
                 <a
                   href={buildInviteGmail(lastInvite)}
                   target="_blank"
@@ -1054,20 +1186,19 @@ export const CloudRbacPanel: React.FC = () => {
                     <th className="py-2 px-3">{lang === 'vi' ? 'Email / Họ tên' : 'Email / Name'}</th>
                     <th className="py-2 px-3">{lang === 'vi' ? 'Mã mời' : 'Code'}</th>
                     <th className="py-2 px-3">{lang === 'vi' ? 'Vai trò' : 'Role'}</th>
-                    <th className="py-2 px-3">{lang === 'vi' ? 'Trạng thái' : 'Status'}</th>
+                    <th className="py-2 px-3">{lang === 'vi' ? 'Trạng thái / Hạn dùng' : 'Status / Expiry'}</th>
                     <th className="py-2 px-3 text-right">{lang === 'vi' ? 'Thao tác' : 'Actions'}</th>
                   </tr>
                 </thead>
                 <tbody className="divide-y divide-slate-200/65 dark:divide-slate-800/70">
                   {invites.map((inv) => {
                     const expired = inv.status === 'PENDING' && isInviteExpired(inv);
-                    const isPendingOptimistic = inv.inviteId.startsWith('temp-invite-');
                     return (
                       <motion.tr
                         key={inv.inviteId}
                         layout
                         initial={{ opacity: 0, y: -6 }}
-                        animate={{ opacity: isPendingOptimistic ? 0.72 : 1, y: 0 }}
+                        animate={{ opacity: 1, y: 0 }}
                         transition={{ duration: 0.18, ease: MOTION_EASE }}
                       >
                         <td className="py-2.5 px-3">
@@ -1079,7 +1210,7 @@ export const CloudRbacPanel: React.FC = () => {
                         </td>
                         <td className="py-2.5 px-3 text-slate-600 dark:text-slate-300">
                           <p>{ROLE_LABELS[inv.role]?.shortLabel || inv.role}</p>
-                          {inv.role === 'sales_executive' && inv.managerId && (
+                          {inv.managerId && (
                             <p className="text-[10.5px] text-blue-600 dark:text-blue-400">
                               Manager: {users.find((m) => m.uid === inv.managerId)?.displayName || inv.managerId}
                             </p>
@@ -1090,11 +1221,18 @@ export const CloudRbacPanel: React.FC = () => {
                             label={expired ? 'EXPIRED' : inv.status}
                             tone={inv.status === 'ACCEPTED' ? 'success' : inv.status === 'PENDING' && !expired ? 'warning' : 'danger'}
                           />
+                          <p className="mt-1 text-[10.5px] text-slate-500">{formatInviteExpiry(inv)}</p>
+                          {deliveryById[inv.inviteId] === 'SENT' && <p className="mt-1 text-[10.5px] text-emerald-600 dark:text-emerald-400">{lang === 'vi' ? 'Đã gửi email' : 'Email sent'}</p>}
+                          {['UNKNOWN', 'PENDING'].includes(deliveryById[inv.inviteId]) && <p className="mt-1 text-[10.5px] text-amber-600 dark:text-amber-400">{lang === 'vi' ? 'Chưa xác nhận kết quả gửi' : 'Delivery not confirmed'}</p>}
                         </td>
                         <td className="py-2.5 px-3 text-right">
                           <div className="inline-flex items-center gap-1.5">
                             {inv.status === 'PENDING' && !expired && (
                               <>
+                                <SecondaryButton size="sm" type="button" disabled={busyUid === inv.inviteId} onClick={() => void handleSendInvite(inv)}>
+                                  {busyUid === inv.inviteId ? <Loader2 className="w-3.5 h-3.5 animate-spin" /> : <Mail className="w-3.5 h-3.5" />}
+                                  {inviteSendLabel(inv)}
+                                </SecondaryButton>
                                 <button
                                   type="button"
                                   onClick={() => void handleCopyInvite(inv)}
@@ -1138,6 +1276,12 @@ export const CloudRbacPanel: React.FC = () => {
                                   <Trash2 className="w-3.5 h-3.5" />
                                 </button>
                               </>
+                            )}
+                            {(expired || inv.status === 'REVOKED') && (
+                              <SecondaryButton size="sm" type="button" disabled={busyUid === inv.inviteId} onClick={() => void handleRenewInvite(inv)}>
+                                <RefreshCw className={`w-3.5 h-3.5 ${busyUid === inv.inviteId ? 'animate-spin' : ''}`} />
+                                {lang === 'vi' ? `Cấp lại ${inviteDays} ngày` : `Renew ${inviteDays} days`}
+                              </SecondaryButton>
                             )}
                           </div>
                         </td>

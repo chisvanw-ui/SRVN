@@ -2,7 +2,7 @@
   "entities": {
     "UserProfile": {
       "title": "UserProfile",
-      "description": "Public internal directory profile and 5-tier RBAC status (PII excluded and stored in private subcollection).",
+      "description": "Public internal directory profile and 5-tier RBAC status (PII excluded and stored in private subcollection). Active staff read ACTIVE profiles; Sales Managers also read SUSPENDED sales_executive profiles whose managerId is their UID, preserving commercial-record handoff. PENDING and other teams' inactive profiles remain Admin/owner-only.",
       "type": "object",
       "properties": {
         "uid": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
@@ -74,7 +74,7 @@
     },
     "CustomerRecord": {
       "title": "CustomerRecord",
-      "description": "CRM customer account persisted in Cloud Firestore.",
+      "description": "Legacy customer account retained for scoped historical reads only. Client writes are closed; current CRM records use workspace_records v2 and the server-owned tax identity registry.",
       "type": "object",
       "properties": {
         "code": { "type": "string", "minLength": 1, "maxLength": 40 },
@@ -184,6 +184,7 @@
         "invitedByName": { "type": "string", "maxLength": 120 },
         "note": { "type": "string", "maxLength": 400 },
         "acceptedByUid": { "type": "string", "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
+        "acceptedAt": { "type": "string", "format": "date-time" },
         "expiresAt": { "type": "string", "format": "date-time" },
         "createdAt": { "type": "string", "format": "date-time" },
         "updatedAt": { "type": "string", "format": "date-time" }
@@ -245,9 +246,126 @@
       },
       "required": ["id", "name", "payload", "updatedBy", "updatedAt"]
     },
+    "PrivateFileChatBinding": {
+      "title": "PrivateFileChatBinding",
+      "description": "Immutable upload destination. A download additionally requires current thread access and a canonical message attachment with this fileId/attachmentId, whose sender is the uploader.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "chat" },
+        "threadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "attachmentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "category": { "type": "string", "enum": ["BILL_OF_LADING", "AIR_WAYBILL", "COMMERCIAL_INVOICE", "PACKING_LIST", "CERT_OF_ORIGIN", "CUSTOMS_DECLARATION", "QUOTATION_PDF", "CONTRACT"] },
+        "accessLevel": { "type": "string", "enum": ["PUBLIC_TEAM", "DEPARTMENT", "FINANCE_ONLY", "CONFIDENTIAL"] }
+      },
+      "required": ["kind", "threadId", "attachmentId", "category", "accessLevel"]
+    },
+    "PrivateFileDocumentBinding": {
+      "title": "PrivateFileDocumentBinding",
+      "description": "Immutable binding to a canonical workspace document/version, created in the same backend transaction as its version receipt.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "kind": { "const": "document" },
+        "documentId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "version": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["kind", "documentId", "version"]
+    },
+    "PrivateFileMetadata": {
+      "title": "PrivateFileMetadata",
+      "description": "Server-only metadata for original bytes in one configured private durable store: hosted Supabase Storage or a legacy private disk directory. The server chooses the provider and object prefix; schema, storageKey=fileId and client access rules are unchanged. Contains no file bytes, credentials, signed download URL or client-selectable path. The backend reauthorizes the binding and current resource before and after reading bytes; possession of fileId grants no access.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "fileId": { "type": "string", "pattern": "^fil_[a-f0-9]{64}$" },
+        "storageKey": { "type": "string", "pattern": "^fil_[a-f0-9]{64}$", "description": "Exactly equals fileId; the backend supplies the private storage root. Never a caller path." },
+        "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 10485760 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "checksumSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "uploadedAt": { "type": "string", "format": "date-time", "description": "Server-generated UTC ISO timestamp." },
+        "uploadedBy": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "departmentId": { "type": "string", "maxLength": 64 },
+        "fingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$", "description": "Backend idempotency fingerprint for the upload/copy intent." },
+        "binding": { "oneOf": [{ "$ref": "#/entities/PrivateFileChatBinding" }, { "$ref": "#/entities/PrivateFileDocumentBinding" }] },
+        "source": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Canonical source provenance for an explicit chat-to-vault copy or explicit legacy chat import. The backend verifies source access; attaching or recovering a chat file never automatically publishes it into the vault.",
+          "properties": {
+            "threadId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "messageId": { "type": "string", "minLength": 1, "maxLength": 128 },
+            "attachmentId": { "type": "string", "minLength": 1, "maxLength": 128 }
+          },
+          "required": ["threadId", "messageId", "attachmentId"]
+        }
+      },
+      "required": ["schemaVersion", "fileId", "storageKey", "sizeBytes", "mimeType", "fileName", "checksumSha256", "uploadedAt", "uploadedBy", "departmentId", "fingerprint", "binding"]
+    },
+    "ChatAttachmentReceipt": {
+      "title": "ChatAttachmentReceipt",
+      "description": "Metadata-only durable upload receipt in a chat message. New messages contain at most four receipts with exactly the API fields below; documentId, retentionPolicyDays and previewSnippet are legacy display fields, accepted only on unchanged historical attachments. After publication, browsers cannot add, replace, reorder or remove attachment metadata, including on soft-delete; text/reaction/pin edits keep the original attachment list. Rules validate receipt shape at creation; the private-file API validates immutable binding, actual upload evidence and current thread access before serving bytes. Generic sync refuses records that still contain inline legacy bytes. Export and back up the original server JSON before conversion. Explicit authenticated POST /api/files/legacy-chat-import persists canonical legacy bytes and atomically replaces only that attachment with a durable receipt plus audit, preserving other legacy originals; no automatic live migration.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fileId": { "type": "string", "pattern": "^fil_[a-f0-9]{64}$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "fileSizeKb": { "type": "number", "minimum": 0, "maximum": 10240 },
+        "category": { "type": "string", "enum": ["BILL_OF_LADING", "AIR_WAYBILL", "COMMERCIAL_INVOICE", "PACKING_LIST", "CERT_OF_ORIGIN", "CUSTOMS_DECLARATION", "QUOTATION_PDF", "CONTRACT"] },
+        "accessLevel": { "type": "string", "enum": ["PUBLIC_TEAM", "DEPARTMENT", "FINANCE_ONLY", "CONFIDENTIAL"] },
+        "uploadStatus": { "const": "UPLOADED" },
+        "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 10485760 },
+        "checksumSha256": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "uploadedAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "fileId", "fileName", "mimeType", "fileSizeKb", "category", "accessLevel", "uploadStatus", "sizeBytes", "checksumSha256", "uploadedAt"]
+    },
+    "DocumentVersion": {
+      "title": "DocumentVersion",
+      "description": "Version metadata preserved inside a workspace document. New versions are server-created after durable byte storage and include fileId/fileName/mimeType/sizeBytes. Legacy entries may omit these fields and remain metadata only; downloads must not synthesize a placeholder file. Client additions, removals and edits of versions/currentVersion are denied.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "version": { "type": "integer", "minimum": 1 },
+        "uploadedAt": { "type": "string", "format": "date-time" },
+        "uploadedBy": { "type": "string" },
+        "fileSizeKb": { "type": "number", "minimum": 0 },
+        "checksumSha256": { "type": "string", "description": "New versions use the actual SHA-256 of stored bytes. Historical metadata is retained without asserting its checksum is verified." },
+        "notes": { "type": "string" },
+        "fileId": { "type": "string", "pattern": "^fil_[a-f0-9]{64}$" },
+        "fileName": { "type": "string", "minLength": 1, "maxLength": 255 },
+        "mimeType": { "type": "string", "minLength": 1, "maxLength": 120 },
+        "sizeBytes": { "type": "integer", "minimum": 1, "maximum": 10485760 }
+      },
+      "required": ["version", "uploadedAt", "uploadedBy", "fileSizeKb", "checksumSha256", "notes"]
+    },
+    "VaultDocumentRecord": {
+      "title": "VaultDocumentRecord",
+      "description": "Payload of a document workspace v2 envelope. Creation and version changes are server-only. Existing scoped metadata updates and owner/Director/Admin access-level changes retain their authorization; owner, department and other access-envelope fields remain fixed. Legacy version metadata is kept without fabricating stored bytes.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "name": { "type": "string" },
+        "category": { "type": "string", "enum": ["BILL_OF_LADING", "AIR_WAYBILL", "COMMERCIAL_INVOICE", "PACKING_LIST", "CERT_OF_ORIGIN", "CUSTOMS_DECLARATION", "QUOTATION_PDF", "CONTRACT"] },
+        "linkedType": { "type": "string", "enum": ["SHIPMENT", "QUOTATION", "CUSTOMER", "INTERNAL"] },
+        "linkedRef": { "type": "string" },
+        "accessLevel": { "type": "string", "enum": ["PUBLIC_TEAM", "DEPARTMENT", "FINANCE_ONLY", "CONFIDENTIAL"] },
+        "mimeType": { "type": "string" },
+        "currentVersion": { "type": "integer", "minimum": 1 },
+        "versions": { "type": "array", "items": { "$ref": "#/entities/DocumentVersion" } },
+        "contentPreview": { "type": "string" },
+        "createdAt": { "type": "string", "format": "date-time" }
+      },
+      "required": ["id", "name", "category", "linkedType", "linkedRef", "accessLevel", "mimeType", "currentVersion", "versions", "createdAt"]
+    },
     "WorkspaceRecord": {
       "title": "WorkspaceRecord",
-      "description": "Unified real-time operational record envelope synced across all 15 staff devices with role-based write checks and soft-delete tombstones.",
+      "description": "Version 2 operational envelope. Payload is a structured map so Security Rules validate canonical ownership, approval transitions and channel membership. Customer creates, taxCode/country/owner changes and lifecycle changes require the authenticated CRM backend; normal customer edits retain owner/team scope and revision checks. Document creation/version changes use the private-file backend. New chat attachments are metadata-only durable receipts, bounded to four; published attachment lists are immutable to browser writes, including soft-delete. Legacy string payloads require reviewed offline migration.",
       "type": "object",
       "properties": {
         "kind": {
@@ -273,20 +391,303 @@
             "notice"
           ]
         },
-        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
-        "payload": { "type": "string", "minLength": 2, "maxLength": 120000 },
-        "deleted": { "type": "boolean" },
-        "updatedBy": { "type": "string", "minLength": 1, "maxLength": 128, "pattern": "^[a-zA-Z0-9_\\-]+$" },
-        "updatedByName": { "type": "string", "maxLength": 120 },
+        "entityId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128
+        },
+        "payload": {
+          "type": "object",
+          "maxProperties": 80,
+          "description": "Full business object; id (or code for port) matches entityId. Client serializes at most 118000 UTF-8 bytes and never serializes localDataBase64. Document payloads follow VaultDocumentRecord; durable chat attachment entries follow ChatAttachmentReceipt, with legacy metadata retained for reading. Shipment payloads may carry overheadUsd (non-negative USD, default 0 when absent on historical records); net profit subtracts it after commission, it is excluded from vendor AP, and changes reopen profit approval. Conversion records an agreed quotation discount as a separate negative USD sell cost line. Unconfirmed shipment booking/B-L/vessel/voyage/dates/container identifiers remain empty.",
+          "properties": {
+            "overheadUsd": {
+              "type": "number",
+              "minimum": 0,
+              "description": "Internal USD overhead snapshot for quotations and new shipments; not a supplier payable. Missing shipment value retains legacy zero-overhead behavior."
+            }
+          }
+        },
+        "deleted": {
+          "type": "boolean"
+        },
+        "updatedBy": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "updatedByName": {
+          "type": "string",
+          "maxLength": 120
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "schemaVersion": {
+          "type": "integer",
+          "const": 2
+        },
+        "revision": {
+          "type": "integer",
+          "minimum": 1,
+          "description": "Create at 1; every update increments exactly once, rejecting stale writes."
+        },
+        "ownerId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "departmentId": {
+          "type": "string",
+          "maxLength": 64
+        },
+        "readerIds": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "maxLength": 128
+          },
+          "maxItems": 50
+        },
+        "channelId": {
+          "type": "string",
+          "maxLength": 128
+        },
+        "visibility": {
+          "type": "string",
+          "enum": [
+            "COMPANY",
+            "COMMERCIAL",
+            "PERSONAL",
+            "FINANCE",
+            "DM",
+            "PRIVATE",
+            "CHANNEL",
+            "PUBLIC_TEAM",
+            "DEPARTMENT",
+            "FINANCE_ONLY",
+            "CONFIDENTIAL"
+          ]
+        },
+        "financeOnly": {
+          "type": "boolean"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "kind",
+        "entityId",
+        "payload",
+        "deleted",
+        "revision",
+        "ownerId",
+        "departmentId",
+        "readerIds",
+        "channelId",
+        "visibility",
+        "financeOnly",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "WorkspaceSyncReadiness": {
+      "title": "WorkspaceSyncReadiness",
+      "description": "Admin-controlled readiness marker, enabled only after the reviewed v2 migration. Clients never auto-initialize it.",
+      "type": "object",
+      "properties": {
+        "schemaVersion": {
+          "type": "integer",
+          "const": 2
+        },
+        "migrationCompleted": {
+          "type": "boolean"
+        },
+        "updatedBy": {
+          "type": "string"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "schemaVersion",
+        "migrationCompleted",
+        "updatedBy",
+        "updatedAt"
+      ]
+    },
+    "CustomerIdentityReadiness": {
+      "title": "CustomerIdentityReadiness",
+      "description": "Server-controlled gate after a reviewed identity registry migration. Active staff may get this marker; clients cannot create, update or delete it. Backend CRM commands also require workspace_sync schemaVersion 2 readiness.",
+      "type": "object",
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "migrationCompleted": { "type": "boolean" },
+        "updatedBy": { "type": "string", "maxLength": 128 },
         "updatedAt": { "type": "string", "format": "date-time" }
       },
-      "required": ["kind", "entityId", "payload", "deleted", "updatedBy", "updatedAt"]
+      "required": ["schemaVersion", "migrationCompleted"]
+    },
+    "CustomerTaxIdentity": {
+      "title": "CustomerTaxIdentity",
+      "description": "Server-only unique claim at countryCode__normalizedTaxCode. NFKC, uppercase and formatting removal are matching rules, not tax registration or checksum validation. Empty tax IDs have no claim. Revision belongs to this registry document and is independent of workspace revision.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "key": { "type": "string", "pattern": "^[A-Z]{2}__[A-Z0-9]{4,32}$" },
+        "countryCode": { "type": "string", "pattern": "^[A-Z]{2}$" },
+        "normalizedTaxCode": { "type": "string", "pattern": "^[A-Z0-9]{4,32}$" },
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "ownerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "revision": { "type": "integer", "minimum": 1 },
+        "updatedAt": { "type": "string", "format": "date-time", "description": "Firestore server timestamp." }
+      },
+      "required": ["schemaVersion", "key", "countryCode", "normalizedTaxCode", "customerId", "ownerId", "revision", "updatedAt"]
+    },
+    "CustomerTransferLeg": {
+      "title": "CustomerTransferLeg",
+      "description": "Minimal consent snapshot for a single ownership transition. No contacts, activities, contracts or financial amounts. Expected revision refers to workspace_records.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "customerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "customerCode": { "type": "string" },
+        "companyName": { "type": "string" },
+        "taxCode": { "type": "string", "maxLength": 120 },
+        "country": { "type": "string", "maxLength": 80 },
+        "fromOwnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "fromOwnerName": { "type": "string", "maxLength": 120 },
+        "toOwnerId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "toOwnerName": { "type": "string", "maxLength": 120 },
+        "expectedRevision": { "type": "integer", "minimum": 1 }
+      },
+      "required": ["customerId", "customerCode", "companyName", "taxCode", "country", "fromOwnerId", "fromOwnerName", "toOwnerId", "toOwnerName", "expectedRevision"]
+    },
+    "CustomerTransferRequest": {
+      "title": "CustomerTransferRequest",
+      "description": "Server-only consent and approval ledger. TRANSFER has one leg; SWAP has two legs committed atomically. All participants consent before an independent current manager/director/Admin approves. Backend rechecks active membership, role/team snapshots, current ownership and workspace revisions on every response. allowedActions is computed per actor and never persisted.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "id": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "type": { "type": "string", "enum": ["TRANSFER", "SWAP"] },
+        "requesterId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "participantIds": { "type": "array", "items": { "type": "string" }, "minItems": 2, "maxItems": 2, "uniqueItems": true },
+        "consentIds": { "type": "array", "items": { "type": "string" }, "maxItems": 2, "uniqueItems": true },
+        "viewerIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "reviewerIds": { "type": "array", "items": { "type": "string" }, "uniqueItems": true },
+        "legs": { "type": "array", "items": { "$ref": "#/entities/CustomerTransferLeg" }, "minItems": 1, "maxItems": 2 },
+        "ownerContexts": {
+          "type": "object",
+          "description": "Role and manager snapshot keyed by participant UID; a change makes the request stale.",
+          "additionalProperties": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": { "role": { "type": "string" }, "managerId": { "type": "string" } },
+            "required": ["role", "managerId"]
+          }
+        },
+        "status": { "type": "string", "enum": ["WAITING_CONSENT", "PENDING_APPROVAL", "APPROVED", "REJECTED", "CANCELLED", "STALE"] },
+        "revision": { "type": "integer", "minimum": 1 },
+        "reason": { "type": "string", "maxLength": 1000 },
+        "decisionReason": { "type": "string", "minLength": 1, "maxLength": 1000, "description": "Reason recorded for a rejection/cancellation (minimum 3 characters for those decisions), or an optional response/approval note when supplied." },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Server-generated UTC ISO string for stable pagination." },
+        "updatedAt": { "type": "string", "format": "date-time" },
+        "staleReason": { "type": "string" },
+        "completedBy": { "type": "string", "maxLength": 128 }
+      },
+      "required": ["schemaVersion", "id", "type", "requesterId", "participantIds", "consentIds", "viewerIds", "reviewerIds", "legs", "ownerContexts", "status", "revision", "reason", "createdAt", "updatedAt"]
+    },
+    "CustomerCommand": {
+      "title": "CustomerCommand",
+      "description": "Server-only idempotency receipt addressed by a digest of actor UID plus caller operation key. A key cannot be reused with a different operation or payload fingerprint. Contains no full customer data.",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "schemaVersion": { "type": "integer", "const": 1 },
+        "actorUid": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "operation": { "type": "string" },
+        "fingerprint": { "type": "string", "pattern": "^[a-f0-9]{64}$" },
+        "entityId": { "type": "string", "minLength": 1, "maxLength": 128 },
+        "createdAt": { "type": "string", "format": "date-time", "description": "Firestore server timestamp." }
+      },
+      "required": ["schemaVersion", "actorUid", "operation", "fingerprint", "entityId", "createdAt"]
+    },
+    "EmailDelivery": {
+      "title": "EmailDelivery",
+      "description": "Server-only SMTP idempotency/delivery ledger. Client reads and writes denied.",
+      "type": "object",
+      "properties": {
+        "ownerId": {
+          "type": "string"
+        },
+        "kind": {
+          "enum": [
+            "WORKSPACE",
+            "INVITE"
+          ]
+        },
+        "fingerprint": {
+          "type": "string"
+        },
+        "status": {
+          "enum": [
+            "PENDING",
+            "SENT",
+            "FAILED",
+            "UNKNOWN"
+          ]
+        },
+        "attempts": {
+          "type": "integer",
+          "minimum": 1
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "messageId": {
+          "type": "string"
+        },
+        "accepted": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "rejected": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "errorCode": {
+          "type": "string"
+        }
+      },
+      "required": [
+        "ownerId",
+        "kind",
+        "fingerprint",
+        "status",
+        "attempts",
+        "createdAt",
+        "updatedAt"
+      ]
     }
   },
   "firestore": {
     "/users/{userId}": {
       "schema": { "$ref": "#/entities/UserProfile" },
-      "description": "Workspace user directory profiles with RBAC role and approval status (no PII)."
+      "description": "Workspace user directory profiles with RBAC role and approval status (no PII). Manager subscription uses one OR query: status==ACTIVE OR (managerId==actor.uid AND role==sales_executive AND status==SUSPENDED). The single snapshot preserves team ownership through suspension and removes records after team reassignment. Deploy the users composite index and matching Rules with this client; no data migration. This read-only extension does not change account administration, workspace writes or private-info access."
     },
     "/users/{userId}/private/{docId}": {
       "schema": { "$ref": "#/entities/UserPrivateInfo" },
@@ -302,7 +703,7 @@
     },
     "/customers/{customerId}": {
       "schema": { "$ref": "#/entities/CustomerRecord" },
-      "description": "CRM customer accounts synced to Firestore."
+      "description": "Legacy historical customer accounts: scoped reads only, all client writes denied. Never used to bypass workspace v2 identity checks."
     },
     "/rates/{rateId}": {
       "schema": { "$ref": "#/entities/FreightRateRecord" },
@@ -329,8 +730,42 @@
       "description": "Shared custom quotation PDF layout templates."
     },
     "/workspace_records/{recordId}": {
-      "schema": { "$ref": "#/entities/WorkspaceRecord" },
-      "description": "Unified real-time ERP operational records synced across all active staff devices."
+      "schema": {
+        "$ref": "#/entities/WorkspaceRecord"
+      },
+      "description": "Version 2 structured ERP records with owner/team authorization and revisioned writes. Customer identity/ownership/lifecycle and document creation/version commands go through authenticated backends. Chat attachments synchronize receipt metadata only; file bytes are fetched from an authenticated private endpoint after current ACL checks."
+    },
+    "/private_files/{fileId}": {
+      "schema": { "$ref": "#/entities/PrivateFileMetadata" },
+      "description": "Trusted backend only. All client reads, listings, creates, updates and deletes are denied, including Admin. Contains immutable upload binding and metadata; never contains bytes or secrets and never enters a shared client workspace snapshot."
+    },
+    "/settings/workspace_sync": {
+      "schema": {
+        "$ref": "#/entities/WorkspaceSyncReadiness"
+      },
+      "description": "Explicit readiness gate for workspace_records v2. Missing/false keeps application sync closed."
+    },
+    "/settings/customer_identity": {
+      "schema": { "$ref": "#/entities/CustomerIdentityReadiness" },
+      "description": "Server-owned identity migration readiness marker. Missing/false closes backend CRM identity and transfer operations. Never set by the offline planner or browser."
+    },
+    "/customer_tax_identities/{identityId}": {
+      "schema": { "$ref": "#/entities/CustomerTaxIdentity" },
+      "description": "Trusted backend only. Exact point lookup by country__tax; no client enumeration. Reservation and customer write commit in the same transaction."
+    },
+    "/customer_transfer_requests/{requestId}": {
+      "schema": { "$ref": "#/entities/CustomerTransferRequest" },
+      "description": "Trusted backend only. APIs return minimal per-user views; query viewerIds with createdAt/document-ID pagination."
+    },
+    "/customer_commands/{commandId}": {
+      "schema": { "$ref": "#/entities/CustomerCommand" },
+      "description": "Trusted backend-only idempotency receipts; clients cannot read or alter them."
+    },
+    "/email_deliveries/{deliveryId}": {
+      "schema": {
+        "$ref": "#/entities/EmailDelivery"
+      },
+      "description": "Trusted backend only. Never synchronized into the client workspace."
     }
   }
 }

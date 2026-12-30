@@ -54,6 +54,7 @@ import { ModuleGuideBanner } from './ModuleGuideBanner';
 import { GuidedTourModal } from './GuidedTourModal';
 import { ImportantNoticePopup, useImportantNotices } from './ImportantNoticePopup';
 import { AppInstallerModal } from './AppInstallerModal';
+import { IncomingCustomerRequestPopup } from '../crm/CustomerRequestInbox';
 import { useOnlineStatus, usePWAInstall } from '../../hooks/usePWA';
 import { useFirebaseAuth } from '../../store/FirebaseAuthContext';
 
@@ -81,6 +82,8 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
     toasts,
     dismissToast,
     syncPendingCount,
+    cloudSyncIssue,
+    crm,
   } = useOs();
   const { signOutCloud, firebaseUser } = useFirebaseAuth();
 
@@ -1214,6 +1217,11 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
               compact={activeModule === 'connect'}
             />
           )}
+          {cloudSyncIssue && (
+            <div role="alert" className="mb-4 rounded-xl border border-amber-300 bg-amber-50 p-3 text-sm text-amber-950 dark:border-amber-700 dark:bg-amber-950 dark:text-amber-100">
+              <strong>{lang === 'vi' ? 'Đồng bộ dữ liệu cần xử lý: ' : 'Data sync needs attention: '}</strong>{cloudSyncIssue}
+            </div>
+          )}
           {children}
         </main>
       </div>
@@ -1478,6 +1486,9 @@ export const AppShell: React.FC<{ children: React.ReactNode }> = ({ children }) 
           })}
         </AnimatePresence>
       </div>
+
+      <IncomingCustomerRequestPopup enabled={crm.enabled && crm.ready} requests={crm.incomingRequests} lang={lang}
+        sessionKey={crm.sessionKey} onAction={crm.action} />
 
       {/* Guided Step-by-Step Walkthrough Modal */}
       <GuidedTourModal

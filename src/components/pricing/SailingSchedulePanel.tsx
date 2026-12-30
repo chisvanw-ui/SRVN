@@ -1,3 +1,4 @@
+import { authenticatedFetch } from '../../lib/apiClient';
 import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   AlertCircle,
@@ -393,14 +394,6 @@ export const SailingSchedulePanel: React.FC<SailingSchedulePanelProps> = ({
   useEffect(() => {
     if (!cloudAuthActive || !currentUser?.id) return;
     const unsubscribe = subscribeSailingSchedules((cloudEntries) => {
-      if (cloudEntries.length === 0 && !migratedSchedulesRef.current) {
-        migratedSchedulesRef.current = true;
-        const localSeed = loadLocalSchedules();
-        if (localSeed.length > 0) {
-          void upsertSailingSchedules(localSeed, { uid: currentUser.id, name: currentUser.name });
-        }
-        return;
-      }
       migratedSchedulesRef.current = true;
       setLocalSchedules(cloudEntries);
     });
@@ -409,7 +402,7 @@ export const SailingSchedulePanel: React.FC<SailingSchedulePanelProps> = ({
 
   useEffect(() => {
     let active = true;
-    fetch('/api/schedules/status')
+    authenticatedFetch('/api/schedules/status')
       .then((r) => (r.ok ? r.json() : null))
       .then((data: { geminiConfigured?: boolean; inCooldown?: boolean } | null) => {
         if (!active || !data) return;
@@ -690,6 +683,7 @@ export const SailingSchedulePanel: React.FC<SailingSchedulePanelProps> = ({
     abortRef.current?.abort();
     const controller = new AbortController();
     abortRef.current = controller;
+    const deadline = window.setTimeout(() => controller.abort(new DOMException('Schedule request timed out', 'TimeoutError')), 35_000);
 
     setLoading(true);
     setError('');
@@ -700,7 +694,7 @@ export const SailingSchedulePanel: React.FC<SailingSchedulePanelProps> = ({
     setViewTab('cards');
 
     try {
-      const res = await fetch('/api/schedules/search', {
+      const res = await authenticatedFetch('/api/schedules/search', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
         signal: controller.signal,
@@ -717,6 +711,7 @@ export const SailingSchedulePanel: React.FC<SailingSchedulePanelProps> = ({
         }),
       });
       const data = (await res.json()) as ScheduleSearchResponse;
+      if (abortRef.current !== controller || controller.signal.aborted) return;
       if (!res.ok || !data.ok) {
         setError(
           data.error ||
@@ -740,16 +735,20 @@ export const SailingSchedulePanel: React.FC<SailingSchedulePanelProps> = ({
         setViewTab('summary');
       }
     } catch (err: unknown) {
-      if (err instanceof DOMException && err.name === 'AbortError') return;
+      if (abortRef.current !== controller) return;
+      if (controller.signal.aborted && controller.signal.reason?.name !== 'TimeoutError') return;
       setError(
         lang === 'vi'
-          ? 'Không thể kết nối tới máy chủ tra cứu lịch tàu.'
-          : 'Unable to reach sailing schedule endpoint.'
+          ? (controller.signal.reason?.name === 'TimeoutError' ? 'Tra cứu quá thời gian. Vui lòng thử lại hoặc dùng lịch tàu đã lưu.' : 'Không thể kết nối tới máy chủ tra cứu lịch tàu.')
+          : (controller.signal.reason?.name === 'TimeoutError' ? 'Search timed out. Retry or use the saved schedule bank.' : 'Unable to reach sailing schedule endpoint.')
       );
       if (internalCount > 0) setViewTab('internal');
     } finally {
-      if (abortRef.current === controller) abortRef.current = null;
-      setLoading(false);
+      window.clearTimeout(deadline);
+      if (abortRef.current === controller) {
+        abortRef.current = null;
+        setLoading(false);
+      }
     }
   };
 

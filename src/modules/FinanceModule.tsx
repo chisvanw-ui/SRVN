@@ -1,4 +1,4 @@
-import React, { useMemo, useState } from 'react';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   ResponsiveContainer,
   BarChart,
@@ -17,7 +17,7 @@ import {
 } from '../domain/logisticsEngine';
 import { canApproveShipmentProfit, ROLE_LABELS } from '../domain/rbac';
 import { getDict } from '../domain/i18n';
-import type { Invoice } from '../domain/types';
+import { computeInvoiceCashFlow } from '../domain/financeLedger';
 import {
   GlassCard,
   ModalDialog,
@@ -35,6 +35,7 @@ export const FinanceModule: React.FC = () => {
     currentUser,
     lang,
     can,
+    crm,
     setActiveModule,
     approveShipmentProfit,
     recordInvoicePayment,
@@ -42,21 +43,18 @@ export const FinanceModule: React.FC = () => {
   const dict = getDict(lang);
   const [tab, setTab] = useState<'invoices' | 'profit' | 'commissions' | 'cashflow'>('invoices');
   const [invFilter, setInvFilter] = useState<'ALL' | 'AR' | 'AP'>('ALL');
-  const [payModalInv, setPayModalInv] = useState<Invoice | null>(null);
+  const [payInvoiceId, setPayInvoiceId] = useState<string | null>(null);
+  const [paySession, setPaySession] = useState(crm.sessionKey);
+  const [paymentId, setPaymentId] = useState('');
+  const [payDate, setPayDate] = useState('');
   const [payAmount, setPayAmount] = useState(0);
   const [payRef, setPayRef] = useState('');
-
-  if (!can('finance:view')) {
-    return (
-      <PermissionDeniedView
-        title={dict.noPermissionTitle}
-        description={dict.noPermissionDesc}
-        roleLabel={ROLE_LABELS[currentUser.role][lang]}
-        backLabel={dict.goDashboard}
-        onBack={() => setActiveModule('dashboard')}
-      />
-    );
-  }
+  const [payError, setPayError] = useState('');
+  const payModalInv = paySession === crm.sessionKey ? state.invoices.find((invoice) => invoice.id === payInvoiceId) || null : null;
+  const payBalance = payModalInv ? Math.max(0, Math.round((payModalInv.amountUsd - payModalInv.paidUsd) * 100) / 100) : 0;
+  const payScope = `${crm.sessionKey}:${payModalInv?.id || ''}`;
+  const payScopeRef = useRef(payScope); payScopeRef.current = payScope;
+  useEffect(() => { setPayInvoiceId(null); setPaySession(crm.sessionKey); setPaymentId(''); setPayDate(''); setPayAmount(0); setPayRef(''); setPayError(''); }, [crm.sessionKey]);
 
   const { displayCurrency, usdToCurrency } = state.company;
 
@@ -116,29 +114,31 @@ export const FinanceModule: React.FC = () => {
     return Array.from(byOwner.values());
   }, [state.shipments, usdToCurrency]);
 
-  const cashFlowChartData = [
-    { month: 'Sep', cashIn: 148000, cashOut: 118500 },
-    { month: 'Oct', cashIn: 176200, cashOut: 141000 },
-    { month: 'Nov', cashIn: 198400, cashOut: 155200 },
-    {
-      month: 'Dec',
-      cashIn: Math.round(145000 + financeSummary.cashCollected),
-      cashOut: Math.round(112000 + financeSummary.cashDisbursed),
-    },
-  ];
+  const cashFlowChartData = useMemo(() => computeInvoiceCashFlow(state.invoices), [state.invoices]);
 
   const handleRecordPayment = (e: React.FormEvent) => {
     e.preventDefault();
-    if (!payModalInv || payAmount <= 0) return;
-    recordInvoicePayment(payModalInv.id, {
-      date: new Date().toISOString().slice(0, 10),
+    if (!payModalInv || payScopeRef.current !== payScope || !can('finance:write')) return;
+    if (!Number.isFinite(payAmount) || payAmount <= 0 || payAmount > payBalance) {
+      setPayError(lang === 'vi' ? 'Số tiền phải lớn hơn 0 và không vượt quá số dư còn lại. Khoản vượt số dư sẽ không được ghi nhận.' : 'Enter an amount greater than zero and no higher than the remaining balance. Overpayments are rejected.');
+      return;
+    }
+    const result = recordInvoicePayment(payModalInv.id, {
+      date: payDate,
       amountUsd: payAmount,
       method: 'WIRE_TRANSFER',
-      referenceNo: payRef.trim() || `TX-${Date.now().toString().slice(-6)}`,
-    });
-    setPayModalInv(null);
+      referenceNo: payRef.trim(),
+    }, paymentId);
+    if (!result.ok) { setPayError(result.error || (lang === 'vi' ? 'Không thể ghi nhận thanh toán.' : 'Unable to record payment.')); return; }
+    setPayInvoiceId(null);
     setPayRef('');
+    setPayError('');
   };
+
+  if (!can('finance:view')) {
+    return <PermissionDeniedView title={dict.noPermissionTitle} description={dict.noPermissionDesc}
+      roleLabel={ROLE_LABELS[currentUser.role][lang]} backLabel={dict.goDashboard} onBack={() => setActiveModule('dashboard')} />;
+  }
 
   return (
     <div className="space-y-6">
@@ -166,7 +166,7 @@ export const FinanceModule: React.FC = () => {
           </p>
         </GlassCard>
         <GlassCard padding="sm">
-          <p className="text-xs text-slate-500">{lang === 'vi' ? 'Dòng tiền ròng kỳ này' : 'Net Period Cash Flow'}</p>
+          <p className="text-xs text-slate-500">{lang === 'vi' ? 'Dòng tiền ròng đã ghi nhận' : 'Net Recorded Cash Flow'}</p>
           <p className="mt-2 font-mono text-2xl font-bold text-emerald-700 dark:text-emerald-400">
             {formatDisplayMoney(financeSummary.netCashFlow, displayCurrency, usdToCurrency)}
           </p>
@@ -247,12 +247,15 @@ export const FinanceModule: React.FC = () => {
                         />
                       </td>
                       <td className="py-3.5 px-4 text-right">
-                        {balance > 0.01 && can('finance:write') ? (
+                        {Math.round(balance * 100) > 0 && can('finance:write') ? (
                           <SecondaryButton
                             size="sm"
+                            data-testid={`finance-pay-${inv.id}`}
                             onClick={() => {
-                              setPayModalInv(inv);
+                              setPayInvoiceId(inv.id); setPaySession(crm.sessionKey); setPaymentId(`pay-${crypto.randomUUID()}`);
+                              setPayDate(new Intl.DateTimeFormat('en-CA', { timeZone: 'Asia/Ho_Chi_Minh', year: 'numeric', month: '2-digit', day: '2-digit' }).format(new Date()));
                               setPayAmount(Number(balance.toFixed(2)));
+                              setPayRef(''); setPayError('');
                             }}
                           >
                             <CreditCard className="w-3.5 h-3.5" />
@@ -314,6 +317,8 @@ export const FinanceModule: React.FC = () => {
                         {formatDisplayMoney(fin.actualGrossProfitUsd, displayCurrency, usdToCurrency)} ({fin.grossMarginPct.toFixed(1)}%)
                       </strong>{' '}
                       · Comm: {formatDisplayMoney(fin.commissionUsd, displayCurrency, usdToCurrency)}
+                      {' '}· {lang === 'vi' ? 'Chi phí quản lý' : 'Overhead'}: {formatDisplayMoney(fin.overheadUsd, displayCurrency, usdToCurrency)}
+                      {' '}· {lang === 'vi' ? 'Lợi nhuận ròng' : 'Net profit'}: <strong className={fin.netProfitUsd < 0 ? 'text-rose-700 dark:text-rose-300' : 'text-emerald-700 dark:text-emerald-400'}>{formatDisplayMoney(fin.netProfitUsd, displayCurrency, usdToCurrency)}</strong>
                     </p>
                   </div>
                   <div className="flex items-center gap-3 shrink-0">
@@ -377,6 +382,7 @@ export const FinanceModule: React.FC = () => {
           <h2 className="text-base font-bold text-slate-900 dark:text-white">
             {lang === 'vi' ? 'Biểu đồ Dòng tiền Thu - Chi hàng tháng (USD)' : 'Monthly Cash Inflow vs Outflow (USD)'}
           </h2>
+          <p className="text-xs text-slate-500">{lang === 'vi' ? 'Sáu tháng gần nhất từ các khoản thanh toán đã ghi nhận. Hóa đơn chưa thu hoặc chi chưa tạo dòng tiền.' : 'The last six months of recorded payments. Unpaid invoices do not create cash flow.'}</p>
           <div className="h-72 w-full">
             <ResponsiveContainer width="100%" height="100%">
               <BarChart data={cashFlowChartData}>
@@ -403,15 +409,15 @@ export const FinanceModule: React.FC = () => {
       {/* Record Payment Modal */}
       <ModalDialog
         open={!!payModalInv}
-        onClose={() => setPayModalInv(null)}
+        onClose={() => setPayInvoiceId(null)}
         title={lang === 'vi' ? `Ghi nhận thanh toán — ${payModalInv?.invoiceNo}` : `Record Payment — ${payModalInv?.invoiceNo}`}
       >
         {payModalInv && (
-          <form onSubmit={handleRecordPayment} className="space-y-4 text-xs">
+          <form onSubmit={handleRecordPayment} className="space-y-4 text-xs" data-testid="finance-payment-form">
             <p className="text-slate-600 dark:text-slate-400">
               {payModalInv.counterpartyName} · {lang === 'vi' ? 'Còn lại' : 'Balance'}:{' '}
               <strong className="font-mono text-slate-900 dark:text-white">
-                ${(payModalInv.amountUsd - payModalInv.paidUsd).toFixed(2)} USD
+                ${payBalance.toFixed(2)} USD
               </strong>
             </p>
             <div>
@@ -419,8 +425,11 @@ export const FinanceModule: React.FC = () => {
               <input
                 type="number"
                 step="0.01"
+                min="0.01"
+                max={payBalance}
                 required
                 value={payAmount}
+                data-testid="finance-payment-amount"
                 onChange={(e) => setPayAmount(Number(e.target.value))}
                 className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
               />
@@ -428,15 +437,19 @@ export const FinanceModule: React.FC = () => {
             <div>
               <label className="block font-semibold mb-1">{lang === 'vi' ? 'Số bút toán / Ủy nhiệm chi' : 'Bank Transfer Ref'}</label>
               <input
-                placeholder="VCB-261217-1029"
+                placeholder={lang === 'vi' ? 'Để trống nếu chưa có mã giao dịch' : 'Leave blank if the bank reference is unknown'}
+                maxLength={120}
                 value={payRef}
+                data-testid="finance-payment-reference"
                 onChange={(e) => setPayRef(e.target.value)}
                 className="w-full px-3 py-2 rounded-xl bg-white dark:bg-slate-900 border border-slate-200 dark:border-slate-700 font-mono"
               />
             </div>
+            <p className="text-slate-500">{lang === 'vi' ? 'Khoản thanh toán vượt số dư sẽ bị từ chối; mã ngân hàng chỉ ghi khi có dữ liệu thật.' : 'Payments above the remaining balance are rejected; enter a bank reference only when known.'}</p>
+            {payError && <p role="alert" className="text-rose-700 dark:text-rose-300">{payError}</p>}
             <div className="flex justify-end gap-2">
-              <SecondaryButton type="button" onClick={() => setPayModalInv(null)}>{lang === 'vi' ? 'Hủy' : 'Cancel'}</SecondaryButton>
-              <PrimaryButton type="submit">{lang === 'vi' ? 'Xác nhận hạch toán' : 'Post Payment'}</PrimaryButton>
+              <SecondaryButton type="button" onClick={() => setPayInvoiceId(null)}>{lang === 'vi' ? 'Hủy' : 'Cancel'}</SecondaryButton>
+              <PrimaryButton type="submit" disabled={!can('finance:write') || payBalance <= 0}>{lang === 'vi' ? 'Xác nhận hạch toán' : 'Post Payment'}</PrimaryButton>
             </div>
           </form>
         )}

@@ -100,17 +100,6 @@ export function useImportantNotices() {
     const unsubscribe = subscribeWorkspaceKind<ImportantNotice>(
       'notice',
       (cloudNotices) => {
-        if (cloudNotices.length === 0 && !migratedNoticesRef.current) {
-          migratedNoticesRef.current = true;
-          const localSeed = loadNoticeStorage().customNotices;
-          localSeed.forEach((n) => {
-            void upsertSingleWorkspaceRecord('notice', n.id, n, {
-              uid: currentUser.id,
-              name: currentUser.name,
-            }).catch(() => {});
-          });
-          return;
-        }
         migratedNoticesRef.current = true;
         const sorted = [...cloudNotices].sort((a, b) => (b.createdAt || '').localeCompare(a.createdAt || ''));
         setStore((prev) => {
@@ -119,7 +108,8 @@ export function useImportantNotices() {
           return next;
         });
       },
-      100
+      100,
+      { uid: currentUser.id, name: currentUser.name, role: currentUser.role, departmentId: currentUser.departmentId }
     );
     return () => unsubscribe();
   }, [cloudAuthActive, currentUser?.id, currentUser?.name]);
@@ -321,6 +311,8 @@ export function useImportantNotices() {
       void upsertSingleWorkspaceRecord('notice', newNotice.id, newNotice, {
         uid: currentUser.id,
         name: currentUser.name,
+        role: currentUser.role,
+        departmentId: currentUser.departmentId,
       }).catch((err) => console.error('Failed to publish notice to cloud:', err));
     }
   };

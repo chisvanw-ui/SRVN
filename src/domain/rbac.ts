@@ -531,8 +531,14 @@ export function canAssignManager(actor: Pick<UserAccount, 'role'>): boolean {
   return actor.role === 'super_admin' || actor.role === 'executive_director';
 }
 
+export function isValidManagerRole(targetRole: RoleId, managerRole: RoleId): boolean {
+  return targetRole === 'sales_executive'
+    ? managerRole === 'sales_manager'
+    : targetRole === 'sales_manager' && (managerRole === 'executive_director' || managerRole === 'super_admin');
+}
+
 export function getSalesManagers(users: UserAccount[]): UserAccount[] {
-  return users.filter((u) => u.role === 'sales_manager' && u.status !== 'LOCKED');
+  return users.filter((u) => u.role === 'sales_manager' && u.status === 'ACTIVE');
 }
 
 export function getDirectReportSales(managerId: string, users: UserAccount[]): UserAccount[] {
@@ -600,7 +606,7 @@ export function canReassignCustomerOwner(
   users: UserAccount[]
 ): boolean {
   if (actor.role === 'super_admin' || actor.role === 'executive_director') {
-    return users.some((u) => u.id === newOwnerId && u.status !== 'LOCKED');
+    return users.some((u) => u.id === newOwnerId && u.status === 'ACTIVE');
   }
   if (actor.role === 'sales_manager') {
     const scope = getManagedSalesTeamIds(actor, users);
@@ -614,7 +620,7 @@ export function getAssignableOwnerOptions(
   actor: Pick<UserAccount, 'id' | 'role'>,
   users: UserAccount[]
 ): UserAccount[] {
-  const active = users.filter((u) => u.status !== 'LOCKED');
+  const active = users.filter((u) => u.status === 'ACTIVE');
   if (actor.role === 'super_admin' || actor.role === 'executive_director') {
     return active.filter((u) =>
       ['sales_executive', 'sales_manager', 'executive_director', 'super_admin'].includes(u.role)

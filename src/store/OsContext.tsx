@@ -1,4 +1,5 @@
 import React, { createContext, useContext, useEffect, useMemo, useRef, useState, useCallback } from 'react';
+import { flushSync } from 'react-dom';
 import type {
   AuditLog,
   BusinessOsState,
@@ -38,19 +39,28 @@ import type {
 import { createCleanWorkspaceState, createInitialSeedState } from '../domain/seedData';
 import {
   canApproveShipmentProfit,
+  canAccessSalesScopedRecord,
   canAssignManager,
   canReassignCustomerOwner,
   hasPermission,
+  getManagedSalesTeamIds,
+  isValidManagerRole,
 } from '../domain/rbac';
 import {
   buildShipmentFromQuotation,
   calculateQuotationOptionFinancials,
   calculateShipmentReconciliation,
-  roundCurrency,
+  calculateTeu,
+  registerShipmentContainer,
 } from '../domain/logisticsEngine';
+import { applyInvoicePayment, buildInvoiceFromShipment } from '../domain/financeLedger';
+import {
+  applyShipmentOperations, isShipmentBookingPrintConfirmed, readShipmentOperations, sameShipmentOperations, ShipmentOperationsError,
+  type ShipmentOperations,
+} from '../domain/shipmentOperations';
 import {
   canCompleteTaskWithBusinessGuard,
-  canUserAccessAttachment,
+  applyChatDeliveryReceipts,
   canUserAccessThread,
   extractMentionsFromText,
   sanitizeChatText,
@@ -58,9 +68,12 @@ import {
 } from '../domain/connectEngine';
 import {
   assignUserManagerInCloud,
-  listWorkspaceUsers,
-  loadCompanySettingsFromCloud,
+  subscribeWorkspaceUsers,
+  subscribeCompanySettings,
   saveCompanySettingsToCloud,
+  validateCompanySettingsPatch,
+  type CloudCompanySettings,
+  type CloudCompanySettingsPatch,
 } from '../lib/cloudStore';
 import {
   WORKSPACE_COLLECTION_TO_KIND,
@@ -74,9 +87,33 @@ import {
   type WorkspaceRecordEnvelope,
   type WorkspaceRecordKind,
 } from '../lib/workspaceCloudSync';
+import { clearCloudProjection, prepareCloudSession, reconcileWorkspaceItems, type ProjectionRecord } from '../domain/workspaceProjection';
+import { preserveCloudRecovery as preserveCloudRecoveryRaw, getCloudRecovery as getCloudRecoveryRaw, cloudRecoveryWarning } from '../domain/cloudRecovery';
+import { captureCrmSession, CrmApiError, crmClient, type CreateCustomerInput } from '../lib/crmClient';
+import { useCustomerWorkflow, type CustomerWorkflowState } from '../lib/useCustomerWorkflow';
+import {
+  capturePrivateFileSession, hasPrivateFileReceipt, MAX_CHAT_ATTACHMENTS, privateFilesApi,
+  PrivateFileError, privateFileErrorMessage, stripPrivateFileBytes,
+  hasLegacyCachedFiles, metadataCacheKey, metadataOnlyRecoveryStorage, writeMetadataCache,
+  type AttachmentClassification, type AttachmentContext, type DocumentUploadInput, type FileDownloadResult,
+} from '../lib/privateFilesApi';
 
 const STORAGE_KEY = 'sunrise_business_os_state_v19_clean';
 const UI_PREF_KEY = 'sunrise_business_os_ui_prefs';
+const COMPANY_FX_FIELDS = { VND: 'usdToVnd', EUR: 'usdToEur', CNY: 'usdToCny', SGD: 'usdToSgd', JPY: 'usdToJpy' } as const;
+export type CompanySettingsUpdate = Partial<Pick<BusinessOsState['company'],
+  'companyName' | 'minMarginApprovalPct' | 'maxDiscountNoApprovalPct' | 'enforceMakerCheckerProfit'>> & {
+  usdToCurrency?: Partial<Record<CurrencyCode, number>>;
+};
+
+function recoveryMetadataStorage(storage?: Pick<Storage, 'getItem' | 'setItem'>) {
+  try { return metadataOnlyRecoveryStorage(storage || (typeof localStorage === 'undefined' ? undefined : localStorage)); }
+  catch { return undefined; }
+}
+const preserveCloudRecovery: typeof preserveCloudRecoveryRaw = (uid, reason, payload, storage) =>
+  preserveCloudRecoveryRaw(uid, reason, stripPrivateFileBytes(payload), recoveryMetadataStorage(storage));
+const getCloudRecovery: typeof getCloudRecoveryRaw = (uid, storage) =>
+  getCloudRecoveryRaw(uid, recoveryMetadataStorage(storage));
 
 export interface ToastMessage {
   id: string;
@@ -149,6 +186,9 @@ interface OsContextValue {
   syncPendingCount: number;
   beginSync: () => () => void;
   cloudAuthActive: boolean;
+  cloudSyncIssue: string | null;
+  legacyFileCachePresent: boolean;
+  pendingManagerAssignmentIds: string[];
   // Auth & Workspace actions
   switchUserById: (userId: string) => void;
   signOut: () => void;
@@ -166,9 +206,11 @@ interface OsContextValue {
   revokeSession: (sessionId: string) => void;
   setDisplayCurrency: (c: CurrencyCode) => void;
   // CRM actions
-  addCustomer: (customer: Omit<Customer, 'id' | 'code' | 'createdAt' | 'activities' | 'contracts'>) => void;
+  crm: CustomerWorkflowState;
+  addCustomer: (customer: CreateCustomerInput) => Promise<Customer>;
+  updateCustomerIdentity: (customerId: string, identity: { taxCode: string; country: string }) => Promise<Customer>;
   updateCustomerStage: (customerId: string, stage: LeadStage) => void;
-  reassignCustomerOwner: (customerId: string, newOwnerId: string) => void;
+  reassignCustomerOwner: (customerId: string, newOwnerId: string, reason?: string) => Promise<void>;
   addCustomerActivity: (customerId: string, activity: Omit<CustomerActivity, 'id' | 'authorName'>) => void;
   // Pricing & RFQ actions
   addRate: (rate: Omit<FreightRate, 'id' | 'code'>) => void;
@@ -183,13 +225,15 @@ interface OsContextValue {
   markQuotationStatus: (quoteId: string, status: Quotation['status']) => void;
   convertQuotationToShipment: (quoteId: string) => { shipment?: Shipment; duplicate?: boolean; error?: string };
   // Shipment actions
+  isShipmentCloudConfirmed: (shipmentId: string) => boolean;
+  updateShipmentOperations: (shipmentId: string, input: ShipmentOperations, expected: ShipmentOperations) => void;
   advanceShipmentMilestone: (shipmentId: string, milestoneId: string, status: ShipmentStatus) => void;
   updateShipmentActualCost: (shipmentId: string, costLineId: string, actualBuy: number, actualSell: number) => void;
   addContainerToShipment: (shipmentId: string, container: Shipment['containers'][number]) => void;
   // Finance actions
   approveShipmentProfit: (shipmentId: string) => { ok: boolean; reason?: string };
-  recordInvoicePayment: (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>) => void;
-  createInvoiceForShipment: (shipmentId: string, type: 'AR' | 'AP') => void;
+  recordInvoicePayment: (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>, paymentId?: string) => { ok: boolean; duplicate?: boolean; error?: string };
+  createInvoiceForShipment: (shipmentId: string, type: 'AR' | 'AP') => { invoice?: Invoice; duplicate?: boolean; error?: string };
   // BI Targets
   updateKpiTarget: (target: KpiTarget) => void;
   // Team & Sunrise Connect Enterprise Chat
@@ -225,9 +269,9 @@ interface OsContextValue {
   sendTypingSignal: (threadId: string, isTyping: boolean) => void;
   markChatThreadRead: (threadId: string) => void;
   convertMessageToTask: (input: ConvertMessageToTaskInput) => void;
-  downloadPrivateAttachment: (
-    attachment: ChatAttachment
-  ) => Promise<{ ok: boolean; blobUrl?: string; previewText?: string; error?: string }>;
+  uploadChatAttachment: (threadId: string, attachmentId: string, file: File, classification: AttachmentClassification, operationId: string, signal?: AbortSignal) => Promise<ChatAttachment>;
+  downloadPrivateAttachment: (attachment: ChatAttachment, context: AttachmentContext, signal?: AbortSignal) => Promise<FileDownloadResult>;
+  saveAttachmentToVault: (attachment: ChatAttachment, context: AttachmentContext, doc: DocumentUploadInput, notes: string, operationId: string, signal?: AbortSignal) => Promise<DocumentRecord>;
   purgeConnectRetention: (retentionDays: number) => Promise<number>;
   notificationPrefs: NotificationPreferences;
   updateNotificationPrefs: (partial: Partial<NotificationPreferences>) => void;
@@ -235,8 +279,9 @@ interface OsContextValue {
   toggleMentionsOnlyThread: (threadId: string) => void;
   markAllNotificationsRead: () => void;
   // Documents
-  uploadDocument: (doc: Omit<DocumentRecord, 'id' | 'createdAt' | 'currentVersion' | 'versions'>, fileSizeKb: number, notes: string) => void;
-  addDocumentVersion: (docId: string, fileSizeKb: number, notes: string) => void;
+  uploadDocument: (doc: DocumentUploadInput, file: File, notes: string, operationId: string, signal?: AbortSignal) => Promise<DocumentRecord>;
+  addDocumentVersion: (docId: string, file: File, notes: string, operationId: string, signal?: AbortSignal) => Promise<DocumentRecord>;
+  downloadDocumentVersion: (doc: DocumentRecord, version: number, signal?: AbortSignal) => Promise<FileDownloadResult>;
   // Workspace Email
   pendingEmailDraft: EmailComposeSeed | null;
   clearPendingEmailDraft: () => void;
@@ -255,7 +300,7 @@ interface OsContextValue {
   purgeDemoTestUsers: () => number;
   updateDepartment: (deptId: string, patch: { name?: string; code?: string; monthlyTargetUsd?: number }) => void;
   addDepartment: (dept: { code: string; name: string; monthlyTargetUsd?: number }) => void;
-  updateCompanySettings: (partial: Partial<BusinessOsState['company']>) => void;
+  updateCompanySettings: (partial: CompanySettingsUpdate) => Promise<boolean>;
   exportBackupJson: () => string;
   clearAllBusinessData: () => void;
   resetDemoWorkspace: () => void;
@@ -304,9 +349,9 @@ function loadInitialState(): BusinessOsState {
   const clean = createCleanWorkspaceState();
   const savedSessionToken = loadSessionToken();
   try {
-    const raw = localStorage.getItem(STORAGE_KEY);
+    const raw = localStorage.getItem(metadataCacheKey(STORAGE_KEY)) || localStorage.getItem(STORAGE_KEY);
     if (raw) {
-      const parsed = JSON.parse(raw) as BusinessOsState;
+      const parsed = stripPrivateFileBytes(JSON.parse(raw)) as BusinessOsState;
       if (parsed && Array.isArray(parsed.users) && Array.isArray(parsed.shipments)) {
         // Migrate legacy PENDING_APPROVAL quotations to SENT since quotations are no longer approval-gated
         const migratedQuotations = Array.isArray(parsed.quotations)
@@ -420,6 +465,26 @@ function loadUiPrefs(): UiPrefs {
   return { lang: 'vi', theme: 'light', season: 'default', highContrast: false, reducedMotion: false };
 }
 
+
+function collectPendingCloudDrafts(state: BusinessOsState, confirmed: Map<string, WorkspaceRecordEnvelope>): WorkspaceDiffEntry[] {
+  const drafts: WorkspaceDiffEntry[] = [];
+  const seen = new Set<string>();
+  for (const [key, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [SyncedStateKey, WorkspaceRecordKind][]) {
+    for (const item of (Array.isArray(state[key]) ? state[key] : []) as unknown[]) {
+      const id = getEntityId(kind, item);
+      if (!id) continue;
+      const identity = `${kind}::${id}`; seen.add(identity);
+      const payload = serializeWorkspaceItem(kind, item);
+      const old = confirmed.get(identity);
+      if (!old || old.payload !== payload || old.deleted) drafts.push({ kind, entityId: id, payload, deleted: false, previous: old?.storage });
+    }
+  }
+  for (const [identity, old] of confirmed) if (!old.deleted && !seen.has(identity)) {
+    drafts.push({ kind: old.kind, entityId: old.entityId, payload: old.payload, deleted: true, previous: old.storage });
+  }
+  return drafts;
+}
+
 export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }) => {
   const [state, setState] = useState<BusinessOsState>(loadInitialState);
   const [activeModule, setActiveModule] = useState<ModuleId>('dashboard');
@@ -442,6 +507,18 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   const [onlineUserIds, setOnlineUserIds] = useState<string[]>([]);
   const [typingByThread, setTypingByThread] = useState<Record<string, string[]>>({});
   const [cloudAuthActive, setCloudAuthActive] = useState(false);
+  const [cloudSyncIssue, setCloudSyncIssue] = useState<string | null>(null);
+  const [legacyFileCachePresent, setLegacyFileCachePresent] = useState(false);
+  const [cloudSyncRetry, setCloudSyncRetry] = useState(0);
+  const [cloudReadRetry, setCloudReadRetry] = useState(0);
+  const cloudReadRetryCountRef = useRef(0);
+  const cloudConfirmedRef = useRef<Map<string, WorkspaceRecordEnvelope>>(new Map());
+  const confirmedCompanyRef = useRef<CloudCompanySettings | null | undefined>(undefined);
+  const companySavesRef = useRef(new Set<string>());
+  const cloudUploadInFlightRef = useRef(false);
+  const cloudGenerationRef = useRef(0);
+  const cloudRetryCountRef = useRef(0);
+  const cloudRetryTimerRef = useRef<number | null>(null);
   const tokenRef = useRef<string | null>(null);
   tokenRef.current = cloudAuthActive ? null : state.sessionToken;
   const cloudAuthActiveRef = useRef(false);
@@ -468,18 +545,31 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   // Persist business data (excluding sensitive in-memory sessionToken and raw attachment blobs)
   useEffect(() => {
+    if (!state.isAuthenticated) return;
     try {
       const { sessionToken: _omitted, ...persistable } = state;
-      localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...persistable, sessionToken: null }));
+      const key = cloudAuthActive ? `${STORAGE_KEY}:cloud:${state.currentUserId}` : STORAGE_KEY;
+      writeMetadataCache(localStorage, key, { ...persistable, sessionToken: null });
     } catch {
       // ignore quota errors
     }
-  }, [state]);
+  }, [state, cloudAuthActive]);
+
+  useEffect(() => {
+    const inspect = () => {
+      try { setLegacyFileCachePresent(hasLegacyCachedFiles(localStorage, [STORAGE_KEY,
+        `${STORAGE_KEY}:cloud:${state.currentUserId}`, `${STORAGE_KEY}:recovery:${state.currentUserId}`])); }
+      catch { /* Existing private caches remain untouched when browser storage is inaccessible. */ }
+    };
+    inspect();
+    window.addEventListener('storage', inspect);
+    return () => window.removeEventListener('storage', inspect);
+  }, [state.currentUserId]);
 
   // Track browser online/offline transitions
   useEffect(() => {
     const handleOffline = () => setConnectConnectionStatus('OFFLINE');
-    const handleOnline = () => setConnectConnectionStatus('RECONNECTING');
+    const handleOnline = () => { setConnectConnectionStatus('RECONNECTING'); cloudRetryCountRef.current = 0; setCloudSyncRetry((value) => value + 1); cloudReadRetryCountRef.current = 0; setCloudReadRetry((value) => value + 1); };
     window.addEventListener('offline', handleOffline);
     window.addEventListener('online', handleOnline);
     return () => {
@@ -711,10 +801,11 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId) return;
     let cancelled = false;
 
-    const loadDirectoryAndSettings = async () => {
-      try {
-        const cloudSettings = await loadCompanySettingsFromCloud();
-        if (!cancelled && cloudSettings) {
+    confirmedCompanyRef.current = undefined;
+    const unsubscribeSettings = subscribeCompanySettings((cloudSettings) => {
+      if (cancelled) return;
+      confirmedCompanyRef.current = cloudSettings;
+      if (cloudSettings) {
           setState((prev) => {
             const nextUsdToCurrency = {
               ...prev.company.usdToCurrency,
@@ -746,227 +837,191 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               },
             };
           });
-        }
-      } catch {
-        // Non-fatal: keep cached company settings
       }
-
-      try {
-        const actor = latestStateRef.current.users.find((u) => u.id === latestStateRef.current.currentUserId);
-        const includePrivate = actor?.role === 'super_admin';
-        const cloudUsers = await listWorkspaceUsers(includePrivate);
-        if (!cancelled && cloudUsers.length > 0) {
-          setState((prev) => {
-            const byId = new Map<string, UserAccount>();
-            prev.users
-              .filter((u) => !isDemoTestUser(u) || u.id === prev.currentUserId)
-              .forEach((u) => byId.set(u.id, u));
-            for (const cu of cloudUsers) {
-              const prevU = byId.get(cu.uid);
-              byId.set(cu.uid, {
-                id: cu.uid,
-                name: cu.displayName || prevU?.name || 'Sunrise Staff',
-                email: cu.email || prevU?.email || '',
-                role: cu.role,
-                departmentId: cu.departmentId || prevU?.departmentId || 'dept-sales',
-                managerId: cu.managerId || undefined,
-                title: cu.title || prevU?.title || 'Staff',
-                avatarUrl:
-                  cu.photoUrl ||
-                  prevU?.avatarUrl ||
-                  `https://ui-avatars.com/api/?name=${encodeURIComponent(cu.displayName || 'SR')}&background=0b6fa4&color=fff`,
-                phone: cu.phone || prevU?.phone || '',
-                mfaEnabled: true,
-                status: cu.status === 'ACTIVE' ? 'ACTIVE' : cu.status === 'PENDING' ? 'INVITED' : 'LOCKED',
-                lastLoginAt: prevU?.lastLoginAt || new Date().toISOString(),
-                commissionRate: prevU?.commissionRate ?? 0.08,
-              });
-            }
-            const nextUsers = Array.from(byId.values());
-            return { ...prev, users: nextUsers };
-          });
-          setOnlineUserIds((prev) => {
-            const merged = new Set([latestStateRef.current.currentUserId, ...cloudUsers.filter((u) => u.status === 'ACTIVE').map((u) => u.uid)]);
-            const next = Array.from(merged);
-            return prev.length === next.length && prev.every((id) => merged.has(id)) ? prev : next;
-          });
-        }
-      } catch {
-        // Non-fatal: directory listener fallback
-      }
-    };
-
-    void loadDirectoryAndSettings();
-    return () => {
-      cancelled = true;
-    };
-  }, [cloudAuthActive, state.isAuthenticated, state.currentUserId]);
-
-  // 2) Real-time workspace_records listener (single bounded query, zero echo writes)
-  useEffect(() => {
-    if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId) {
-      cloudHydratedRef.current = false;
-      return;
-    }
-
-    const unsubscribe = subscribeWorkspaceRecords(
-      (envelopes: WorkspaceRecordEnvelope[]) => {
-        const byKindActive = new Map<WorkspaceRecordKind, Map<string, unknown>>();
-        const byKindDeleted = new Map<WorkspaceRecordKind, Set<string>>();
-
-        for (const env of envelopes) {
-          const sigKey = `${env.kind}::${env.entityId}`;
-          if (env.deleted) {
-            lastSyncedSigRef.current.set(sigKey, '__DELETED__');
-            if (!byKindDeleted.has(env.kind)) byKindDeleted.set(env.kind, new Set());
-            byKindDeleted.get(env.kind)!.add(env.entityId);
-            continue;
-          }
-          try {
-            const parsed = JSON.parse(env.payload) as unknown;
-            const normalizedSig = serializeWorkspaceItem(env.kind, parsed);
-            lastSyncedSigRef.current.set(sigKey, normalizedSig);
-            if (!byKindActive.has(env.kind)) byKindActive.set(env.kind, new Map());
-            byKindActive.get(env.kind)!.set(env.entityId, parsed);
-          } catch {
-            // Skip malformed record
-          }
-        }
-
-        cloudHydratedRef.current = true;
-
-        setState((prev) => {
-          let changed = false;
-          const nextState: BusinessOsState = { ...prev };
-
-          for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [
-            SyncedStateKey,
-            WorkspaceRecordKind,
-          ][]) {
-            const activeMap = byKindActive.get(kind);
-            const deletedSet = byKindDeleted.get(kind);
-            if (!activeMap && !deletedSet) continue;
-
-            const currentList = (Array.isArray(prev[stateKey]) ? prev[stateKey] : []) as unknown[];
-            const merged = new Map<string, unknown>();
-
-            for (const item of currentList) {
-              const id = getEntityId(kind, item);
-              if (!id) continue;
-              if (deletedSet?.has(id)) {
-                changed = true;
-                continue;
-              }
-              merged.set(id, item);
-            }
-
-            if (activeMap) {
-              for (const [id, remoteItem] of activeMap.entries()) {
-                const localItem = merged.get(id);
-                if (!localItem) {
-                  merged.set(id, remoteItem);
-                  changed = true;
-                } else {
-                  const localSig = serializeWorkspaceItem(kind, localItem);
-                  const remoteSig = serializeWorkspaceItem(kind, remoteItem);
-                  if (localSig !== remoteSig) {
-                    merged.set(id, remoteItem);
-                    changed = true;
-                  }
-                }
-              }
-            }
-
-            const nextArr = Array.from(merged.values());
-            if (kind === 'chat_message') {
-              (nextArr as ChatMessage[]).sort((a, b) => (a.timestamp || '').localeCompare(b.timestamp || ''));
-            }
-            (nextState as unknown as Record<string, unknown>)[stateKey] = nextArr;
-          }
-
-          return changed ? nextState : prev;
+    }, () => {
+      if (cancelled) return;
+      confirmedCompanyRef.current = undefined;
+      setCloudSyncIssue('Chưa nhận được cấu hình công ty đã xác nhận. Không thể lưu thay đổi cấu hình lúc này.');
+    });
+    const actor = latestStateRef.current.users.find((user) => user.id === latestStateRef.current.currentUserId);
+    const unsubscribeDirectory = subscribeWorkspaceUsers(actor?.role === 'super_admin', (cloudUsers) => {
+      if (cancelled) return;
+      setState((prev) => {
+        const users = cloudUsers.map((cu): UserAccount => {
+          const old = prev.users.find((user) => user.id === cu.uid);
+          return {
+            id: cu.uid, name: cu.displayName || 'Sunrise Staff', email: cu.uid === prev.currentUserId ? old?.email || '' : '',
+            role: cu.role, departmentId: cu.departmentId, managerId: cu.managerId || undefined,
+            title: cu.title || 'Staff', avatarUrl: cu.photoUrl, phone: cu.uid === prev.currentUserId ? old?.phone || '' : '',
+            mfaEnabled: old?.mfaEnabled ?? false, status: cu.status === 'ACTIVE' ? 'ACTIVE' : cu.status === 'PENDING' ? 'INVITED' : 'LOCKED',
+            lastLoginAt: old?.lastLoginAt || '', commissionRate: old?.commissionRate ?? 0.08,
+          };
         });
-      },
-      (status) => {
-        if (status === 'CONNECTED') {
-          setConnectConnectionStatus(navigator.onLine ? 'CONNECTED' : 'OFFLINE');
-        } else {
-          setConnectConnectionStatus(navigator.onLine ? 'RECONNECTING' : 'OFFLINE');
-        }
-      }
-    );
+        const me = prev.users.find((user) => user.id === prev.currentUserId);
+        if (me && !users.some((user) => user.id === me.id)) users.unshift(me);
+        return { ...prev, users };
+      });
+      // Directory ACTIVE status is not presence evidence for colleagues.
+      setOnlineUserIds(navigator.onLine ? [latestStateRef.current.currentUserId] : []);
+    }, () => setCloudSyncIssue('Không tải được danh bạ phân quyền. Đồng bộ sẽ giữ giới hạn hiện tại.'),
+    actor?.role === 'sales_manager' ? actor.id : undefined);
+    return () => { cancelled = true; confirmedCompanyRef.current = undefined; unsubscribeSettings(); unsubscribeDirectory(); };
+  }, [cloudAuthActive, state.isAuthenticated, state.currentUserId, currentUser.role]);
 
-    return () => {
-      unsubscribe();
-      cloudHydratedRef.current = false;
-    };
-  }, [cloudAuthActive, state.isAuthenticated, state.currentUserId]);
+  const cloudScopeKey = useMemo(() => JSON.stringify({
+    uid: state.currentUserId, role: currentUser.role, departmentId: currentUser.departmentId,
+    owners: getManagedSalesTeamIds(currentUser, state.users),
+  }), [state.currentUserId, currentUser, state.users]);
 
-  // 3) Debounced diff uploader (pushes only changed/deleted records allowed for caller's role)
+  const crm = useCustomerWorkflow({ enabled: cloudAuthActive && state.isAuthenticated,
+    actor: currentUser, users: state.users, scopeKey: cloudScopeKey, lang: prefs.lang });
+
+  // 2) Complete, scoped snapshots. Account/team changes clear the old projection before new reads.
   useEffect(() => {
-    if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId || !cloudHydratedRef.current) {
-      return;
-    }
+    const generation = ++cloudGenerationRef.current;
+    cloudHydratedRef.current = false;
+    cloudUploadInFlightRef.current = false;
+    if (cloudRetryTimerRef.current !== null) window.clearTimeout(cloudRetryTimerRef.current);
+    if (!cloudAuthActive || !state.isAuthenticated || !state.currentUserId) return;
+    const snap = latestStateRef.current;
+    const actor = snap.users.find((user) => user.id === snap.currentUserId);
+    if (!actor) return;
+    const drafts = collectPendingCloudDrafts(snap, cloudConfirmedRef.current);
+    if (drafts.length) preserveCloudRecovery(actor.id, 'SCOPE_REFRESH', drafts);
+    cloudConfirmedRef.current = new Map();
+    lastSyncedSigRef.current = new Map();
+    setState((previous) => clearCloudProjection(previous));
+    setCloudSyncIssue(drafts.length
+      ? 'Phạm vi truy cập vừa thay đổi. Bản nháp chưa xác nhận đã được giữ trong phần recoveryDrafts của tệp sao lưu để rà soát.' + cloudRecoveryWarning(actor.id)
+      : cloudRecoveryWarning(actor.id) || null);
+    const unsubscribe = subscribeWorkspaceRecords((envelopes, meta) => {
+      if (generation !== cloudGenerationRef.current || meta.fromCache) return;
+      const previousConfirmed = cloudConfirmedRef.current;
+      const nextConfirmed = new Map(envelopes.map((row) => [`${row.kind}::${row.entityId}`, row]));
+      setState((previous) => {
+        const next = { ...previous };
+        let changed = false;
+        for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [SyncedStateKey, WorkspaceRecordKind][]) {
+          const oldRows = new Map<string, ProjectionRecord>();
+          for (const row of previousConfirmed.values()) if (row.kind === kind) {
+            oldRows.set(row.entityId, { id: row.entityId, value: JSON.parse(row.payload), signature: row.payload, deleted: row.deleted });
+          }
+          const remoteRows = envelopes.filter((row) => row.kind === kind).map((row) => ({
+            id: row.entityId, value: JSON.parse(row.payload), signature: row.payload, deleted: row.deleted,
+          }));
+          const currentList = (Array.isArray(previous[stateKey]) ? previous[stateKey] : []) as unknown[];
+          const projection = reconcileWorkspaceItems(currentList, remoteRows, oldRows,
+            (value) => getEntityId(kind, value), (value) => serializeWorkspaceItem(kind, value));
+          if (projection.conflicts.length) {
+            preserveCloudRecovery(actor.id, 'CONCURRENT_OR_SCOPE_CHANGE', projection.conflicts.map((conflict) => ({ kind, ...conflict })));
+            setCloudSyncIssue('Dữ liệu đã đổi trên máy khác hoặc quyền truy cập đã thay đổi. Bản nháp được giữ trong tệp sao lưu; hãy rà soát trước khi ghi lại.' + cloudRecoveryWarning(actor.id));
+          }
+          if (kind === 'chat_message') (projection.items as ChatMessage[]).sort((left, right) => (left.timestamp || '').localeCompare(right.timestamp || ''));
+          if (JSON.stringify(currentList) !== JSON.stringify(projection.items)) changed = true;
+          (next as unknown as Record<string, unknown>)[stateKey] = projection.items;
+        }
+        return changed ? next : previous;
+      });
+      cloudConfirmedRef.current = nextConfirmed;
+      lastSyncedSigRef.current = new Map(envelopes.map((row) => [`${row.kind}::${row.entityId}`, row.deleted ? '__DELETED__' : row.payload]));
+      cloudHydratedRef.current = true;
+    }, (status) => {
+      if (generation !== cloudGenerationRef.current) return;
+      if (status === 'CONNECTED') { cloudReadRetryCountRef.current = 0; setConnectConnectionStatus(navigator.onLine ? 'CONNECTED' : 'OFFLINE'); }
+      else {
+        cloudHydratedRef.current = false;
+        const drafts = collectPendingCloudDrafts(latestStateRef.current, cloudConfirmedRef.current);
+        if (drafts.length) preserveCloudRecovery(actor.id, 'READ_ACCESS_FAILED', drafts);
+        cloudConfirmedRef.current.clear();
+        lastSyncedSigRef.current.clear();
+        setState((previous) => clearCloudProjection(previous));
+        if (status === 'ERROR' && cloudReadRetryCountRef.current < 3) {
+          const delay = [2000, 5000, 15000][cloudReadRetryCountRef.current++];
+          cloudRetryTimerRef.current = window.setTimeout(() => setCloudReadRetry((value) => value + 1), delay);
+        }
+        setConnectConnectionStatus(navigator.onLine ? 'RECONNECTING' : 'OFFLINE');
+        setCloudSyncIssue((status === 'MIGRATION_REQUIRED'
+          ? 'Dữ liệu đám mây chưa hoàn tất chuyển đổi schema v2. Chưa gửi thay đổi từ máy này; cần hoàn tất kế hoạch chuyển đổi đã kiểm tra.'
+          : 'Không thể đồng bộ phạm vi được cấp quyền. Chưa xác nhận lưu; bản nháp vẫn được giữ trên máy này.') + cloudRecoveryWarning(actor.id));
+      }
+    }, { uid: actor.id, name: actor.name, role: actor.role, departmentId: actor.departmentId }, snap.users);
+    return () => { unsubscribe(); cloudHydratedRef.current = false; ++cloudGenerationRef.current; };
+  }, [cloudAuthActive, state.isAuthenticated, cloudScopeKey, cloudReadRetry]);
 
+  // 3) Only acknowledge server-confirmed writes. Stale revisions fail atomically and remain recoverable.
+  useEffect(() => {
+    if (!cloudAuthActive || !state.isAuthenticated || !cloudHydratedRef.current) return;
     const timer = window.setTimeout(() => {
+      if (cloudUploadInFlightRef.current || !cloudHydratedRef.current) return;
       const snap = latestStateRef.current;
-      const actor = snap.users.find((u) => u.id === snap.currentUserId);
+      const actor = snap.users.find((user) => user.id === snap.currentUserId);
       if (!actor) return;
-
+      const generation = cloudGenerationRef.current;
       const diffs: WorkspaceDiffEntry[] = [];
-      const seenKeys = new Set<string>();
-
-      for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [
-        SyncedStateKey,
-        WorkspaceRecordKind,
-      ][]) {
+      const seen = new Set<string>();
+      for (const [stateKey, kind] of Object.entries(WORKSPACE_COLLECTION_TO_KIND) as [SyncedStateKey, WorkspaceRecordKind][]) {
         const list = (Array.isArray(snap[stateKey]) ? snap[stateKey] : []) as unknown[];
-        const canWrite = canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', kind);
-
         for (const item of list) {
           const id = getEntityId(kind, item);
           if (!id) continue;
-          const sigKey = `${kind}::${id}`;
-          seenKeys.add(sigKey);
-          if (!canWrite) continue;
+          const key = `${kind}::${id}`;
+          seen.add(key);
+          if (!canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', kind)) continue;
           const payload = serializeWorkspaceItem(kind, item);
-          const prevSig = lastSyncedSigRef.current.get(sigKey);
-          if (prevSig !== payload) {
-            lastSyncedSigRef.current.set(sigKey, payload);
-            diffs.push({ kind, entityId: id, payload, deleted: false });
-          }
+          const old = cloudConfirmedRef.current.get(key);
+          if (old?.payload !== payload || old.deleted) diffs.push({ kind, entityId: id, payload, deleted: false, previous: old?.storage });
         }
       }
-
-      // Detect deletions against previously synced keys (write tombstones)
-      for (const [sigKey, prevSig] of Array.from(lastSyncedSigRef.current.entries())) {
-        if (prevSig === '__DELETED__' || seenKeys.has(sigKey)) continue;
-        const sepIdx = sigKey.indexOf('::');
-        if (sepIdx <= 0) continue;
-        const kind = sigKey.slice(0, sepIdx) as WorkspaceRecordKind;
-        const entityId = sigKey.slice(sepIdx + 2);
-        if (!canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', kind)) continue;
-        lastSyncedSigRef.current.set(sigKey, '__DELETED__');
-        diffs.push({ kind, entityId, payload: '{}', deleted: true });
+      for (const [key, old] of cloudConfirmedRef.current) {
+        if (old.deleted || seen.has(key) || !canRoleWriteWorkspaceKind(actor.role, actor.role === 'super_admin', old.kind)) continue;
+        // Keep the complete old payload in tombstones so ownership and audit data remain verifiable.
+        diffs.push({ kind: old.kind, entityId: old.entityId, payload: old.payload, deleted: true, previous: old.storage });
       }
-
-      if (diffs.length > 0) {
-        const endSync = beginSync();
-        void flushWorkspaceDiffs(diffs, {
-          uid: actor.id,
-          name: actor.name,
-          role: actor.role,
-          isAdmin: actor.role === 'super_admin',
-        }).finally(endSync);
-      }
+      if (!diffs.length) return;
+      cloudUploadInFlightRef.current = true;
+      const endSync = beginSync();
+      void flushWorkspaceDiffs(diffs, { uid: actor.id, name: actor.name, role: actor.role, departmentId: actor.departmentId }).then((result) => {
+        if (generation !== cloudGenerationRef.current) return;
+        for (const ack of result.acknowledged) {
+          const current = cloudConfirmedRef.current.get(ack.key);
+          if (current && current.storage.revision > ack.storage.revision) continue;
+          cloudConfirmedRef.current.set(ack.key, {
+            docId: current?.docId || '', kind: ack.storage.kind, entityId: ack.storage.entityId,
+            payload: ack.payload, deleted: ack.deleted, updatedBy: actor.id, updatedByName: actor.name, storage: ack.storage,
+          });
+          lastSyncedSigRef.current.set(ack.key, ack.deleted ? '__DELETED__' : ack.payload);
+        }
+        const acknowledgedMessages = new Set(result.acknowledged.filter((item) => item.storage.kind === 'chat_message' && !item.deleted).map((item) => item.storage.entityId));
+        const failedMessages = new Set(result.failed.filter((item) => item.key.startsWith('chat_message::')).map((item) => item.key.slice('chat_message::'.length)));
+        if (acknowledgedMessages.size || failedMessages.size) setState((previous) => {
+          const chatMessages = applyChatDeliveryReceipts(previous.chatMessages, acknowledgedMessages, failedMessages);
+          return chatMessages === previous.chatMessages ? previous : { ...previous, chatMessages };
+        });
+        if (result.failed.length) {
+          preserveCloudRecovery(actor.id, 'UNACKNOWLEDGED_BATCH', diffs.filter((item) => result.failed.some((failure) => failure.key === `${item.kind}::${item.entityId}`)));
+          const needsFileCommand = result.failed.some((failure) => String(failure.reason) === 'COMMAND_REQUIRED');
+          const needsLegacyImport = result.failed.some((failure) => failure.message?.includes('FILE_MIGRATION_REQUIRED'));
+          setCloudSyncIssue((needsLegacyImport
+            ? 'Bản ghi còn tệp gốc dạng cũ trên máy chủ. Hãy dùng nút khôi phục/tải tệp cũ trước khi sửa tin nhắn; bản gốc chưa bị xóa. '
+            : needsFileCommand
+            ? 'Chứng từ chưa có xác nhận tải tệp gốc. Hãy dùng nút tải tệp/thêm phiên bản trong Kho chứng từ; bản nháp metadata chưa được lưu lên máy chủ. '
+            : `${result.failed.length} bản ghi chưa được máy chủ xác nhận. Bản nháp đã giữ để kiểm tra quyền hoặc xung đột; chưa tính là đồng bộ thành công. `) + cloudRecoveryWarning(actor.id));
+          if (result.failed.every((failure) => failure.reason === 'NETWORK') && cloudRetryCountRef.current < 3) {
+            const delay = [2000, 5000, 15000][cloudRetryCountRef.current++];
+            cloudRetryTimerRef.current = window.setTimeout(() => setCloudSyncRetry((value) => value + 1), delay);
+          }
+        } else { cloudRetryCountRef.current = 0; setCloudSyncIssue(cloudRecoveryWarning(actor.id) || null); }
+      }).finally(() => {
+        if (generation === cloudGenerationRef.current) cloudUploadInFlightRef.current = false;
+        endSync();
+      });
     }, 1200);
-
     return () => window.clearTimeout(timer);
-  }, [cloudAuthActive, state, beginSync]);
+  }, [cloudAuthActive, state, beginSync, cloudSyncRetry]);
 
   // Local cross-tab BroadcastChannel sync for workspace messages
   useEffect(() => {
-    if (typeof BroadcastChannel === 'undefined') return;
+    if (cloudAuthActive || typeof BroadcastChannel === 'undefined') return;
     const bc = new BroadcastChannel('sunrise_os_local_chat');
     bc.onmessage = (ev: MessageEvent) => {
       const payload = ev.data;
@@ -1000,7 +1055,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       }
     };
     return () => bc.close();
-  }, []);
+  }, [cloudAuthActive]);
 
   const pushToast = useCallback((toast: Omit<ToastMessage, 'id'>) => {
     const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 6)}`;
@@ -1065,6 +1120,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   const switchUserById = useCallback(
     (userId: string) => {
+      if (cloudAuthActiveRef.current) return;
       setState((prev) => {
         const target = prev.users.find((u) => u.id === userId);
         if (!target) return prev;
@@ -1093,6 +1149,17 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   );
 
   const signOut = useCallback(() => {
+    const wasCloud = cloudAuthActiveRef.current;
+    setPendingEmailDraft(null);
+    if (wasCloud) {
+      const drafts = collectPendingCloudDrafts(latestStateRef.current, cloudConfirmedRef.current);
+      if (drafts.length) preserveCloudRecovery(latestStateRef.current.currentUserId, 'SIGNED_OUT_DRAFTS', drafts);
+    }
+    ++cloudGenerationRef.current;
+    cloudHydratedRef.current = false;
+    cloudConfirmedRef.current.clear();
+    lastSyncedSigRef.current.clear();
+    setCloudSyncIssue(null);
     cloudAuthActiveRef.current = false;
     setCloudAuthActive(false);
     try {
@@ -1101,10 +1168,10 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       // ignore
     }
     setState((prev) => ({
-      ...prev,
+      ...(wasCloud ? clearCloudProjection(prev) : prev),
       isAuthenticated: false,
       sessionToken: null,
-      auditLogs: appendAudit(prev, 'auth', 'SIGN_OUT', 'Đăng xuất phiên làm việc hiện tại'),
+      auditLogs: wasCloud ? [] : appendAudit(prev, 'auth', 'SIGN_OUT', 'Đăng xuất phiên làm việc hiện tại'),
     }));
   }, [appendAudit]);
 
@@ -1164,6 +1231,15 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       title?: string;
       photoUrl?: string;
     }) => {
+      const enteringCloud = !cloudAuthActiveRef.current || latestStateRef.current.currentUserId !== cloudUser.uid;
+      if (enteringCloud) {
+        setPendingEmailDraft(null);
+        const previous = latestStateRef.current;
+        preserveCloudRecovery(previous.currentUserId, 'BEFORE_CLOUD_SIGN_IN', cloudAuthActiveRef.current ? collectPendingCloudDrafts(previous, cloudConfirmedRef.current) : previous);
+        ++cloudGenerationRef.current;
+        cloudHydratedRef.current = false;
+        cloudConfirmedRef.current.clear();
+      }
       cloudAuthActiveRef.current = true;
       setCloudAuthActive(true);
       setState((prev) => {
@@ -1176,7 +1252,8 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                 email: cloudUser.email,
                 role: cloudUser.role,
                 departmentId: cloudUser.departmentId,
-                managerId: cloudUser.managerId !== undefined ? cloudUser.managerId || undefined : prev.users[existingIdx].managerId,
+                managerId: cloudUser.managerId || undefined,
+                status: 'ACTIVE',
                 title: cloudUser.title || prev.users[existingIdx].title,
                 avatarUrl: cloudUser.photoUrl || prev.users[existingIdx].avatarUrl,
               }
@@ -1232,9 +1309,10 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         else baseUsers.unshift(mappedAccount);
 
         return {
-          ...prev,
-          users: baseUsers,
+          ...(enteringCloud ? prepareCloudSession(prev, mappedAccount) : prev.users[existingIdx]?.role !== cloudUser.role || prev.users[existingIdx]?.managerId !== mappedAccount.managerId ? clearCloudProjection(prev) : prev),
+          users: enteringCloud ? [mappedAccount] : baseUsers,
           currentUserId: cloudUser.uid,
+          sessionToken: null,
           isAuthenticated: true,
         };
       });
@@ -1261,28 +1339,54 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     }));
   }, []);
 
-  const addCustomer = useCallback(
-    (customer: Omit<Customer, 'id' | 'code' | 'createdAt' | 'activities' | 'contracts'>) => {
-      setState((prev) => {
-        const code = `CUS-${String(prev.customers.length + 1).padStart(3, '0')}`;
-        const newCust: Customer = {
-          ...customer,
-          id: `cust-${Date.now().toString(36)}`,
-          code,
-          createdAt: new Date().toISOString().slice(0, 10),
-          activities: [],
-          contracts: [],
-        };
-        return {
-          ...prev,
-          customers: [newCust, ...prev.customers],
-          auditLogs: appendAudit(prev, 'crm', 'CUSTOMER_CREATED', `Tạo hồ sơ khách hàng ${code} — ${newCust.companyName}`, code),
-        };
-      });
-      pushToast({ title: prefs.lang === 'vi' ? 'Đã thêm khách hàng mới' : 'Customer created', tone: 'success' });
-    },
-    [appendAudit, prefs.lang, pushToast]
-  );
+  const requireCrmCloudSession = useCallback((customerId?: string) => {
+    const snapshot = latestStateRef.current;
+    const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+    if (!cloudAuthActiveRef.current || !snapshot.isAuthenticated || !cloudHydratedRef.current || actor?.status !== 'ACTIVE') {
+      throw new CrmApiError('CLOUD_NOT_READY', 'Đang chờ dữ liệu đám mây / Waiting for the cloud workspace.');
+    }
+    const session = captureCrmSession(actor.id);
+    const generation = cloudGenerationRef.current;
+    const stored = customerId ? cloudConfirmedRef.current.get(`customer::${customerId}`) : undefined;
+    if (customerId) {
+      const customer = snapshot.customers.find((item) => item.id === customerId);
+      if (!customer || !stored || stored.deleted) throw new CrmApiError('CLOUD_NOT_READY', 'Khách hàng chưa được máy chủ xác nhận / Customer is not confirmed by the server.');
+      if (serializeWorkspaceItem('customer', customer) !== stored.payload) {
+        throw new CrmApiError('LOCAL_CHANGES_PENDING', 'Khách hàng còn thay đổi chưa đồng bộ / Customer has pending local changes.');
+      }
+    }
+    return { actor, stored, assertCurrent() {
+      session.assertCurrent();
+      if (generation !== cloudGenerationRef.current || !cloudAuthActiveRef.current ||
+        !latestStateRef.current.isAuthenticated || latestStateRef.current.currentUserId !== actor.id) {
+        throw new CrmApiError('AUTH_SESSION_CHANGED', 'Phiên hoặc phạm vi truy cập đã thay đổi / Session or access scope changed.');
+      }
+    } };
+  }, []);
+
+  // The scoped snapshot remains the single projection writer. An HTTP acknowledgement must
+  // never turn into a new generic Firestore create or resurrect a record after scope removal.
+  const addCustomer = useCallback(async (customer: CreateCustomerInput): Promise<Customer> => {
+    const session = requireCrmCloudSession();
+    const endSync = beginSync();
+    try {
+      const result = await crmClient.createCustomer(customer);
+      session.assertCurrent();
+      pushToast({ title: prefs.lang === 'vi' ? 'Máy chủ đã lưu khách hàng mới' : 'Customer saved on the server', tone: 'success' });
+      return result.customer;
+    } finally { endSync(); }
+  }, [requireCrmCloudSession, beginSync, prefs.lang, pushToast]);
+
+  const updateCustomerIdentity = useCallback(async (customerId: string, identity: { taxCode: string; country: string }): Promise<Customer> => {
+    const session = requireCrmCloudSession(customerId);
+    const endSync = beginSync();
+    try {
+      const result = await crmClient.updateIdentity(customerId, { ...identity, expectedRevision: session.stored!.storage.revision });
+      session.assertCurrent();
+      pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật mã số thuế' : 'Tax identity updated', tone: 'success' });
+      return result.customer;
+    } finally { endSync(); }
+  }, [requireCrmCloudSession, beginSync, prefs.lang, pushToast]);
 
   const updateCustomerStage = useCallback(
     (customerId: string, stage: LeadStage) => {
@@ -1307,45 +1411,23 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   );
 
   const reassignCustomerOwner = useCallback(
-    (customerId: string, newOwnerId: string) => {
+    async (customerId: string, newOwnerId: string, reason = ''): Promise<void> => {
+      const session = requireCrmCloudSession(customerId);
       const snap = latestStateRef.current;
-      const actor = snap.users.find((u) => u.id === snap.currentUserId);
       const target = snap.customers.find((c) => c.id === customerId);
       const newOwner = snap.users.find((u) => u.id === newOwnerId);
-      if (!actor || !target || !newOwner) return;
-      if (!canReassignCustomerOwner(actor, target.ownerId, newOwnerId, snap.users)) {
-        pushToast({
-          title:
-            prefs.lang === 'vi'
-              ? 'Không đủ quyền chuyển khách hàng ra ngoài team phụ trách'
-              : 'Cannot reassign customer outside your managed team',
-          tone: 'error',
-        });
-        return;
+      if (!target || !newOwner || !canReassignCustomerOwner(session.actor, target.ownerId, newOwnerId, snap.users)) {
+        throw new CrmApiError('FORBIDDEN', 'Không đủ quyền chuyển khách hàng trong phạm vi này / Reassignment is outside your managed scope.');
       }
-      setState((prev) => ({
-        ...prev,
-        customers: prev.customers.map((c) =>
-          c.id === customerId ? { ...c, ownerId: newOwner.id, ownerName: newOwner.name } : c
-        ),
-        auditLogs: appendAudit(
-          prev,
-          'crm',
-          'CUSTOMER_REASSIGNED',
-          `Chuyển khách hàng ${target.companyName} (${target.ownerName}) → ${newOwner.name}`,
-          target.code,
-          'INFO'
-        ),
-      }));
-      pushToast({
-        title:
-          prefs.lang === 'vi'
-            ? `Đã chuyển ${target.companyName} cho ${newOwner.name}`
-            : `Reassigned ${target.companyName} to ${newOwner.name}`,
-        tone: 'success',
-      });
+      const endSync = beginSync();
+      try {
+        await crmClient.reassign(customerId, { newOwnerId, reason, expectedRevision: session.stored!.storage.revision });
+        session.assertCurrent();
+        pushToast({ title: prefs.lang === 'vi' ? `Đã chuyển ${target.companyName} cho ${newOwner.name}`
+          : `Reassigned ${target.companyName} to ${newOwner.name}`, tone: 'success' });
+      } finally { endSync(); }
     },
-    [appendAudit, prefs.lang, pushToast]
+    [requireCrmCloudSession, beginSync, prefs.lang, pushToast]
   );
 
   const addCustomerActivity = useCallback(
@@ -1539,7 +1621,9 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           ...quote,
           version: nextVersion,
           updatedAt: today,
-          status: quote.status === 'PENDING_APPROVAL' ? 'SENT' : quote.status,
+          status: ['PENDING_APPROVAL', 'APPROVED', 'REJECTED'].includes(quote.status) ? 'DRAFT' : quote.status,
+          approvedBy: undefined, approvedAt: undefined, approvalNote: undefined,
+          managerReviewedBy: undefined, managerReviewedAt: undefined, managerWatchNote: undefined,
           versions: [
             ...quote.versions,
             {
@@ -1682,14 +1766,41 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
   const convertQuotationToShipment = useCallback(
     (quoteId: string) => {
+      if (cloudAuthActiveRef.current && !cloudHydratedRef.current) {
+        const error = prefs.lang === 'vi' ? 'Chờ đồng bộ dữ liệu trước khi tạo lô hàng.' : 'Wait for workspace synchronization before creating a shipment.';
+        pushToast({ title: error, tone: 'warning' });
+        return { error };
+      }
       const quote = state.quotations.find((q) => q.id === quoteId);
       if (!quote) return { error: 'Quotation not found' };
       if (!['DRAFT', 'WON', 'APPROVED', 'SENT'].includes(quote.status)) {
         return { error: 'Only Draft, Sent, Approved, or Won quotations can be converted' };
       }
 
-      const opsUser = state.users.find((u) => u.role === 'pricing_ops')?.name || currentUser.name;
-      const { shipment, duplicate } = buildShipmentFromQuotation(quote, state.shipments, opsUser);
+      const opsUser = state.users.find((u) => u.role === 'pricing_ops' && u.status === 'ACTIVE')?.name || currentUser.name;
+      let result: ReturnType<typeof buildShipmentFromQuotation>;
+      try {
+        result = buildShipmentFromQuotation(quote, state.shipments, opsUser, state.company);
+      } catch (cause) {
+        const error = cause instanceof Error ? cause.message : 'Invalid quotation';
+        pushToast({
+          title: prefs.lang === 'vi'
+            ? quote.convertedShipmentId
+              ? 'Báo giá đã liên kết với một lô hàng. Kiểm tra lịch sử và đồng bộ trước khi chuyển lại.'
+              : 'Chưa thể tạo lô hàng. Kiểm tra phương án, giá cước, số lượng và tỷ giá của báo giá.'
+            : error,
+          tone: 'error',
+        });
+        return { error };
+      }
+      const { shipment, duplicate } = result;
+      const hasArchivedShipment = () => [...cloudConfirmedRef.current.values()].some((row) =>
+        row.kind === 'shipment' && row.deleted && (row.entityId === shipment.id || row.storage.payload.sourceQuoteId === quote.id));
+      if (!duplicate && hasArchivedShipment()) {
+        const error = prefs.lang === 'vi' ? 'Lô hàng của báo giá đã được lưu trữ. Kiểm tra lịch sử trước khi tạo lại.' : 'This quotation has an archived shipment. Review its history before recreating it.';
+        pushToast({ title: error, tone: 'error' });
+        return { error };
+      }
 
       if (duplicate) {
         pushToast({
@@ -1699,21 +1810,24 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         return { shipment, duplicate: true };
       }
 
-      setState((prev) => ({
-        ...prev,
-        shipments: [shipment, ...prev.shipments],
-        quotations: prev.quotations.map((q) =>
-          q.id === quote.id ? { ...q, status: 'WON', convertedShipmentId: shipment.id } : q
-        ),
-        auditLogs: appendAudit(
-          prev,
-          'shipments',
-          'QUOTE_CONVERTED_TO_SHIPMENT',
-          `Chuyển đổi ${quote.quoteNo} → Lô hàng ${shipment.jobNo} (Key: ${shipment.idempotencyKey})`,
-          shipment.jobNo,
-          'INFO'
-        ),
-      }));
+      setState((prev) => {
+        if (hasArchivedShipment() || prev.shipments.some((existing) => existing.id === shipment.id || existing.sourceQuoteId === quote.id)) return prev;
+        return {
+          ...prev,
+          shipments: [shipment, ...prev.shipments],
+          quotations: prev.quotations.map((q) =>
+            q.id === quote.id ? { ...q, status: 'WON', convertedShipmentId: shipment.id } : q
+          ),
+          auditLogs: appendAudit(
+            prev,
+            'shipments',
+            'QUOTE_CONVERTED_TO_SHIPMENT',
+            `Chuyển đổi ${quote.quoteNo} → Lô hàng ${shipment.jobNo} (Key: ${shipment.idempotencyKey})`,
+            shipment.jobNo,
+            'INFO'
+          ),
+        };
+      });
 
       pushToast({
         title: prefs.lang === 'vi' ? `Đã tạo lô hàng ${shipment.jobNo} từ ${quote.quoteNo}` : `Created shipment ${shipment.jobNo} from ${quote.quoteNo}`,
@@ -1721,8 +1835,66 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       });
       return { shipment, duplicate: false };
     },
-    [appendAudit, currentUser.name, prefs.lang, pushToast, state.quotations, state.shipments, state.users]
+    [appendAudit, currentUser.name, prefs.lang, pushToast, state.company, state.quotations, state.shipments, state.users]
   );
+
+  const isShipmentCloudConfirmed = useCallback((shipmentId: string): boolean => {
+    const snapshot = latestStateRef.current;
+    const target = snapshot.shipments.find((shipment) => shipment.id === shipmentId);
+    const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+    const stored = cloudConfirmedRef.current.get(`shipment::${shipmentId}`);
+    if (!cloudAuthActiveRef.current || !cloudHydratedRef.current || !snapshot.isAuthenticated || actor?.status !== 'ACTIVE'
+      || !target || !stored || stored.deleted || !canAccessSalesScopedRecord(actor, target.salesOwnerId, snapshot.users)) return false;
+    try { captureCrmSession(snapshot.currentUserId).assertCurrent(); } catch { return false; }
+    try { return isShipmentBookingPrintConfirmed(target, stored.storage.payload as unknown as Shipment, true); }
+    catch { return false; }
+  }, []);
+
+  const updateShipmentOperations = useCallback((shipmentId: string, input: ShipmentOperations, expected: ShipmentOperations) => {
+    const snapshot = latestStateRef.current;
+    const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+    const target = snapshot.shipments.find((shipment) => shipment.id === shipmentId);
+    if (!snapshot.isAuthenticated || actor?.status !== 'ACTIVE' || !hasPermission(actor.role, 'shipment:write')
+      || !target || !canAccessSalesScopedRecord(actor, target.salesOwnerId, snapshot.users)) throw new ShipmentOperationsError('FORBIDDEN');
+    if (cloudAuthActiveRef.current && !cloudHydratedRef.current) throw new ShipmentOperationsError('CLOUD_NOT_READY');
+    const generation = cloudGenerationRef.current;
+    let cloudSession: ReturnType<typeof captureCrmSession> | undefined;
+    if (cloudAuthActiveRef.current) {
+      try { cloudSession = captureCrmSession(actor.id); cloudSession.assertCurrent(); }
+      catch { throw new ShipmentOperationsError('FORBIDDEN'); }
+    }
+    // Validate against the latest local projection. Remote revision conflicts continue
+    // through the existing workspace sync/recovery path, without a parallel writer.
+    const desired = readShipmentOperations(applyShipmentOperations(target, input, expected));
+    const operationAuditId = `aud-${crypto.randomUUID()}`;
+    flushSync(() => setState((previous) => {
+      const current = previous.shipments.find((shipment) => shipment.id === shipmentId);
+      const currentActor = previous.users.find((user) => user.id === previous.currentUserId);
+      if (!previous.isAuthenticated || previous.currentUserId !== actor.id || currentActor?.status !== 'ACTIVE'
+        || !hasPermission(currentActor.role, 'shipment:write') || generation !== cloudGenerationRef.current || !current
+        || !canAccessSalesScopedRecord(currentActor, current.salesOwnerId, previous.users)
+        || !sameShipmentOperations(readShipmentOperations(current), expected)) return previous;
+      try { cloudSession?.assertCurrent(); } catch { return previous; }
+      return {
+        ...previous,
+        shipments: previous.shipments.map((shipment) => shipment.id === shipmentId ? applyShipmentOperations(shipment, input, expected) : shipment),
+        auditLogs: appendAudit(previous, 'shipments', 'OPERATIONS_UPDATED', `Cập nhật booking / vận hành ${target.jobNo}`, target.jobNo)
+          .map((entry, index) => index === 0 ? { ...entry, id: operationAuditId } : entry),
+      };
+    }));
+    const committedState = latestStateRef.current;
+    const committed = committedState.shipments.find((shipment) => shipment.id === shipmentId);
+    const committedActor = committedState.users.find((user) => user.id === committedState.currentUserId);
+    if (!committedState.isAuthenticated || committedState.currentUserId !== actor.id || committedActor?.status !== 'ACTIVE'
+      || !hasPermission(committedActor.role, 'shipment:write') || generation !== cloudGenerationRef.current
+      || committed && !canAccessSalesScopedRecord(committedActor, committed.salesOwnerId, committedState.users)) {
+      throw new ShipmentOperationsError('FORBIDDEN');
+    }
+    try { cloudSession?.assertCurrent(); } catch { throw new ShipmentOperationsError('FORBIDDEN'); }
+    if (!committed || !sameShipmentOperations(readShipmentOperations(committed), desired)
+      || !committedState.auditLogs.some((entry) => entry.id === operationAuditId)) throw new ShipmentOperationsError('SHIPMENT_CHANGED');
+    pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật thông tin vận hành, đang chờ đồng bộ' : 'Operational details updated; synchronization is pending', tone: 'info' });
+  }, [appendAudit, prefs.lang, pushToast]);
 
   const advanceShipmentMilestone = useCallback(
     (shipmentId: string, milestoneId: string, status: ShipmentStatus) => {
@@ -1768,6 +1940,8 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               ? {
                   ...s,
                   profitApproved: false, // Re-open profit approval when actuals change!
+                  profitApprovedBy: undefined,
+                  profitApprovedAt: undefined,
                   costLines: s.costLines.map((cl) =>
                     cl.id === costLineId ? { ...cl, actualBuy, actualSell } : cl
                   ),
@@ -1795,12 +1969,12 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         ...prev,
         shipments: prev.shipments.map((s) => {
           if (s.id !== shipmentId) return s;
-          const containers = [...s.containers, container];
-          const teu = containers.reduce((sum, c) => sum + (c.type.startsWith('20') ? 1 : 2), 0);
+          const containers = registerShipmentContainer(s.containers, container);
+          const teu = calculateTeu(containers);
           return { ...s, containers, teu };
         }),
       }));
-      pushToast({ title: prefs.lang === 'vi' ? `Đã thêm container ${container.containerNo}` : `Added container ${container.containerNo}`, tone: 'success' });
+      pushToast({ title: prefs.lang === 'vi' ? `Đã ghi nhận container ${container.containerNo}` : `Recorded container ${container.containerNo}`, tone: 'success' });
     },
     [prefs.lang, pushToast]
   );
@@ -1837,7 +2011,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           prev,
           'finance',
           'PROFIT_APPROVED',
-          `Phê duyệt lợi nhuận ${target.jobNo} — GP: $${fin.actualGrossProfitUsd}, Commission: $${fin.commissionUsd}`,
+          `Phê duyệt lợi nhuận ${target.jobNo} — GP: $${fin.actualGrossProfitUsd}, Commission: $${fin.commissionUsd}, Overhead: $${fin.overheadUsd}, Net: $${fin.netProfitUsd}`,
           target.jobNo,
           'INFO'
         ),
@@ -1852,74 +2026,137 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   );
 
   const recordInvoicePayment = useCallback(
-    (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>) => {
-      setState((prev) => {
-        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
-        const target = prev.invoices.find((i) => i.id === invoiceId);
+    (invoiceId: string, payment: Omit<PaymentRecord, 'id' | 'recordedBy'>, paymentId?: string) => {
+      const snapshot = latestStateRef.current;
+      const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+      const reject = (error: string) => {
+        pushToast({ title: error, tone: 'error' });
+        return { ok: false, error };
+      };
+      if (!snapshot.isAuthenticated || !actor || actor.status !== 'ACTIVE' || !hasPermission(actor.role, 'finance:write')) {
+        return reject(prefs.lang === 'vi' ? 'Bạn không có quyền ghi nhận thanh toán.' : 'You do not have permission to record payments.');
+      }
+      if (cloudAuthActiveRef.current && !cloudHydratedRef.current) {
+        return reject(prefs.lang === 'vi' ? 'Chờ đồng bộ dữ liệu trước khi ghi nhận thanh toán.' : 'Wait for workspace synchronization before recording a payment.');
+      }
+      const target = snapshot.invoices.find((invoice) => invoice.id === invoiceId);
+      if (!target) return reject(prefs.lang === 'vi' ? 'Không tìm thấy hóa đơn.' : 'Invoice not found.');
+      const entry: PaymentRecord = {
+        ...payment, id: paymentId ?? `pay-${crypto.randomUUID()}`, recordedBy: actor.name,
+      };
+      const posting = applyInvoicePayment(target, entry);
+      if (!posting.ok) {
+        const messages = {
+          INVALID_AMOUNT: ['Số tiền phải lớn hơn 0 và có tối đa 2 chữ số thập phân.', 'Enter a positive USD amount with no more than two decimal places.'],
+          OVERPAYMENT: ['Số tiền thanh toán vượt số dư còn lại của hóa đơn.', 'The payment exceeds the remaining invoice balance.'],
+          INVALID_INVOICE: ['Số dư và lịch sử thanh toán không nhất quán. Cần đối soát hóa đơn trước.', 'The invoice balance and payment ledger need reconciliation before posting.'],
+          INVALID_PAYMENT: ['Thông tin thanh toán chưa hợp lệ.', 'The payment details are invalid.'],
+          KEY_CONFLICT: ['Lần thanh toán này đã được ghi nhận với nội dung khác. Kiểm tra lịch sử trước khi thử lại.', 'This payment ID was already used with different details. Check payment history before retrying.'],
+        };
+        return reject(messages[posting.error][prefs.lang === 'vi' ? 0 : 1]);
+      }
+      if (posting.duplicate) return { ok: true, duplicate: true };
+      // These explicit financial actions need their result to reflect the local
+      // commit before the caller closes its modal or accepts another payment.
+      flushSync(() => setState((prev) => {
+        const currentActor = prev.users.find((user) => user.id === actor.id);
+        if (!prev.isAuthenticated || prev.currentUserId !== actor.id || currentActor?.status !== 'ACTIVE'
+          || !hasPermission(currentActor.role, 'finance:write')) return prev;
+        const current = prev.invoices.find((invoice) => invoice.id === invoiceId);
+        if (!current) return prev;
+        const checked = applyInvoicePayment(current, entry);
+        if (!checked.ok || checked.duplicate) return prev;
         return {
           ...prev,
-          invoices: prev.invoices.map((inv) => {
-            if (inv.id !== invoiceId) return inv;
-            const newPaid = roundCurrency(Math.min(inv.amountUsd, inv.paidUsd + payment.amountUsd), 'USD');
-            const status: Invoice['status'] =
-              newPaid >= inv.amountUsd - 0.01 ? 'PAID' : newPaid > 0 ? 'PARTIAL' : inv.status;
-            return {
-              ...inv,
-              paidUsd: newPaid,
-              status,
-              payments: [
-                ...inv.payments,
-                { ...payment, id: `pay-${Date.now().toString(36)}`, recordedBy: actor.name },
-              ],
-            };
-          }),
+          invoices: prev.invoices.map((invoice) => invoice.id === invoiceId ? checked.invoice : invoice),
           auditLogs: appendAudit(
             prev,
             'finance',
             'PAYMENT_RECORDED',
-            `Ghi nhận thanh toán $${payment.amountUsd} cho hóa đơn ${target?.invoiceNo || invoiceId}`,
-            target?.invoiceNo
+            `Ghi nhận thanh toán $${checked.payment.amountUsd} cho hóa đơn ${current.invoiceNo}`,
+            current.invoiceNo
           ),
         };
-      });
-      pushToast({ title: prefs.lang === 'vi' ? 'Đã ghi nhận thanh toán' : 'Payment recorded', tone: 'success' });
+      }));
+      const committedState = latestStateRef.current;
+      const committedActor = committedState.users.find((user) => user.id === actor.id);
+      const committedInvoice = committedState.invoices.find((invoice) => invoice.id === invoiceId);
+      const committed = committedInvoice ? applyInvoicePayment(committedInvoice, entry) : undefined;
+      if (committedState.currentUserId !== actor.id || !committedState.isAuthenticated || committedActor?.status !== 'ACTIVE'
+        || !hasPermission(committedActor.role, 'finance:write') || !committed?.ok || !committed.duplicate) {
+        return reject(prefs.lang === 'vi' ? 'Thanh toán chưa được ghi nhận. Dữ liệu hoặc quyền truy cập đã thay đổi; kiểm tra lại số dư.' : 'The payment was not recorded. Data or access changed; check the current balance.');
+      }
+      pushToast({ title: cloudAuthActiveRef.current
+        ? prefs.lang === 'vi' ? 'Đã ghi nhận thanh toán cục bộ, đang chờ đồng bộ.' : 'Payment recorded locally; synchronization pending.'
+        : prefs.lang === 'vi' ? 'Đã ghi nhận thanh toán' : 'Payment recorded', tone: cloudAuthActiveRef.current ? 'info' : 'success' });
+      return { ok: true, duplicate: false };
     },
     [appendAudit, prefs.lang, pushToast]
   );
 
   const createInvoiceForShipment = useCallback(
     (shipmentId: string, type: 'AR' | 'AP') => {
-      const shipment = state.shipments.find((s) => s.id === shipmentId);
-      if (!shipment) return;
-      const fin = calculateShipmentReconciliation(shipment, state.company.usdToCurrency);
-      const amount = type === 'AR' ? fin.actualSellUsd : fin.actualBuyUsd;
-      const today = new Date();
-      const due = new Date(today.getTime() + 30 * 86400_000);
-      const invoiceNo = `${type}-2026-${String(state.invoices.length + 895).padStart(4, '0')}`;
-      const invoice: Invoice = {
-        id: `inv-${Date.now().toString(36)}`,
-        invoiceNo,
-        type,
-        shipmentId: shipment.id,
-        shipmentJobNo: shipment.jobNo,
-        counterpartyName: type === 'AR' ? shipment.customerName : shipment.carrierName,
-        currency: 'USD',
-        amountOriginal: amount,
-        amountUsd: amount,
-        paidUsd: 0,
-        issueDate: today.toISOString().slice(0, 10),
-        dueDate: due.toISOString().slice(0, 10),
-        status: 'ISSUED',
-        payments: [],
+      const snapshot = latestStateRef.current;
+      const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+      const reject = (error: string) => {
+        pushToast({ title: error, tone: 'error' });
+        return { error };
       };
-      setState((prev) => ({
-        ...prev,
-        invoices: [invoice, ...prev.invoices],
-        auditLogs: appendAudit(prev, 'finance', 'INVOICE_ISSUED', `Phát hành hóa đơn ${invoiceNo} ($${amount}) cho ${shipment.jobNo}`, invoiceNo),
+      if (!snapshot.isAuthenticated || !actor || actor.status !== 'ACTIVE' || !hasPermission(actor.role, 'finance:write')) {
+        return reject(prefs.lang === 'vi' ? 'Bạn không có quyền phát hành hóa đơn.' : 'You do not have permission to issue invoices.');
+      }
+      if (cloudAuthActiveRef.current && !cloudHydratedRef.current) {
+        return reject(prefs.lang === 'vi' ? 'Chờ đồng bộ dữ liệu trước khi phát hành hóa đơn.' : 'Wait for workspace synchronization before issuing an invoice.');
+      }
+      const shipment = snapshot.shipments.find((item) => item.id === shipmentId);
+      if (!shipment) return reject(prefs.lang === 'vi' ? 'Không tìm thấy lô hàng.' : 'Shipment not found.');
+      let result: ReturnType<typeof buildInvoiceFromShipment>;
+      try {
+        result = buildInvoiceFromShipment(shipment, type, snapshot.invoices, snapshot.company.usdToCurrency);
+      } catch (cause) {
+        return reject(prefs.lang === 'vi'
+          ? 'Chưa thể phát hành hóa đơn. Kiểm tra số tiền và tỷ giá của lô hàng; số tiền phải lớn hơn 0.'
+          : cause instanceof Error ? cause.message : 'Unable to issue the invoice.');
+      }
+      const { invoice, duplicate } = result;
+      const hasArchivedInvoice = () => [...cloudConfirmedRef.current.values()].some((row) =>
+        row.kind === 'invoice' && row.deleted && (row.entityId === invoice.id
+          || (row.storage.payload.shipmentId === shipmentId && row.storage.payload.type === type)));
+      if (!duplicate && hasArchivedInvoice()) {
+        return reject(prefs.lang === 'vi' ? 'Hóa đơn cho lô hàng này đã được lưu trữ. Kiểm tra lịch sử; không phát hành lại toàn bộ số tiền.' : 'An invoice for this shipment is archived. Review its history before reissuing the full amount.');
+      }
+      if (duplicate) {
+        pushToast({ title: prefs.lang === 'vi' ? `Đã có hóa đơn ${invoice.invoiceNo} cho lô hàng này.` : `Invoice ${invoice.invoiceNo} already exists for this shipment.`, tone: 'warning' });
+        return result;
+      }
+      flushSync(() => setState((prev) => {
+        const currentActor = prev.users.find((user) => user.id === actor.id);
+        if (!prev.isAuthenticated || prev.currentUserId !== actor.id || currentActor?.status !== 'ACTIVE'
+          || !hasPermission(currentActor.role, 'finance:write')
+          || hasArchivedInvoice() || prev.invoices.some((existing) => existing.id === invoice.id || (existing.shipmentId === shipmentId && existing.type === type))) return prev;
+        return {
+          ...prev,
+          invoices: [invoice, ...prev.invoices],
+          auditLogs: appendAudit(prev, 'finance', 'INVOICE_ISSUED', `Phát hành hóa đơn ${invoice.invoiceNo} ($${invoice.amountUsd}) cho ${shipment.jobNo}`, invoice.invoiceNo),
+        };
       }));
-      pushToast({ title: prefs.lang === 'vi' ? `Đã phát hành ${invoiceNo}` : `Issued ${invoiceNo}`, tone: 'success' });
+      const committedState = latestStateRef.current;
+      const committedActor = committedState.users.find((user) => user.id === actor.id);
+      const committed = committedState.invoices.find((existing) => existing.shipmentId === shipmentId && existing.type === type);
+      if (committedState.currentUserId !== actor.id || !committedState.isAuthenticated || committedActor?.status !== 'ACTIVE'
+        || !hasPermission(committedActor.role, 'finance:write') || !committed) {
+        return reject(prefs.lang === 'vi' ? 'Hóa đơn chưa được phát hành. Dữ liệu hoặc quyền truy cập đã thay đổi.' : 'The invoice was not issued because data or access changed.');
+      }
+      if (committed !== invoice) {
+        pushToast({ title: prefs.lang === 'vi' ? `Đã có hóa đơn ${committed.invoiceNo} cho lô hàng này.` : `Invoice ${committed.invoiceNo} already exists for this shipment.`, tone: 'warning' });
+        return { invoice: committed, duplicate: true };
+      }
+      pushToast({ title: cloudAuthActiveRef.current
+        ? prefs.lang === 'vi' ? `Đã tạo ${invoice.invoiceNo} cục bộ, đang chờ đồng bộ.` : `Invoice ${invoice.invoiceNo} created locally; synchronization pending.`
+        : prefs.lang === 'vi' ? `Đã phát hành ${invoice.invoiceNo}` : `Issued ${invoice.invoiceNo}`, tone: cloudAuthActiveRef.current ? 'info' : 'success' });
+      return result;
     },
-    [appendAudit, prefs.lang, pushToast, state.company.usdToCurrency, state.invoices.length, state.shipments]
+    [appendAudit, prefs.lang, pushToast]
   );
 
   const updateKpiTarget = useCallback((target: KpiTarget) => {
@@ -1989,9 +2226,17 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       const attachments = options?.attachments || [];
       if (!clean && attachments.length === 0) return;
 
+      if (attachments.length > MAX_CHAT_ATTACHMENTS || attachments.some((attachment) =>
+        attachment.uploadStatus !== 'UPLOADED' || !hasPrivateFileReceipt(attachment))) {
+        pushToast({ title: prefs.lang === 'vi'
+          ? 'Chỉ gửi tối đa 4 tệp đã được máy chủ xác nhận. Hãy tải tệp hoặc thử lại trước khi gửi.'
+          : 'Send up to 4 server-confirmed files. Upload or retry the attachments first.', tone: 'error' });
+        return;
+      }
+
       // Client-side attachment security check
       for (const att of attachments) {
-        const check = validateAttachmentUpload(att.fileName, att.mimeType, att.fileSizeKb * 1024);
+        const check = validateAttachmentUpload(att.fileName, att.mimeType, att.sizeBytes!);
         if (!check.valid) {
           pushToast({
             title: prefs.lang === 'vi' ? 'Tệp đính kèm không hợp lệ' : 'Invalid attachment',
@@ -2011,8 +2256,18 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
       setState((prev) => {
         const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
-        const thread = (prev.chatThreads || []).find((t) => t.id === channel);
-        if (thread && !canUserAccessThread(actor, thread)) {
+        let threads = prev.chatThreads || [];
+        let thread = threads.find((item) => item.id === channel);
+        if (!thread && cloudAuthActiveRef.current && channel.startsWith('dm:')) {
+          const participantIds = Array.from(new Set(channel.slice(3).split(':')));
+          if (participantIds.length === 2 && participantIds.includes(actor.id)
+            && participantIds.every((id) => prev.users.some((user) => user.id === id && user.status === 'ACTIVE'))) {
+            thread = { id: channel, type: 'DM', channelKind: 'DM', name: 'Direct message', visibility: 'PRIVATE',
+              participantIds, adminIds: [], createdBy: actor.id, createdAt: now, companyId: 'sunrise-vn' };
+            threads = [...threads, thread];
+          }
+        }
+        if ((cloudAuthActiveRef.current && !thread) || (thread && !canUserAccessThread(actor, thread))) {
           accessDenied = true;
           return prev;
         }
@@ -2042,12 +2297,12 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
             : undefined,
           mentions,
           important: Boolean(options?.important),
-          deliveryStatus: tokenRef.current?.includes('.') ? 'SENDING' : 'SENT',
+          deliveryStatus: cloudAuthActiveRef.current || tokenRef.current?.includes('.') ? 'SENDING' : 'SENT',
           readBy: { [actor.id]: now },
           linkedRef: options?.linkedRef,
           attachments:
             attachments.length > 0
-              ? attachments.map((a) => ({ ...a, uploadStatus: 'UPLOADED' as const }))
+              ? stripPrivateFileBytes(attachments)
               : undefined,
         };
         optimisticMsg = msg;
@@ -2073,6 +2328,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
 
         return {
           ...prev,
+          chatThreads: threads,
           chatMessages: [...prev.chatMessages, msg],
           chatReadAt: { ...(prev.chatReadAt || {}), [channel]: now },
           notifications: nextNotifications,
@@ -2091,7 +2347,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       const sentLocalMsg: ChatMessage = optimisticMsg;
 
       // Broadcast across local tabs immediately
-      if (typeof BroadcastChannel !== 'undefined') {
+      if (!cloudAuthActiveRef.current && typeof BroadcastChannel !== 'undefined') {
         try {
           const bc = new BroadcastChannel('sunrise_os_local_chat');
           bc.postMessage({ type: 'CHAT_MESSAGE', message: sentLocalMsg });
@@ -2128,7 +2384,10 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                   category: a.category,
                   accessLevel: a.accessLevel,
                   previewSnippet: a.previewSnippet,
-                  localDataBase64: a.localDataBase64,
+                  fileId: a.fileId,
+                  sizeBytes: a.sizeBytes,
+                  checksumSha256: a.checksumSha256,
+                  uploadedAt: a.uploadedAt,
                 })),
               }),
             });
@@ -2188,6 +2447,10 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       }));
 
       const authToken = tokenRef.current;
+      if (cloudAuthActiveRef.current) {
+        setCloudSyncRetry((value) => value + 1);
+        return;
+      }
       if (!authToken || !authToken.includes('.')) {
         setState((prev) => ({
           ...prev,
@@ -2550,7 +2813,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
                   deletedAt: new Date().toISOString(),
                   deletedBy: actor?.name || 'System',
                   text: '[Tin nhắn đã được thu hồi theo chính sách / Message deleted by policy]',
-                  attachments: undefined,
+                  attachments: m.attachments,
                 }
               : m
           ),
@@ -2678,56 +2941,81 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     [appendAudit, prefs.lang, pushToast]
   );
 
-  const downloadPrivateAttachment = useCallback(
-    async (
-      attachment: ChatAttachment
-    ): Promise<{ ok: boolean; blobUrl?: string; previewText?: string; error?: string }> => {
-      if (!canUserAccessAttachment(currentUser, attachment)) {
-        return {
-          ok: false,
-          error:
-            prefs.lang === 'vi'
-              ? 'RBAC từ chối quyền tải/xem tệp chứng từ mật này.'
-              : 'RBAC policy denies access to this confidential attachment.',
-        };
+  const requirePrivateFileCloudSession = useCallback((documentId?: string) => {
+    const snapshot = latestStateRef.current;
+    const actor = snapshot.users.find((user) => user.id === snapshot.currentUserId);
+    if (!cloudAuthActiveRef.current || !snapshot.isAuthenticated || !cloudHydratedRef.current || actor?.status !== 'ACTIVE') {
+      throw new PrivateFileError('CLOUD_NOT_READY', 'Waiting for the authorized workspace snapshot.');
+    }
+    const session = capturePrivateFileSession(actor.id);
+    const generation = cloudGenerationRef.current;
+    const stored = documentId ? cloudConfirmedRef.current.get(`document::${documentId}`) : undefined;
+    if (documentId && (!stored || stored.deleted)) throw new PrivateFileError('CLOUD_NOT_READY', 'The document is not confirmed by the server.');
+    return { actor, user: session.user, stored, assertCurrent() {
+      session.assertCurrent();
+      if (generation !== cloudGenerationRef.current || !cloudAuthActiveRef.current
+        || !latestStateRef.current.isAuthenticated || latestStateRef.current.currentUserId !== actor.id) {
+        throw new PrivateFileError('AUTH_SESSION_CHANGED', 'Your session or access scope changed.');
       }
-      const authToken = tokenRef.current;
-      if (authToken && authToken.includes('.')) {
-        try {
-          const res = await fetch(`/api/connect/attachments/${encodeURIComponent(attachment.id)}`, {
-            headers: { Authorization: `Bearer ${authToken}` },
-          });
-          if (res.ok) {
-            const blob = await res.blob();
-            const blobUrl = URL.createObjectURL(blob);
-            return {
-              ok: true,
-              blobUrl,
-              previewText: attachment.previewSnippet,
-            };
-          }
-          if (res.status === 403) {
-            const err = await res.json().catch(() => ({}));
-            return { ok: false, error: err.error || 'Forbidden' };
-          }
-        } catch {
-          // Fall back to local memory preview if available
-        }
+    } };
+  }, []);
+
+  const uploadChatAttachment = useCallback(async (
+    threadId: string, attachmentId: string, file: File, classification: AttachmentClassification,
+    operationId: string, signal?: AbortSignal,
+  ): Promise<ChatAttachment> => {
+    const session = requirePrivateFileCloudSession();
+    // A new DM must first acquire its server-confirmed thread envelope. The file stays
+    // in the composer while normal scoped synchronization creates this conversation.
+    if (!(latestStateRef.current.chatThreads || []).some((thread) => thread.id === threadId) && threadId.startsWith('dm:')) {
+      const participantIds = Array.from(new Set(threadId.slice(3).split(':')));
+      if (participantIds.length === 2 && participantIds.includes(session.actor.id)
+        && participantIds.every((id) => latestStateRef.current.users.some((user) => user.id === id && user.status === 'ACTIVE'))) {
+        setState((previous) => ({ ...previous, chatThreads: (previous.chatThreads || []).some((thread) => thread.id === threadId)
+          ? previous.chatThreads : [...(previous.chatThreads || []), { id: threadId, type: 'DM', channelKind: 'DM', name: 'Direct message',
+            visibility: 'PRIVATE', participantIds, adminIds: [], createdBy: session.actor.id,
+            createdAt: new Date().toISOString(), companyId: 'sunrise-vn' }] }));
+        throw new PrivateFileError('THREAD_NOT_READY', 'Waiting for this conversation to synchronize.');
       }
-      if (attachment.localDataBase64) {
-        const byteString = atob(attachment.localDataBase64);
-        const bytes = new Uint8Array(byteString.length);
-        for (let i = 0; i < byteString.length; i++) bytes[i] = byteString.charCodeAt(i);
-        const blob = new Blob([bytes], { type: attachment.mimeType || 'application/octet-stream' });
-        return { ok: true, blobUrl: URL.createObjectURL(blob), previewText: attachment.previewSnippet };
-      }
-      return {
-        ok: true,
-        previewText: attachment.previewSnippet || attachment.fileName,
-      };
-    },
-    [currentUser, prefs.lang]
-  );
+    }
+    const endSync = beginSync();
+    try {
+      const result = await privateFilesApi.uploadChat(file, { ...classification, operationId, threadId, attachmentId }, { expectedUser: session.user, signal });
+      session.assertCurrent();
+      return result.attachment;
+    } finally { endSync(); }
+  }, [requirePrivateFileCloudSession, beginSync]);
+
+  const downloadPrivateAttachment = useCallback(async (
+    attachment: ChatAttachment, context: AttachmentContext, signal?: AbortSignal,
+  ): Promise<FileDownloadResult> => {
+    try {
+      const session = requirePrivateFileCloudSession();
+      // This path runs only after an explicit user download/recovery click. The server
+      // imports canonical legacy bytes before replacing metadata; local cache bytes are never sent.
+      const original = hasPrivateFileReceipt(attachment) ? attachment
+        : (await privateFilesApi.importLegacyChat(context, attachment.id, { expectedUser: session.user, signal })).attachment;
+      session.assertCurrent();
+      const blob = await privateFilesApi.downloadChat(original, context, { expectedUser: session.user, signal });
+      session.assertCurrent();
+      return { ok: true, blobUrl: URL.createObjectURL(blob) };
+    } catch (error) { return { ok: false, error: privateFileErrorMessage(error, prefs.lang) }; }
+  }, [requirePrivateFileCloudSession, prefs.lang]);
+
+  const saveAttachmentToVault = useCallback(async (
+    attachment: ChatAttachment, context: AttachmentContext, document: DocumentUploadInput,
+    notes: string, operationId: string, signal?: AbortSignal,
+  ): Promise<DocumentRecord> => {
+    const session = requirePrivateFileCloudSession();
+    if (!hasPrivateFileReceipt(attachment)) throw new PrivateFileError('FILE_UNAVAILABLE', 'The original file is unavailable.');
+    const endSync = beginSync();
+    try {
+      const result = await privateFilesApi.copyToVault({ ...context, attachmentId: attachment.id, document,
+        notes, operationId, confirmShare: true }, { expectedUser: session.user, signal });
+      session.assertCurrent();
+      return result.document;
+    } finally { endSync(); }
+  }, [requirePrivateFileCloudSession, beginSync]);
 
   const purgeConnectRetention = useCallback(
     async (retentionDays: number): Promise<number> => {
@@ -2822,76 +3110,76 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
     }));
   }, []);
 
-  const uploadDocument = useCallback(
-    (
-      doc: Omit<DocumentRecord, 'id' | 'createdAt' | 'currentVersion' | 'versions'>,
-      fileSizeKb: number,
-      notes: string
-    ) => {
-      const hash = `${Date.now().toString(16)}a91f...${Math.random().toString(16).slice(2, 6)}`;
-      setState((prev) => {
-        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
-        const created: DocumentRecord = {
-          ...doc,
-          id: `doc-${Date.now().toString(36)}`,
-          createdAt: new Date().toISOString().slice(0, 10),
-          currentVersion: 1,
-          versions: [
-            {
-              version: 1,
-              uploadedAt: new Date().toISOString(),
-              uploadedBy: actor.name,
-              fileSizeKb: Math.max(1, Math.round(fileSizeKb)),
-              checksumSha256: hash,
-              notes: notes || 'Initial upload',
-            },
-          ],
-        };
-        return {
-          ...prev,
-          documents: [created, ...prev.documents],
-          auditLogs: appendAudit(prev, 'documents', 'DOCUMENT_UPLOADED', `Tải lên chứng từ ${doc.name} (${doc.linkedRef})`, doc.linkedRef),
-        };
-      });
-      pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu chứng từ an toàn' : 'Document uploaded', tone: 'success' });
-    },
-    [appendAudit, prefs.lang, pushToast]
-  );
+  // File commands commit on the server; only scoped Firestore snapshots add or update documents.
+  const uploadDocument = useCallback(async (
+    document: DocumentUploadInput, file: File, notes: string, operationId: string, signal?: AbortSignal,
+  ): Promise<DocumentRecord> => {
+    const session = requirePrivateFileCloudSession();
+    const endSync = beginSync();
+    try {
+      const result = await privateFilesApi.uploadDocument(file, { operationId, document, notes }, { expectedUser: session.user, signal });
+      session.assertCurrent();
+      return result.document;
+    } finally { endSync(); }
+  }, [requirePrivateFileCloudSession, beginSync]);
 
-  const addDocumentVersion = useCallback(
-    (docId: string, fileSizeKb: number, notes: string) => {
-      setState((prev) => {
-        const actor = prev.users.find((u) => u.id === prev.currentUserId) || prev.users[0];
-        return {
-          ...prev,
-          documents: prev.documents.map((d) => {
-            if (d.id !== docId) return d;
-            const nextV = d.currentVersion + 1;
-            return {
-              ...d,
-              currentVersion: nextV,
-              versions: [
-                ...d.versions,
-                {
-                  version: nextV,
-                  uploadedAt: new Date().toISOString(),
-                  uploadedBy: actor.name,
-                  fileSizeKb: Math.max(1, Math.round(fileSizeKb)),
-                  checksumSha256: `${Date.now().toString(16)}e42c...${Math.random().toString(16).slice(2, 6)}`,
-                  notes,
-                },
-              ],
-            };
-          }),
-        };
-      });
-      pushToast({ title: prefs.lang === 'vi' ? 'Đã thêm phiên bản chứng từ' : 'New document version added', tone: 'success' });
-    },
-    [prefs.lang, pushToast]
-  );
+  const versionAttemptsRef = useRef(new Map<string, { documentId: string; revision: number; fileKey: string; notes: string; uid: string }>());
+  useEffect(() => { versionAttemptsRef.current.clear(); }, [state.currentUserId, state.isAuthenticated, cloudScopeKey]);
+  const addDocumentVersion = useCallback(async (
+    documentId: string, file: File, notes: string, operationId: string, signal?: AbortSignal,
+  ): Promise<DocumentRecord> => {
+    const session = requirePrivateFileCloudSession(documentId);
+    const currentDocument = latestStateRef.current.documents.find((document) => document.id === documentId);
+    if (!currentDocument || serializeWorkspaceItem('document', currentDocument) !== session.stored!.payload) {
+      throw new PrivateFileError('LOCAL_CHANGES_PENDING', 'Wait for pending document changes to synchronize before uploading a version.');
+    }
+    const fileKey = JSON.stringify([file.name, file.size, file.type, file.lastModified]);
+    const previous = versionAttemptsRef.current.get(operationId);
+    if (previous && (previous.documentId !== documentId || previous.fileKey !== fileKey || previous.notes !== notes || previous.uid !== session.actor.id)) {
+      throw new PrivateFileError('INVALID_OPERATION', 'This upload request has changed. Choose the file again.');
+    }
+    const attempt = previous || { documentId, revision: session.stored!.storage.revision, fileKey, notes, uid: session.actor.id };
+    versionAttemptsRef.current.set(operationId, attempt);
+    const endSync = beginSync();
+    try {
+      const result = await privateFilesApi.uploadVersion(file, { operationId, documentId, expectedRevision: attempt.revision, notes }, { expectedUser: session.user, signal });
+      session.assertCurrent();
+      versionAttemptsRef.current.delete(operationId);
+      return result.document;
+    } catch (error) {
+      // A definite conflict permits a reviewed new attempt. Unknown network outcomes retain the original revision.
+      if (error instanceof PrivateFileError && error.status === 409) versionAttemptsRef.current.delete(operationId);
+      throw error;
+    } finally { endSync(); }
+  }, [requirePrivateFileCloudSession, beginSync]);
+
+  const downloadDocumentVersion = useCallback(async (document: DocumentRecord, version: number, signal?: AbortSignal): Promise<FileDownloadResult> => {
+    try {
+      const session = requirePrivateFileCloudSession(document.id);
+      const blob = await privateFilesApi.downloadDocument(document, version, { expectedUser: session.user, signal });
+      session.assertCurrent();
+      return { ok: true, blobUrl: URL.createObjectURL(blob) };
+    } catch (error) { return { ok: false, error: privateFileErrorMessage(error, prefs.lang) }; }
+  }, [requirePrivateFileCloudSession, prefs.lang]);
+
+  // These legacy directory helpers only manage an offline workspace. Cloud
+  // identities and permissions must be committed through the authenticated
+  // account-management flow; changing this projection cannot revoke access.
+  const rejectLocalCloudAccountMutation = useCallback(() => {
+    if (!cloudAuthActiveRef.current) return false;
+    pushToast({
+      title: prefs.lang === 'vi' ? 'Tài khoản chưa được thay đổi' : 'Account unchanged',
+      description: prefs.lang === 'vi'
+        ? 'Dùng phần quản lý tài khoản Cloud để mời nhân sự, sửa hồ sơ, đổi quyền hoặc tạm khóa truy cập. Danh bạ đồng bộ không sửa tài khoản Firebase.'
+        : 'Use Cloud account management to invite staff, edit profiles, change roles or suspend access. Editing the synchronized directory cannot change a Firebase account.',
+      tone: 'warning',
+    });
+    return true;
+  }, [prefs.lang, pushToast]);
 
   const updateUserRole = useCallback(
     (userId: string, role: RoleId) => {
+      if (rejectLocalCloudAccountMutation()) return;
       if (!can('admin:manage')) return;
       setState((prev) => {
         const target = prev.users.find((u) => u.id === userId);
@@ -2902,7 +3190,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
               return {
                 ...u,
                 role,
-                ...(role !== 'sales_executive' ? { managerId: undefined } : {}),
+                ...(!['sales_executive', 'sales_manager'].includes(role) ? { managerId: undefined } : {}),
               };
             }
             // Clear dangling pointer if a sales_manager moves to another role
@@ -2923,8 +3211,15 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       });
       pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật vai trò RBAC' : 'RBAC role updated', tone: 'success' });
     },
-    [appendAudit, can, prefs.lang, pushToast]
+    [appendAudit, can, prefs.lang, pushToast, rejectLocalCloudAccountMutation]
   );
+
+  const [pendingManagerAssignmentIds, setPendingManagerAssignmentIds] = useState<string[]>([]);
+  const pendingManagerAssignmentsRef = useRef(new Map<string, { uid: string; generation: number; user: unknown }>());
+  useEffect(() => {
+    pendingManagerAssignmentsRef.current.clear();
+    setPendingManagerAssignmentIds([]);
+  }, [state.currentUserId, state.isAuthenticated, cloudAuthActive, cloudScopeKey, cloudReadRetry]);
 
   const updateUserManager = useCallback(
     (userId: string, managerId?: string) => {
@@ -2942,12 +3237,69 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       }
       const target = snap.users.find((u) => u.id === userId);
       if (!target) return;
+      if (!['sales_executive', 'sales_manager'].includes(target.role)) return;
       const cleanManagerId = managerId?.trim() || undefined;
       const validManager = cleanManagerId
-        ? snap.users.find((u) => u.id === cleanManagerId && u.role === 'sales_manager' && u.id !== userId)
+        ? snap.users.find((u) => u.id === cleanManagerId && u.status === 'ACTIVE' && isValidManagerRole(target.role, u.role) && u.id !== userId)
         : undefined;
+      if (cleanManagerId && !validManager) {
+        pushToast({ title: prefs.lang === 'vi' ? 'Người quản lý không hợp lệ hoặc đã bị khóa' : 'Manager is invalid or suspended', tone: 'error' });
+        return;
+      }
       const finalManagerId = validManager ? validManager.id : undefined;
-      const prevManagerId = target.managerId;
+
+      if (cloudAuthActiveRef.current) {
+        if (!snap.isAuthenticated || !cloudHydratedRef.current || actor.status !== 'ACTIVE') {
+          pushToast({ title: prefs.lang === 'vi' ? 'Hãy chờ danh bạ Cloud đồng bộ trước khi phân team.' : 'Wait for the authorized Cloud directory before assigning a team.', tone: 'warning' });
+          return;
+        }
+        let session: ReturnType<typeof captureCrmSession>;
+        try { session = captureCrmSession(actor.id); }
+        catch {
+          pushToast({ title: prefs.lang === 'vi' ? 'Phiên đăng nhập đã đổi. Vui lòng đăng nhập lại.' : 'Your session changed. Please sign in again.', tone: 'warning' });
+          return;
+        }
+        const generation = cloudGenerationRef.current;
+        const previousRequest = pendingManagerAssignmentsRef.current.get(userId);
+        if (previousRequest?.uid === actor.id && previousRequest.generation === generation && previousRequest.user === session.user) return;
+        const request = { uid: actor.id, generation, user: session.user };
+        pendingManagerAssignmentsRef.current.set(userId, request);
+        setPendingManagerAssignmentIds([...pendingManagerAssignmentsRef.current.keys()]);
+        const isCurrent = () => {
+          try { session.assertCurrent(); } catch { return false; }
+          const current = latestStateRef.current;
+          const currentActor = current.users.find((user) => user.id === current.currentUserId);
+          return generation === cloudGenerationRef.current && cloudAuthActiveRef.current
+            && current.isAuthenticated && current.currentUserId === actor.id
+            && currentActor?.status === 'ACTIVE' && canAssignManager(currentActor);
+        };
+        const endSync = beginSync();
+        void (async () => {
+          try {
+            await assignUserManagerInCloud({ targetUid: userId, managerId: finalManagerId });
+            if (!isCurrent()) return;
+            // The acknowledged directory listener is the only cloud projection
+            // writer. In particular, a delayed/rejected command changes no users.
+            setState((previous) => !isCurrent() || !previous.isAuthenticated || previous.currentUserId !== actor.id ? previous : {
+              ...previous,
+              auditLogs: appendAudit(previous, 'admin', 'TEAM_MANAGER_ASSIGNED',
+                `Cloud xác nhận phân bổ ${target.name} → Sale Manager: ${validManager?.name || 'Chưa phân team'}`, userId, 'INFO'),
+            });
+            pushToast({ title: prefs.lang === 'vi' ? 'Cloud đã lưu phân bổ team.' : 'Cloud saved the team assignment.',
+              description: prefs.lang === 'vi' ? 'Danh bạ cập nhật theo đồng bộ.' : 'The directory updates through synchronization.', tone: 'success' });
+          } catch (error) {
+            if (isCurrent()) pushToast({ title: prefs.lang === 'vi' ? 'Cloud chưa lưu phân bổ team. Danh bạ chưa bị thay đổi.' : 'Cloud did not save the team assignment. The directory is unchanged.',
+              description: error instanceof Error ? error.message : undefined, tone: 'error' });
+          } finally {
+            if (pendingManagerAssignmentsRef.current.get(userId) === request) {
+              pendingManagerAssignmentsRef.current.delete(userId);
+              setPendingManagerAssignmentIds([...pendingManagerAssignmentsRef.current.keys()]);
+            }
+            endSync();
+          }
+        })();
+        return;
+      }
 
       setState((prev) => ({
         ...prev,
@@ -2964,25 +3316,6 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         ),
       }));
 
-      if (cloudAuthActiveRef.current) {
-        void assignUserManagerInCloud({ targetUid: userId, managerId: finalManagerId }).catch((err) => {
-          setState((prev) => ({
-            ...prev,
-            users: prev.users.map((u) =>
-              u.id === userId ? { ...u, managerId: prevManagerId } : u
-            ),
-          }));
-          pushToast({
-            title:
-              prefs.lang === 'vi'
-                ? 'Lưu phân bổ team lên Cloud thất bại — đã hoàn tác'
-                : 'Failed to save manager assignment to Cloud — reverted',
-            description: err instanceof Error ? err.message : undefined,
-            tone: 'error',
-          });
-        });
-      }
-
       pushToast({
         title:
           prefs.lang === 'vi'
@@ -2995,11 +3328,12 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         tone: 'success',
       });
     },
-    [appendAudit, prefs.lang, pushToast]
+    [appendAudit, beginSync, prefs.lang, pushToast]
   );
 
   const updateUserProfile = useCallback(
     (userId: string, patch: { name?: string; title?: string; departmentId?: string; phone?: string }) => {
+      if (rejectLocalCloudAccountMutation()) return;
       if (!can('admin:manage')) return;
       setState((prev) => {
         const target = prev.users.find((u) => u.id === userId);
@@ -3028,11 +3362,12 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       });
       pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu tên & chức vụ nhân sự' : 'User title & profile saved', tone: 'success' });
     },
-    [appendAudit, can, prefs.lang, pushToast]
+    [appendAudit, can, prefs.lang, pushToast, rejectLocalCloudAccountMutation]
   );
 
   const addLocalStaffMember = useCallback(
     (input: { name: string; email: string; title: string; departmentId: string; role: RoleId; managerId?: string; phone?: string }) => {
+      if (rejectLocalCloudAccountMutation()) return;
       if (!can('admin:manage')) return;
       const cleanName = input.name.trim();
       const cleanEmail = input.email.trim().toLowerCase();
@@ -3048,7 +3383,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
           email: cleanEmail,
           title: input.title.trim() || 'Nhân viên',
           departmentId: input.departmentId || prev.departments[0]?.id || 'dept-sales',
-          ...(input.role === 'sales_executive' && input.managerId ? { managerId: input.managerId } : {}),
+          ...(['sales_executive', 'sales_manager'].includes(input.role) && input.managerId ? { managerId: input.managerId } : {}),
           role: input.role,
           phone: input.phone?.trim() || '',
           status: 'ACTIVE',
@@ -3074,11 +3409,12 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         tone: 'success',
       });
     },
-    [appendAudit, can, prefs.lang, pushToast]
+    [appendAudit, can, prefs.lang, pushToast, rejectLocalCloudAccountMutation]
   );
 
   const removeLocalStaffMember = useCallback(
     (userId: string) => {
+      if (rejectLocalCloudAccountMutation()) return;
       if (!can('admin:manage')) return;
       let removedName = '';
       let blockedReason: 'self' | 'last' | null = null;
@@ -3129,10 +3465,11 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         });
       }
     },
-    [appendAudit, can, prefs.lang, pushToast]
+    [appendAudit, can, prefs.lang, pushToast, rejectLocalCloudAccountMutation]
   );
 
   const purgeDemoTestUsers = useCallback(() => {
+    if (rejectLocalCloudAccountMutation()) return 0;
     if (!can('admin:manage')) return 0;
     let removedCount = 0;
     setState((prev) => {
@@ -3169,10 +3506,20 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       });
     }
     return removedCount;
-  }, [appendAudit, can, prefs.lang, pushToast]);
+  }, [appendAudit, can, prefs.lang, pushToast, rejectLocalCloudAccountMutation]);
+
+  const rejectLocalCloudDepartmentMutation = useCallback(() => {
+    if (!cloudAuthActiveRef.current) return false;
+    pushToast({ title: prefs.lang === 'vi' ? 'Danh mục phòng ban chưa thay đổi' : 'Department catalog unchanged',
+      description: prefs.lang === 'vi'
+        ? 'Danh mục phòng ban hiện chưa có luồng lưu dùng chung. Giữ các mã phòng ban đã cấu hình; cần đối soát và triển khai danh mục chung trước khi thêm hoặc sửa.'
+        : 'Shared department editing is not available yet. Keep the configured department IDs until the shared catalog has been reviewed and deployed.', tone: 'warning' });
+    return true;
+  }, [prefs.lang, pushToast]);
 
   const updateDepartment = useCallback(
     (deptId: string, patch: { name?: string; code?: string; monthlyTargetUsd?: number }) => {
+      if (rejectLocalCloudDepartmentMutation()) return;
       if (!can('admin:manage')) return;
       setState((prev) => {
         const target = prev.departments.find((d) => d.id === deptId);
@@ -3205,11 +3552,12 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       });
       pushToast({ title: prefs.lang === 'vi' ? 'Đã cập nhật phòng ban' : 'Department updated', tone: 'success' });
     },
-    [appendAudit, can, prefs.lang, pushToast]
+    [appendAudit, can, prefs.lang, pushToast, rejectLocalCloudDepartmentMutation]
   );
 
   const addDepartment = useCallback(
     (dept: { code: string; name: string; monthlyTargetUsd?: number }) => {
+      if (rejectLocalCloudDepartmentMutation()) return;
       if (!can('admin:manage')) return;
       const cleanName = dept.name.trim();
       const cleanCode = dept.code.trim().toUpperCase().replace(/[^A-Z0-9_\-]/g, '');
@@ -3232,43 +3580,72 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
       }));
       pushToast({ title: prefs.lang === 'vi' ? `Đã thêm phòng ban ${cleanName}` : `Added department ${cleanName}`, tone: 'success' });
     },
-    [appendAudit, can, prefs.lang, pushToast]
+    [appendAudit, can, prefs.lang, pushToast, rejectLocalCloudDepartmentMutation]
   );
 
   const updateCompanySettings = useCallback(
-    (partial: Partial<BusinessOsState['company']>) => {
-      if (!can('admin:manage')) return;
-      setState((prev) => {
-        const nextCompany = { ...prev.company, ...partial };
-        if (cloudAuthActiveRef.current) {
-          void saveCompanySettingsToCloud({
-            companyName: nextCompany.companyName,
-            minMarginApprovalPct: nextCompany.minMarginApprovalPct,
-            maxDiscountNoApprovalPct: nextCompany.maxDiscountNoApprovalPct,
-            enforceMakerCheckerProfit: nextCompany.enforceMakerCheckerProfit,
-            usdToVnd: nextCompany.usdToCurrency.VND,
-            usdToEur: nextCompany.usdToCurrency.EUR,
-            usdToCny: nextCompany.usdToCurrency.CNY,
-            usdToSgd: nextCompany.usdToCurrency.SGD,
-            usdToJpy: nextCompany.usdToCurrency.JPY,
-            updatedBy: prev.currentUserId,
-          }).catch((err) => console.error('Failed to persist company settings to Firestore:', err));
-        }
-        return {
-          ...prev,
-          company: nextCompany,
-          auditLogs: appendAudit(prev, 'admin', 'SETTINGS_UPDATED', 'Cập nhật cấu hình công ty & tỷ giá hệ thống', 'COMPANY', 'WARNING'),
-        };
-      });
-      pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu cấu hình hệ thống' : 'System settings saved', tone: 'success' });
+    async (partial: CompanySettingsUpdate): Promise<boolean> => {
+      if (!can('admin:manage')) return false;
+      const snapshot = latestStateRef.current;
+      const uid = snapshot.currentUserId;
+      const cloud = cloudAuthActiveRef.current;
+      if (cloud && (confirmedCompanyRef.current === undefined || !snapshot.isAuthenticated)) {
+        pushToast({ title: prefs.lang === 'vi' ? 'Chờ cấu hình công ty được xác nhận' : 'Wait for confirmed company settings', tone: 'warning' });
+        return false;
+      }
+      if (companySavesRef.current.has(uid)) return false;
+      const usdToCurrency = { ...snapshot.company.usdToCurrency, ...partial.usdToCurrency, USD: 1 };
+      const nextCompany = { ...snapshot.company, ...partial, usdToCurrency,
+        exchangeRatesToUsd: Object.fromEntries(Object.entries(usdToCurrency).map(([currency, value]) => [currency, 1 / value])) as Record<CurrencyCode, number> };
+      const payload: CloudCompanySettingsPatch = { updatedBy: uid };
+      const initialize = cloud && confirmedCompanyRef.current === null;
+      for (const field of ['companyName', 'minMarginApprovalPct', 'maxDiscountNoApprovalPct', 'enforceMakerCheckerProfit'] as const) {
+        if (initialize || Object.hasOwn(partial, field)) Object.assign(payload, { [field]: nextCompany[field] });
+      }
+      for (const currency of Object.keys(COMPANY_FX_FIELDS) as Array<keyof typeof COMPANY_FX_FIELDS>) {
+        if (initialize || Object.hasOwn(partial.usdToCurrency || {}, currency)) payload[COMPANY_FX_FIELDS[currency]] = usdToCurrency[currency];
+      }
+      let validated: CloudCompanySettingsPatch;
+      try { validated = validateCompanySettingsPatch(payload); }
+      catch (error) {
+        pushToast({ title: prefs.lang === 'vi' ? 'Cấu hình hoặc tỷ giá không hợp lệ' : 'Invalid settings or exchange rates',
+          description: error instanceof Error ? error.message : undefined, tone: 'error' });
+        return false;
+      }
+      if (Object.keys(validated).length === 1) return true;
+      let session: ReturnType<typeof capturePrivateFileSession> | undefined;
+      const generation = cloudGenerationRef.current;
+      const isCurrent = () => {
+        try { session?.assertCurrent(); } catch { return false; }
+        return latestStateRef.current.currentUserId === uid && latestStateRef.current.isAuthenticated
+          && (!cloud || (cloudAuthActiveRef.current && cloudGenerationRef.current === generation));
+      };
+      try { if (cloud) session = capturePrivateFileSession(uid); }
+      catch { return false; }
+      companySavesRef.current.add(uid);
+      const done = beginSync();
+      try {
+        // Side effects never run inside a React state updater. In cloud mode,
+        // the confirmed settings listener is the sole writer of company policy.
+        if (cloud) await saveCompanySettingsToCloud(validated);
+        if (!isCurrent()) return false;
+        setState((previous) => ({ ...previous, ...(cloud ? {} : { company: nextCompany }),
+          auditLogs: appendAudit(previous, 'admin', 'SETTINGS_UPDATED', 'Cập nhật cấu hình công ty & tỷ giá hệ thống', 'COMPANY', 'WARNING') }));
+        pushToast({ title: prefs.lang === 'vi' ? 'Đã lưu cấu hình hệ thống' : 'System settings saved', tone: 'success' });
+        return true;
+      } catch {
+        if (isCurrent()) pushToast({ title: prefs.lang === 'vi' ? 'Chưa lưu được cấu hình' : 'Settings were not saved',
+          description: prefs.lang === 'vi' ? 'Máy chủ chưa xác nhận thay đổi. Giữ bản nháp và kiểm tra kết nối hoặc quyền truy cập.' : 'The server has not confirmed these changes. Keep your draft and check the connection or permissions.', tone: 'error' });
+        return false;
+      } finally { companySavesRef.current.delete(uid); done(); }
     },
-    [appendAudit, can, prefs.lang, pushToast]
+    [appendAudit, beginSync, can, prefs.lang, pushToast]
   );
 
   const exportBackupJson = useCallback(() => {
     const { sessionToken: _token, ...clean } = state;
     return JSON.stringify(
-      { exportedAt: new Date().toISOString(), schemaVersion: 'sunrise-rebuild-1.0', data: clean },
+      stripPrivateFileBytes({ exportedAt: new Date().toISOString(), schemaVersion: 'sunrise-rebuild-1.0', data: clean, recoveryDrafts: getCloudRecovery(state.currentUserId) }),
       null,
       2
     );
@@ -3350,6 +3727,10 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   }, []);
 
   const clearAllBusinessData = useCallback(() => {
+    if (cloudAuthActiveRef.current) {
+      pushToast({ title: 'Dữ liệu Firestore không phải dữ liệu thử nghiệm. Chức năng này chỉ dành cho QA cục bộ.', tone: 'error' });
+      return;
+    }
     setState((prev) => ({
       ...prev,
       customers: [],
@@ -3392,9 +3773,13 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
   }, [prefs.lang, pushToast]);
 
   const resetDemoWorkspace = useCallback(() => {
+    if (cloudAuthActiveRef.current) {
+      pushToast({ title: 'Không nạp dữ liệu mẫu vào workspace Firestore đang dùng.', tone: 'error' });
+      return;
+    }
     const fresh = createInitialSeedState();
     setState(fresh);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify({ ...fresh, sessionToken: null }));
+    writeMetadataCache(localStorage, STORAGE_KEY, { ...fresh, sessionToken: null });
     pushToast({ title: prefs.lang === 'vi' ? 'Đã nạp lại dữ liệu mẫu QA' : 'QA synthetic workspace loaded', tone: 'info' });
   }, [prefs.lang, pushToast]);
 
@@ -3423,13 +3808,18 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         syncPendingCount,
         beginSync,
         cloudAuthActive,
+        cloudSyncIssue,
+        legacyFileCachePresent,
+        pendingManagerAssignmentIds,
         switchUserById,
         signOut,
         signInWithCredentials,
         syncCloudUser,
         revokeSession,
         setDisplayCurrency,
+        crm,
         addCustomer,
+        updateCustomerIdentity,
         updateCustomerStage,
         reassignCustomerOwner,
         addCustomerActivity,
@@ -3443,6 +3833,8 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         reviewQuotation,
         markQuotationStatus,
         convertQuotationToShipment,
+        isShipmentCloudConfirmed,
+        updateShipmentOperations,
         advanceShipmentMilestone,
         updateShipmentActualCost,
         addContainerToShipment,
@@ -3468,7 +3860,9 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         sendTypingSignal,
         markChatThreadRead,
         convertMessageToTask,
+        uploadChatAttachment,
         downloadPrivateAttachment,
+        saveAttachmentToVault,
         purgeConnectRetention,
         notificationPrefs,
         updateNotificationPrefs,
@@ -3477,6 +3871,7 @@ export const OsProvider: React.FC<{ children: React.ReactNode }> = ({ children }
         markAllNotificationsRead,
         uploadDocument,
         addDocumentVersion,
+        downloadDocumentVersion,
         pendingEmailDraft,
         clearPendingEmailDraft,
         openEmailComposer,

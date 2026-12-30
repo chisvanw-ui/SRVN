@@ -1,20 +1,26 @@
 import type { User } from 'firebase/auth';
 import {
+  and,
   collection,
-  deleteDoc,
   deleteField,
   doc,
   getDoc,
+  getDocFromServer,
   getDocs,
+  getCountFromServer,
   limit,
+  onSnapshot,
+  or,
   orderBy,
   query,
+  runTransaction,
   serverTimestamp,
   setDoc,
   updateDoc,
   where,
   writeBatch,
   Timestamp,
+  type Unsubscribe,
 } from 'firebase/firestore';
 import {
   BOOTSTRAPPED_ADMIN_EMAIL,
@@ -23,6 +29,17 @@ import {
   OperationType,
 } from './firebase';
 import type { CurrencyCode, RoleId, TransportMode } from '../domain/types';
+import { isValidManagerRole } from '../domain/rbac';
+import {
+  INVITE_ROLES,
+  createInviteCode,
+  invitationExpired,
+  inviteAcceptanceMessage,
+  inviteDocumentId,
+  isValidInviteEmail,
+  normalizeInviteEmail,
+  validateInviteAcceptance,
+} from '../domain/invitationPolicy';
 
 export type CloudAccountStatus = 'PENDING' | 'ACTIVE' | 'SUSPENDED';
 
@@ -69,6 +86,10 @@ export interface CloudCompanySettings {
   updatedAt?: Timestamp | string;
 }
 
+export type CloudCompanySettingsPatch = Partial<Omit<CloudCompanySettings, 'updatedAt' | 'updatedBy'>> & {
+  updatedBy: string;
+};
+
 export interface CloudAuditLog {
   id: string;
   actorUid: string;
@@ -102,12 +123,48 @@ export function isBootstrappedAdminUser(user: User | null): boolean {
 export async function fetchUserProfile(uid: string): Promise<CloudUserProfile | null> {
   const path = `users/${uid}`;
   try {
-    const snap = await getDoc(doc(db, 'users', uid));
+    const snap = await getDocFromServer(doc(db, 'users', uid));
     if (!snap.exists()) return null;
     return snap.data() as CloudUserProfile;
   } catch (error) {
     handleFirestoreError(error, OperationType.GET, path);
   }
+}
+
+export function subscribeUserProfile(
+  uid: string,
+  onData: (profile: CloudUserProfile | null) => void,
+  onError?: (error: unknown) => void
+): Unsubscribe {
+  return onSnapshot(doc(db, 'users', uid), { includeMetadataChanges: true }, (snap) => {
+    if (snap.metadata.hasPendingWrites) return;
+    onData(snap.exists() ? (snap.data() as CloudUserProfile) : null);
+  }, onError);
+}
+
+/** Public directory only. Managers retain suspended direct reports for customer handoff. */
+export function subscribeWorkspaceUsers(
+  includePrivateForAdmin: boolean,
+  onData: (users: CloudUserProfile[]) => void,
+  onError?: (error: unknown) => void,
+  managerUid?: string,
+): Unsubscribe {
+  const profiles = collection(db, 'users');
+  const active = where('status', '==', 'ACTIVE');
+  // A single snapshot keeps an owner's records visible during ACTIVE → SUSPENDED.
+  const directory = includePrivateForAdmin
+    ? query(profiles, limit(100))
+    : managerUid
+      ? query(profiles, or(active, and(
+        where('managerId', '==', managerUid),
+        where('role', '==', 'sales_executive'),
+        where('status', '==', 'SUSPENDED'),
+      )), limit(100))
+      : query(profiles, active, limit(100));
+  return onSnapshot(directory, { includeMetadataChanges: true }, (snap) => {
+    if (snap.metadata.hasPendingWrites) return;
+    onData(snap.docs.map((item) => item.data() as CloudUserProfile));
+  }, onError);
 }
 
 export async function fetchUserPrivateInfo(uid: string): Promise<CloudUserPrivateInfo | null> {
@@ -322,7 +379,7 @@ export async function adminUpdateCloudUser(input: {
         : input.managerId.trim()
         ? { managerId: safeId(input.managerId) }
         : { managerId: deleteField() };
-    await updateDoc(userRef, {
+    const patch = {
       role: input.role,
       status: input.status,
       departmentId: safeId(input.departmentId, 'dept-sales').slice(0, 64),
@@ -332,18 +389,22 @@ export async function adminUpdateCloudUser(input: {
         : {}),
       ...(input.title !== undefined ? { title: clampStr(input.title, 120) } : {}),
       updatedAt: serverTimestamp(),
-    });
-
+    };
     const adminRef = doc(db, 'admins', targetUid);
-    if (input.role === 'super_admin' && input.status === 'ACTIVE') {
-      await setDoc(adminRef, {
-        uid: targetUid,
-        grantedBy: safeId(input.adminUid),
-        createdAt: serverTimestamp(),
-      });
-    } else if (targetUid !== input.adminUid) {
-      await deleteDoc(adminRef);
-    }
+    await runTransaction(db, async (transaction) => {
+      const marker = await transaction.get(adminRef);
+      transaction.update(userRef, patch);
+      if (input.role === 'super_admin' && input.status === 'ACTIVE') {
+        // Existing grants keep their original provenance and immutable creation time.
+        if (!marker.exists()) transaction.set(adminRef, {
+          uid: targetUid,
+          grantedBy: safeId(input.adminUid),
+          createdAt: serverTimestamp(),
+        });
+      } else if (targetUid !== input.adminUid && marker.exists()) {
+        transaction.delete(adminRef);
+      }
+    });
   } catch (error) {
     handleFirestoreError(error, OperationType.UPDATE, path);
   }
@@ -376,24 +437,72 @@ export async function loadCompanySettingsFromCloud(): Promise<CloudCompanySettin
   }
 }
 
+/** Confirmed snapshots only: cached or locally pending settings never become company policy. */
+export function subscribeCompanySettings(
+  onData: (settings: CloudCompanySettings | null) => void,
+  onError?: (error: unknown) => void,
+): Unsubscribe {
+  return onSnapshot(doc(db, 'settings', 'company'), { includeMetadataChanges: true }, (snap) => {
+    if (snap.metadata.hasPendingWrites || snap.metadata.fromCache) return;
+    onData(snap.exists() ? (snap.data() as CloudCompanySettings) : null);
+  }, onError);
+}
+
+/** Reject invalid inputs rather than coercing them or substituting sample exchange rates. */
+export function validateCompanySettingsPatch(payload: CloudCompanySettingsPatch): CloudCompanySettingsPatch {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    throw new Error('Company settings must be an object.');
+  }
+  const allowed = new Set([
+    'companyName', 'minMarginApprovalPct', 'maxDiscountNoApprovalPct', 'enforceMakerCheckerProfit',
+    'usdToVnd', 'usdToEur', 'usdToCny', 'usdToSgd', 'usdToJpy', 'updatedBy',
+  ]);
+  for (const key of Object.keys(payload)) {
+    if (!allowed.has(key)) throw new Error(`Unsupported company setting: ${key}.`);
+  }
+  if (typeof payload.updatedBy !== 'string' || payload.updatedBy.length < 1 || payload.updatedBy.length > 128) {
+    throw new Error('updatedBy must contain the current account UID (1–128 characters).');
+  }
+  const validated: CloudCompanySettingsPatch = { ...payload };
+  if ('companyName' in payload) {
+    if (typeof payload.companyName !== 'string' || !payload.companyName.trim() || payload.companyName.trim().length > 160) {
+      throw new Error('companyName must contain 1–160 characters.');
+    }
+    validated.companyName = payload.companyName.trim();
+  }
+  for (const field of ['minMarginApprovalPct', 'maxDiscountNoApprovalPct'] as const) {
+    if (field in payload) {
+      const value = payload[field];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value < 0 || value > 100) {
+        throw new Error(`${field} must be a finite number from 0 to 100.`);
+      }
+    }
+  }
+  if ('enforceMakerCheckerProfit' in payload && typeof payload.enforceMakerCheckerProfit !== 'boolean') {
+    throw new Error('enforceMakerCheckerProfit must be a boolean.');
+  }
+  const ceilings = { usdToVnd: 1_000_000, usdToEur: 1_000, usdToCny: 1_000, usdToSgd: 1_000, usdToJpy: 100_000 } as const;
+  for (const field of Object.keys(ceilings) as Array<keyof typeof ceilings>) {
+    if (field in payload) {
+      const value = payload[field];
+      if (typeof value !== 'number' || !Number.isFinite(value) || value <= 0 || value > ceilings[field]) {
+        throw new Error(`${field} must be a finite number greater than 0 and at most ${ceilings[field]}.`);
+      }
+    }
+  }
+  return validated;
+}
+
 export async function saveCompanySettingsToCloud(
-  payload: Omit<CloudCompanySettings, 'updatedAt'>
+  payload: CloudCompanySettingsPatch,
 ): Promise<void> {
   const path = 'settings/company';
+  const validated = validateCompanySettingsPatch(payload);
   try {
     await setDoc(doc(db, 'settings', 'company'), {
-      companyName: clampStr(payload.companyName, 160, 'Sunrise Logistics'),
-      minMarginApprovalPct: Math.min(100, Math.max(0, Number(payload.minMarginApprovalPct) || 0)),
-      maxDiscountNoApprovalPct: Math.min(100, Math.max(0, Number(payload.maxDiscountNoApprovalPct) || 0)),
-      enforceMakerCheckerProfit: Boolean(payload.enforceMakerCheckerProfit),
-      usdToVnd: Math.max(1, Number(payload.usdToVnd) || 25450),
-      usdToEur: Math.max(0.01, Number(payload.usdToEur) || 0.92),
-      usdToCny: Math.max(0.01, Number(payload.usdToCny) || 7.25),
-      usdToSgd: Math.max(0.01, Number(payload.usdToSgd) || 1.34),
-      usdToJpy: Math.max(1, Number(payload.usdToJpy) || 152),
-      updatedBy: safeId(payload.updatedBy),
+      ...validated,
       updatedAt: serverTimestamp(),
-    });
+    }, { merge: true });
   } catch (error) {
     handleFirestoreError(error, OperationType.WRITE, path);
   }
@@ -498,19 +607,22 @@ export async function getCloudCollectionCounts(): Promise<{
   quotations: number;
   auditLogs: number;
 }> {
+  const recordsOfKind = (kind: 'rate' | 'customer' | 'quotation') => query(
+    collection(db, 'workspace_records'), where('schemaVersion', '==', 2), where('kind', '==', kind), where('deleted', '==', false)
+  );
   const [uSnap, rSnap, cSnap, qSnap, aSnap] = await Promise.all([
-    getDocs(query(collection(db, 'users'), limit(100))),
-    getDocs(query(collection(db, 'rates'), limit(100))),
-    getDocs(query(collection(db, 'customers'), limit(100))),
-    getDocs(query(collection(db, 'quotations'), limit(100))),
-    getDocs(query(collection(db, 'audit_logs'), limit(100))),
+    getCountFromServer(collection(db, 'users')),
+    getCountFromServer(recordsOfKind('rate')),
+    getCountFromServer(recordsOfKind('customer')),
+    getCountFromServer(recordsOfKind('quotation')),
+    getCountFromServer(collection(db, 'audit_logs')),
   ]);
   return {
-    users: uSnap.size,
-    rates: rSnap.size,
-    customers: cSnap.size,
-    quotations: qSnap.size,
-    auditLogs: aSnap.size,
+    users: uSnap.data().count,
+    rates: rSnap.data().count,
+    customers: cSnap.data().count,
+    quotations: qSnap.data().count,
+    auditLogs: aSnap.data().count,
   };
 }
 
@@ -529,34 +641,22 @@ export interface CloudUserInvite {
   invitedByName?: string;
   note?: string;
   acceptedByUid?: string;
+  acceptedAt?: Timestamp | string;
   expiresAt?: Timestamp | string;
   createdAt?: Timestamp | string;
   updatedAt?: Timestamp | string;
 }
 
 export function inviteDocIdFromEmail(email: string): string {
-  const norm = (email || '').trim().toLowerCase().replace(/[^a-z0-9]/g, '_');
-  return `inv_${norm}`.slice(0, 128);
+  return inviteDocumentId(email);
 }
 
 export function generateInviteCode(): string {
-  const alphabet = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
-  let out = 'SR-';
-  for (let i = 0; i < 6; i += 1) {
-    out += alphabet[Math.floor(Math.random() * alphabet.length)];
-  }
-  return out;
+  return createInviteCode();
 }
 
 export function isInviteExpired(invite: CloudUserInvite): boolean {
-  if (!invite.expiresAt) return false;
-  const ms =
-    typeof invite.expiresAt === 'string'
-      ? Date.parse(invite.expiresAt)
-      : typeof invite.expiresAt.toMillis === 'function'
-      ? invite.expiresAt.toMillis()
-      : Date.now() + 1000;
-  return Number.isFinite(ms) && ms <= Date.now();
+  return invitationExpired(invite);
 }
 
 export async function createAdminInvite(input: {
@@ -569,72 +669,95 @@ export async function createAdminInvite(input: {
   role: Exclude<RoleId, 'super_admin'>;
   expiresInDays: number;
   note?: string;
+  /** Bulk entry must never renew or overwrite any invitation, including revoked/expired ones. */
+  rejectExisting?: boolean;
 }): Promise<CloudUserInvite> {
-  const cleanEmail = input.email.trim().toLowerCase();
-  if (!cleanEmail || !cleanEmail.includes('@')) {
-    throw new Error('Vui lòng nhập email công ty hợp lệ.');
+  const cleanEmail = normalizeInviteEmail(input.email);
+  if (!isValidInviteEmail(cleanEmail)) throw new Error('Vui lòng nhập email công ty hợp lệ (tối đa 200 ký tự).');
+  if (!INVITE_ROLES.includes(input.role)) throw new Error('Lời mời không được cấp quyền Admin.');
+  if (!Number.isInteger(input.expiresInDays) || input.expiresInDays < 1 || input.expiresInDays > 30) {
+    throw new Error('Hiệu lực lời mời phải từ 1 đến 30 ngày.');
   }
+  if (!/^[a-zA-Z0-9_\-]{1,64}$/.test(input.departmentId)) throw new Error('Phòng ban không hợp lệ.');
 
   const inviteId = inviteDocIdFromEmail(cleanEmail);
   const inviteCode = generateInviteCode();
-  const expiresAtDate = new Date(Date.now() + Math.max(1, Math.min(30, input.expiresInDays)) * 86400000);
-  const path = `invites/${inviteId}`;
-  const cleanManagerId =
-    input.role === 'sales_executive' && input.managerId?.trim()
-      ? safeId(input.managerId)
-      : '';
+  const expiresAtDate = new Date(Date.now() + input.expiresInDays * 86400000);
+  const cleanManagerId = ['sales_executive', 'sales_manager'].includes(input.role) ? input.managerId?.trim() || '' : '';
+  if (cleanManagerId && !/^[a-zA-Z0-9_\-]{1,128}$/.test(cleanManagerId)) throw new Error('Mã quản lý không hợp lệ.');
 
-  try {
+  return runTransaction(db, async (transaction) => {
     const ref = doc(db, 'invites', inviteId);
-    const existingSnap = await getDoc(ref);
-    const payloadBase = {
-      inviteCode,
-      displayName: clampStr(input.displayName, 120),
-      departmentId: safeId(input.departmentId, 'dept-sales').slice(0, 64),
-      role: input.role,
-      status: 'PENDING' as CloudInviteStatus,
-      note: clampStr(input.note, 400),
-      expiresAt: Timestamp.fromDate(expiresAtDate),
-      updatedAt: serverTimestamp(),
-    };
-
-    if (existingSnap.exists()) {
-      await updateDoc(ref, {
-        ...payloadBase,
-        managerId: cleanManagerId ? cleanManagerId : deleteField(),
-      });
-    } else {
-      await setDoc(ref, {
-        inviteId,
-        email: cleanEmail,
-        invitedBy: safeId(input.adminUid),
-        invitedByName: clampStr(input.adminName, 120, 'Admin'),
-        ...payloadBase,
-        ...(cleanManagerId ? { managerId: cleanManagerId } : {}),
-        createdAt: serverTimestamp(),
-      });
+    const existingSnap = await transaction.get(ref);
+    const existing = existingSnap.exists() ? existingSnap.data() as CloudUserInvite : null;
+    if (existing && input.rejectExisting) {
+      throw Object.assign(new Error('Lời mời đã tồn tại. Mời theo danh sách không thay đổi hoặc cấp lại lời mời cũ.'), { code: 'invite/already-exists' });
     }
-
+    if (existing && normalizeInviteEmail(existing.email) !== cleanEmail) {
+      throw new Error('Email trùng mã định danh với một lời mời cũ. Vui lòng liên hệ quản trị hệ thống; lời mời cũ chưa bị thay đổi.');
+    }
+    if (existing?.status === 'ACCEPTED') {
+      throw new Error('Email này đã nhận lời mời. Hãy quản lý quyền trên tài khoản hiện có.');
+    }
+    if (existing?.status === 'PENDING' && !isInviteExpired(existing)) {
+      throw new Error('Email này đã có lời mời còn hạn. Hãy sao chép hoặc gửi lại từ danh sách bên dưới.');
+    }
+    if (cleanManagerId) {
+      const manager = await transaction.get(doc(db, 'users', cleanManagerId));
+      if (!manager.exists() || manager.data().status !== 'ACTIVE' ||
+        !isValidManagerRole(input.role, manager.data().role as RoleId)) {
+        throw new Error(input.role === 'sales_executive'
+          ? 'Quản lý được chọn phải là Sale Manager đang hoạt động.'
+          : 'Sale Manager cần được phân công cho Giám đốc hoặc Admin đang hoạt động.');
+      }
+    }
     const nowIso = new Date().toISOString();
-    return {
+    const payload = {
       inviteId,
       inviteCode,
       email: cleanEmail,
-      displayName: payloadBase.displayName,
-      departmentId: payloadBase.departmentId,
+      displayName: clampStr(input.displayName, 120),
+      departmentId: input.departmentId,
       ...(cleanManagerId ? { managerId: cleanManagerId } : {}),
       role: input.role,
-      status: 'PENDING',
-      invitedBy: safeId(input.adminUid),
-      invitedByName: clampStr(input.adminName, 120, 'Admin'),
-      note: payloadBase.note,
-      expiresAt: expiresAtDate.toISOString(),
-      createdAt: nowIso,
-      updatedAt: nowIso,
+      status: 'PENDING' as const,
+      invitedBy: existing?.invitedBy || input.adminUid,
+      invitedByName: existing?.invitedByName || clampStr(input.adminName, 120, 'Admin'),
+      note: clampStr(input.note, 400),
+      expiresAt: Timestamp.fromDate(expiresAtDate),
+      createdAt: existing?.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
     };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+    transaction.set(ref, payload);
+    return { ...payload, createdAt: existing?.createdAt || nowIso, updatedAt: nowIso, expiresAt: expiresAtDate.toISOString() };
+  });
+}
+
+/** Renew from the current cloud record, never from stale role/team values in a browser row. */
+export async function renewAdminInvite(inviteId: string, expiresInDays = 7): Promise<CloudUserInvite> {
+  if (!Number.isInteger(expiresInDays) || expiresInDays < 1 || expiresInDays > 30) throw new Error('Hiệu lực lời mời phải từ 1 đến 30 ngày.');
+  const inviteCode = generateInviteCode();
+  const expiresAt = Timestamp.fromMillis(Date.now() + expiresInDays * 86400000);
+  return runTransaction(db, async (transaction) => {
+    const ref = doc(db, 'invites', safeId(inviteId));
+    const snap = await transaction.get(ref);
+    if (!snap.exists()) throw new Error('Không tìm thấy lời mời.');
+    const existing = snap.data() as CloudUserInvite;
+    if (!['PENDING', 'REVOKED'].includes(existing.status)) throw new Error('Không thể cấp lại lời mời đã được sử dụng hoặc không hợp lệ.');
+    if (!INVITE_ROLES.includes(existing.role)) throw new Error('Vai trò trong lời mời không hợp lệ.');
+    if (existing.managerId) {
+      const manager = await transaction.get(doc(db, 'users', existing.managerId));
+      if (!manager.exists() || manager.data().status !== 'ACTIVE' ||
+        !isValidManagerRole(existing.role, manager.data().role as RoleId)) {
+        throw new Error('Quản lý cũ không còn phù hợp. Hãy tạo lại lời mời với quản lý đang hoạt động đúng cấp.');
+      }
+    }
+    const next = { ...existing, inviteCode, status: 'PENDING' as const, expiresAt, updatedAt: serverTimestamp() };
+    delete next.acceptedByUid;
+    delete next.acceptedAt;
+    transaction.set(ref, next);
+    return { ...next, updatedAt: new Date().toISOString() };
+  });
 }
 
 export async function listAdminInvites(): Promise<CloudUserInvite[]> {
@@ -649,16 +772,15 @@ export async function listAdminInvites(): Promise<CloudUserInvite[]> {
 }
 
 export async function revokeAdminInvite(inviteId: string): Promise<void> {
-  const id = safeId(inviteId);
-  const path = `invites/${id}`;
-  try {
-    await updateDoc(doc(db, 'invites', id), {
-      status: 'REVOKED',
-      updatedAt: serverTimestamp(),
-    });
-  } catch (error) {
-    handleFirestoreError(error, OperationType.UPDATE, path);
-  }
+  await runTransaction(db, async (transaction) => {
+    const ref = doc(db, 'invites', safeId(inviteId));
+    const snap = await transaction.get(ref);
+    if (!snap.exists()) throw new Error('Không tìm thấy lời mời.');
+    const existing = snap.data() as CloudUserInvite;
+    if (!['PENDING', 'REVOKED'].includes(existing.status)) throw new Error('Lời mời đã được sử dụng hoặc không hợp lệ. Hãy quản lý tài khoản hiện có.');
+    if (existing.status === 'REVOKED') return;
+    transaction.update(ref, { status: 'REVOKED', updatedAt: serverTimestamp() });
+  });
 }
 
 export async function fetchInviteForEmail(email: string): Promise<CloudUserInvite | null> {
@@ -681,63 +803,62 @@ export async function acceptInviteAndCreateProfile(input: {
   displayName: string;
   phone: string;
 }): Promise<CloudUserProfile> {
-  const cleanCode = input.inviteCodeInput.trim().toUpperCase();
-  if (cleanCode !== input.invite.inviteCode.toUpperCase()) {
-    throw new Error('Mã lời mời không khớp. Vui lòng kiểm tra lại email/tin nhắn từ Admin.');
-  }
-  if (input.invite.status !== 'PENDING') {
-    throw new Error('Lời mời này đã được sử dụng hoặc đã bị thu hồi.');
-  }
-  if (isInviteExpired(input.invite)) {
-    throw new Error('Lời mời đã hết hạn. Vui lòng nhờ Admin cấp lại mã mời mới.');
+  const uid = input.user.uid;
+  const email = normalizeInviteEmail(input.user.email || '');
+  if (!input.user.emailVerified) throw new Error(inviteAcceptanceMessage('EMAIL_UNVERIFIED'));
+  if (!isValidInviteEmail(email) || input.invite.inviteId !== inviteDocIdFromEmail(email)) {
+    throw new Error(inviteAcceptanceMessage('EMAIL_MISMATCH'));
   }
 
-  const uid = safeId(input.user.uid);
-  const inviteId = safeId(input.invite.inviteId);
-  const path = `users/${uid}`;
-
-  try {
-    const batch = writeBatch(db);
-    const profilePayload = {
-      uid,
-      displayName: clampStr(input.displayName || input.invite.displayName || input.user.displayName || undefined, 120, 'Sunrise Staff'),
-      title: 'Staff',
-      departmentId: safeId(input.invite.departmentId, 'dept-sales').slice(0, 64),
-      ...(input.invite.managerId ? { managerId: safeId(input.invite.managerId) } : {}),
-      role: input.invite.role,
-      status: 'ACTIVE' as CloudAccountStatus,
-      inviteId,
-      ...(input.user.photoURL ? { photoUrl: clampStr(input.user.photoURL, 500) } : {}),
-      createdAt: serverTimestamp(),
-      updatedAt: serverTimestamp(),
-    };
-
-    batch.set(doc(db, 'users', uid), profilePayload);
-    batch.set(doc(db, 'users', uid, 'private', 'info'), {
-      uid,
-      email: clampStr(input.user.email || '', 200),
-      phone: clampStr(input.phone, 40),
-      requestedRole: input.invite.role,
-      note: `Accepted invite ${input.invite.inviteCode}`,
-      updatedAt: serverTimestamp(),
+  return runTransaction(db, async (transaction) => {
+    const inviteRef = doc(db, 'invites', input.invite.inviteId);
+    const userRef = doc(db, 'users', uid);
+    const inviteSnap = await transaction.get(inviteRef);
+    const existingSnap = await transaction.get(userRef);
+    if (!inviteSnap.exists()) throw new Error(inviteAcceptanceMessage('INVITE_UNAVAILABLE'));
+    const currentInvite = inviteSnap.data() as CloudUserInvite;
+    if (currentInvite.inviteId !== input.invite.inviteId) throw new Error(inviteAcceptanceMessage('INVITE_UNAVAILABLE'));
+    const existing = existingSnap.exists() ? existingSnap.data() as CloudUserProfile : null;
+    const eligibility = validateInviteAcceptance({
+      invite: currentInvite,
+      email,
+      emailVerified: input.user.emailVerified,
+      inviteCode: input.inviteCodeInput,
+      existingAccountStatus: existing?.status,
     });
-    batch.update(doc(db, 'invites', inviteId), {
-      status: 'ACCEPTED',
-      acceptedByUid: uid,
-      updatedAt: serverTimestamp(),
-    });
-
-    await batch.commit();
+    if (eligibility.ok === false) throw new Error(inviteAcceptanceMessage(eligibility.code));
 
     const nowIso = new Date().toISOString();
-    return {
-      ...profilePayload,
-      createdAt: nowIso,
-      updatedAt: nowIso,
+    const profilePayload = {
+      uid,
+      displayName: clampStr(input.displayName || currentInvite.displayName || input.user.displayName || undefined, 120, 'Sunrise Staff'),
+      title: existing?.title && existing.title !== 'Pending Verification' ? existing.title : 'Staff',
+      departmentId: currentInvite.departmentId,
+      ...(currentInvite.managerId ? { managerId: currentInvite.managerId } : {}),
+      role: currentInvite.role,
+      status: 'ACTIVE' as const,
+      inviteId: currentInvite.inviteId,
+      ...(input.user.photoURL ? { photoUrl: clampStr(input.user.photoURL, 500) } : {}),
+      createdAt: existing?.createdAt || serverTimestamp(),
+      updatedAt: serverTimestamp(),
     };
-  } catch (error) {
-    handleFirestoreError(error, OperationType.WRITE, path);
-  }
+    transaction.set(userRef, profilePayload);
+    transaction.set(doc(db, 'users', uid, 'private', 'info'), {
+      uid,
+      email,
+      phone: clampStr(input.phone, 40),
+      requestedRole: currentInvite.role,
+      note: 'Accepted company invitation',
+      updatedAt: serverTimestamp(),
+    }, { merge: true });
+    transaction.update(inviteRef, {
+      status: 'ACCEPTED',
+      acceptedByUid: uid,
+      acceptedAt: serverTimestamp(),
+      updatedAt: serverTimestamp(),
+    });
+    return { ...profilePayload, createdAt: existing?.createdAt || nowIso, updatedAt: nowIso };
+  });
 }
 
 export async function clearCloudBusinessData(options?: {

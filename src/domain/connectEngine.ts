@@ -28,6 +28,18 @@ export const MAX_ATTACHMENT_SIZE_KB = 10240; // 10 MB
 
 export const COMPANY_TENANT_ID = 'sunrise-vn';
 
+/** A repeated failed flush must not create another render/flush cycle by itself. */
+export function applyChatDeliveryReceipts(messages: ChatMessage[], acknowledged: ReadonlySet<string>, failed: ReadonlySet<string>): ChatMessage[] {
+  let changed = false;
+  const next = messages.map((message) => {
+    const deliveryStatus = acknowledged.has(message.id) ? 'SENT' : failed.has(message.id) ? 'FAILED' : undefined;
+    if (!deliveryStatus || message.deliveryStatus === deliveryStatus) return message;
+    changed = true;
+    return { ...message, deliveryStatus: deliveryStatus as 'SENT' | 'FAILED' };
+  });
+  return changed ? next : messages;
+}
+
 /**
  * Strip unsafe control characters and neutralize dangerous URI protocols without mangling normal business text.
  * React text bindings already escape HTML entities; this defends against scheme injection or control spoofing.
@@ -46,6 +58,9 @@ export function validateAttachmentUpload(
   mimeType: string,
   sizeBytes: number
 ): { valid: boolean; reason?: string } {
+  if (!Number.isSafeInteger(sizeBytes) || sizeBytes <= 0 || sizeBytes > MAX_ATTACHMENT_SIZE_KB * 1024) {
+    return { valid: false, reason: `File must contain 1 byte to ${MAX_ATTACHMENT_SIZE_KB} KB.` };
+  }
   const lower = fileName.toLowerCase();
   const forbiddenExt = ['.exe', '.bat', '.cmd', '.sh', '.msi', '.js', '.html', '.htm', '.svg', '.php'];
   if (forbiddenExt.some((ext) => lower.endsWith(ext))) {
@@ -508,11 +523,17 @@ export function canCompleteTaskWithBusinessGuard(
   }
 
   if (task.taskType === 'DOCUMENT_REQUEST') {
-    const hasDoc = state.documents.some((d) => d.linkedRef === task.linkedEntity);
+    const confirmedFile = (file: { fileId?: string; sizeBytes?: number; checksumSha256?: string }) =>
+      typeof file.fileId === 'string' && /^fil_[a-f0-9]{64}$/.test(file.fileId)
+      && Number.isSafeInteger(file.sizeBytes) && file.sizeBytes! > 0
+      && typeof file.checksumSha256 === 'string' && /^[a-f0-9]{64}$/i.test(file.checksumSha256);
+    const hasDoc = state.documents.some((d) => d.linkedRef === task.linkedEntity
+      && d.versions.some((version) => version.version === d.currentVersion && confirmedFile(version)));
     const hasUploadedChatDoc = state.chatMessages.some(
       (m) =>
         m.attachments &&
-        m.attachments.some((a) => a.uploadStatus === 'UPLOADED') &&
+        !m.deletedAt && m.deliveryStatus === 'SENT' &&
+        m.attachments.some((a) => a.uploadStatus === 'UPLOADED' && confirmedFile(a)) &&
         m.linkedRef?.label.includes(task.linkedEntity!)
     );
     if (!hasDoc && !hasUploadedChatDoc) {

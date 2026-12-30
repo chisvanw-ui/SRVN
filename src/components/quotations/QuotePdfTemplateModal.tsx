@@ -1,6 +1,7 @@
 import React, { useEffect, useMemo, useRef, useState } from 'react';
-import { toPng } from 'html-to-image';
-import { jsPDF } from 'jspdf';
+import { captureQuotePdf } from '../../lib/quotePdfExport';
+import { auth } from '../../lib/firebase';
+import { createQuotePdfAttachment, QuotePdfAttachmentError, quoteAttachmentRevision, type QuotePdfAttachment } from '../../domain/quoteAttachment';
 import {
   CheckCircle2,
   Download,
@@ -34,6 +35,7 @@ import {
 } from '../../domain/pdfTemplateEngine';
 import type { CompanySettings, Language, Quotation, QuotationChargeLine } from '../../domain/types';
 import { calculateQuotationOptionFinancials } from '../../domain/logisticsEngine';
+import { getClassicQuoteSellingSummary } from '../../domain/pdfQuoteFinancials';
 import { ModalDialog, PrimaryButton, SecondaryButton } from '../ui/GlassPrimitives';
 import { useOs } from '../../store/OsContext';
 import {
@@ -52,7 +54,7 @@ interface QuotePdfTemplateModalProps {
   company: CompanySettings;
   lang: Language;
   onNotify?: (title: string, tone?: 'success' | 'info' | 'warning' | 'error') => void;
-  onOpenEmail?: () => void;
+  onOpenEmail?: (attachment: QuotePdfAttachment) => void;
 }
 
 function loadCustomTemplates(): TemplateLayoutProfile[] {
@@ -93,14 +95,6 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
   useEffect(() => {
     if (!cloudAuthActive || !currentUser?.id) return;
     const unsubscribe = subscribeQuoteTemplates((cloudList) => {
-      if (cloudList.length === 0 && !migratedTplRef.current) {
-        migratedTplRef.current = true;
-        const localSeed = loadCustomTemplates();
-        localSeed.forEach((tpl) => {
-          void saveCloudQuoteTemplate(tpl, { uid: currentUser.id, name: currentUser.name }).catch(() => {});
-        });
-        return;
-      }
       migratedTplRef.current = true;
       setCustomTemplates(cloudList);
       saveCustomTemplates(cloudList);
@@ -124,7 +118,13 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
   const [sideMarginMm, setSideMarginMm] = useState<number>(SUNRISE_OFFICIAL_TEMPLATE.safeSideMm);
 
   const [analyzing, setAnalyzing] = useState(false);
-  const [exportingPdf, setExportingPdf] = useState(false);
+  const [exportTask, setExportTask] = useState<{ scope: object; action: 'download' | 'email' } | null>(null);
+  const exportTaskRef = useRef<typeof exportTask>(null);
+  const mountedRef = useRef(false);
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; exportTaskRef.current = null; };
+  }, []);
   const [autoDetectMsg, setAutoDetectMsg] = useState<string>('');
   const [previewScale, setPreviewScale] = useState<number>(0.68);
 
@@ -151,6 +151,10 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
     () => calculateQuotationOptionFinancials(activeOpt, quote, company),
     [activeOpt, quote, company]
   );
+  const classicSellingSummary = useMemo(
+    () => getClassicQuoteSellingSummary(activeOpt, quote, company, splitLocal),
+    [activeOpt, quote, company, splitLocal]
+  );
 
   const { freightLines, localLines } = useMemo(
     () => groupQuoteLines(activeOpt.lines, splitLocal),
@@ -171,6 +175,16 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
   const paperDims = PAPER_DIMENSIONS_MM[paperSize];
   const sheetWidthPx = Math.round(paperDims.width * MM_TO_PX);
   const sheetHeightPx = Math.round(paperDims.height * MM_TO_PX);
+  const contentRevision = useMemo(() => quoteAttachmentRevision(quote, company), [quote, company]);
+  // A new scope object also invalidates A -> B -> A changes during an asynchronous capture.
+  const exportScope = useMemo(() => ({}), [
+    open, currentUser.id, currentUser.role, currentUser.status, cloudAuthActive, contentRevision,
+    activeTemplate, layoutStyle, paperSize, pdfLang, densityMode, splitLocal, showCompareOptions,
+    showTerms, showSignatures, topMarginMm, bottomMarginMm, sideMarginMm,
+  ]);
+  const exportScopeRef = useRef(exportScope);
+  exportScopeRef.current = exportScope;
+  const exportingPdf = exportTask?.scope === exportScope;
 
   // Sync margins when user switches template
   useEffect(() => {
@@ -325,53 +339,52 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
     if (selectedTemplateId === id) setSelectedTemplateId(SUNRISE_OFFICIAL_TEMPLATE.id);
   };
 
-  const handleDownloadPdf = async () => {
-    if (!sheetRef.current) return;
-    setExportingPdf(true);
-    const prevGuides = showSafeGuides;
-    setShowSafeGuides(false);
-
-    // Wait a frame so safe guides are hidden before capture
-    await new Promise((r) => setTimeout(r, 80));
-
+  const handleGeneratePdf = async (action: 'download' | 'email') => {
+    if (!open || !sheetRef.current || analyzing || exportTaskRef.current?.scope === exportScope) return;
+    const task = { scope: exportScope, action };
+    const sessionUser = auth.currentUser;
+    if (cloudAuthActive && (!sessionUser || sessionUser.uid !== currentUser.id)) return;
+    const isCurrentExport = () => mountedRef.current && exportScopeRef.current === task.scope &&
+      exportTaskRef.current === task && (!cloudAuthActive ||
+        (sessionUser !== null && auth.currentUser === sessionUser && sessionUser.uid === currentUser.id));
+    exportTaskRef.current = task;
+    setExportTask(task);
     try {
-      const dataUrl = await toPng(sheetRef.current, {
-        cacheBust: true,
-        pixelRatio: 2.2,
-        backgroundColor: '#ffffff',
-        width: sheetWidthPx,
-        height: sheetHeightPx,
-        style: {
-          transform: 'none',
-          transformOrigin: 'top left',
-        },
-      });
-
-      const doc = new jsPDF({
-        orientation: 'portrait',
-        unit: 'mm',
-        format: paperSize === 'A4' ? 'a4' : 'letter',
-        compress: true,
-      });
-
-      doc.addImage(dataUrl, 'PNG', 0, 0, paperDims.width, paperDims.height, undefined, 'FAST');
+      // Capture a snapshot of the selected layout. The exporter removes safe guides itself.
+      const sheet = sheetRef.current.cloneNode(true) as HTMLDivElement;
       const fileName = buildPdfFileName(quote);
-      doc.save(fileName);
-
+      const doc = await captureQuotePdf(sheet, {
+        widthPx: sheetWidthPx, heightPx: sheetHeightPx,
+        widthMm: paperDims.width, heightMm: paperDims.height,
+        topPx: topMarginMm * MM_TO_PX, bottomPx: bottomMarginMm * MM_TO_PX,
+        paper: paperSize, title: fileName,
+      });
+      if (!isCurrentExport()) return;
+      if (action === 'email') {
+        const attachment = createQuotePdfAttachment(new Uint8Array(doc.output('arraybuffer')), fileName, {
+          actorId: currentUser.id, quoteId: quote.id, contentRevision,
+        }, { source: 'generated', language: pdfLang, uiLanguage: lang });
+        onOpenEmail?.(attachment);
+        onClose();
+      } else {
+        await doc.save(fileName, { returnPromise: true });
+        if (isCurrentExport()) onNotify?.(
+          lang === 'vi' ? `Đã tải file PDF: ${fileName}` : `Downloaded PDF: ${fileName}`, 'success',
+        );
+      }
+    } catch (error) {
+      if (!isCurrentExport()) return;
       onNotify?.(
-        lang === 'vi' ? `Đã tải file PDF: ${fileName}` : `Downloaded PDF: ${fileName}`,
-        'success'
-      );
-    } catch {
-      onNotify?.(
-        lang === 'vi'
+        error instanceof QuotePdfAttachmentError ? error.message : (lang === 'vi'
           ? 'Không thể tạo PDF trực tiếp trên trình duyệt này — vui lòng dùng nút "In / Lưu PDF (Vector)".'
-          : 'Direct PDF export failed — please use "Print / Save PDF (Vector)".',
+          : 'Direct PDF export failed — please use "Print / Save PDF (Vector)".'),
         'error'
       );
     } finally {
-      setShowSafeGuides(prevGuides);
-      setExportingPdf(false);
+      if (exportTaskRef.current === task) {
+        exportTaskRef.current = null;
+        if (mountedRef.current) setExportTask(null);
+      }
     }
   };
 
@@ -409,7 +422,12 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
     @page { size: ${paperSize === 'A4' ? '210mm 297mm' : '8.5in 11in'}; margin: 0; }
     * { box-sizing: border-box; -webkit-print-color-adjust: exact !important; print-color-adjust: exact !important; }
     html, body { margin: 0; padding: 0; background: #fff; font-family: 'Be Vietnam Pro', 'Segoe UI', Arial, sans-serif; }
-    .print-sheet-wrapper { width: ${paperDims.width}mm; height: ${paperDims.height}mm; overflow: hidden; }
+    .print-sheet-wrapper { width: ${paperDims.width}mm; overflow: visible; }
+    .print-sheet-wrapper > div { height: auto !important; min-height: ${paperDims.height}mm; transform: none !important; overflow: visible !important; }
+    [data-pdf-content] { height: auto !important; }
+    [data-pdf-guide] { display: none !important; }
+    tr { break-inside: avoid; }
+    thead { display: table-header-group; }
   </style>
 </head>
 <body>
@@ -863,28 +881,30 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
           <div className="space-y-2">
             <PrimaryButton
               className="w-full"
-              disabled={exportingPdf}
-              onClick={() => void handleDownloadPdf()}
+              disabled={exportingPdf || analyzing}
+              onClick={() => void handleGeneratePdf('download')}
             >
               {exportingPdf ? <Loader2 className="w-4 h-4 animate-spin" /> : <Download className="w-4 h-4" />}
               {exportingPdf
                 ? lang === 'vi' ? 'Đang xuất file PDF...' : 'Generating PDF...'
                 : lang === 'vi' ? 'Tải file PDF (.pdf)' : 'Download PDF (.pdf)'}
             </PrimaryButton>
-            <SecondaryButton className="w-full" onClick={handleVectorPrint}>
+            <SecondaryButton className="w-full" disabled={exportingPdf} onClick={handleVectorPrint}>
               <Printer className="w-4 h-4" />
               {lang === 'vi' ? 'In / Lưu PDF sắc nét (Vector)' : 'Print / Save Vector PDF'}
             </SecondaryButton>
             {onOpenEmail && (
               <SecondaryButton
                 className="w-full"
-                onClick={() => {
-                  onClose();
-                  onOpenEmail();
-                }}
+                disabled={exportingPdf || analyzing}
+                onClick={() => void handleGeneratePdf('email')}
               >
-                <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />
-                {lang === 'vi' ? 'Soạn E-mail gửi khách' : 'Compose E-mail to Client'}
+                {exportingPdf && exportTask.action === 'email'
+                  ? <Loader2 className="w-4 h-4 animate-spin" />
+                  : <Mail className="w-4 h-4 text-blue-600 dark:text-blue-400" />}
+                {exportingPdf && exportTask.action === 'email'
+                  ? (lang === 'vi' ? 'Đang tạo PDF đính kèm…' : 'Preparing PDF attachment…')
+                  : (lang === 'vi' ? 'Đính kèm vào email' : 'Attach to email')}
               </SecondaryButton>
             )}
           </div>
@@ -990,6 +1010,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
               {/* Optional Safe Margin Guide Overlay (Hidden on Export) */}
               {showSafeGuides && (
                 <div
+                  data-pdf-guide="true"
                   style={{
                     position: 'absolute',
                     top: `${topMarginMm * MM_TO_PX}px`,
@@ -1006,6 +1027,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
 
               {/* QUOTATION CONTENT INSIDE DETECTED SAFE AREA */}
               <div
+                data-pdf-content="true"
                 style={{
                   position: 'relative',
                   zIndex: 2,
@@ -1074,23 +1096,18 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
 
                   // Group freight options if they share Origin, Destination, and Cont Type (vertical rowSpan like Ha Tinh PDF)
                   const freightRowsMeta = freightDisplayOptions.map((opt) => {
-                    const fLines = opt.lines.filter((l) => l.category !== 'LOCAL');
-                    const freightTotalUsd = fLines.reduce(
-                      (sum, l) => sum + (Number(l.unitSell) || 0) * (Number(l.quantity) || 0),
-                      0
-                    );
+                    const selling = getClassicQuoteSellingSummary(opt, quote, company, splitLocal);
                     const contType = extractContTypeLabel(quote.mode, opt.lines);
                     return {
                       opt,
                       contType,
-                      priceDisplay: formatPdfAmount(
-                        freightTotalUsd > 0
-                          ? freightTotalUsd
-                          : calculateQuotationOptionFinancials(opt, quote, company).netSellUsd,
-                        'USD'
-                      ),
+                      priceUsd: selling.routePriceUsd,
+                      priceKind: selling.routePriceKind,
+                      priceDisplay: formatPdfAmount(selling.routePriceUsd, 'USD'),
                     };
                   });
+                  const onlyFreightPrices = freightRowsMeta.every((row) => row.priceKind === 'FREIGHT_BEFORE_DISCOUNT');
+                  const onlyNetPrices = freightRowsMeta.every((row) => row.priceKind === 'NET_TOTAL');
 
                   const canMergeRoute =
                     freightRowsMeta.length > 1 &&
@@ -1158,6 +1175,48 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                     padding: `${cellPadY}px 7px`,
                     lineHeight: 1.32,
                   };
+                  const summaryLabelStyle: React.CSSProperties = {
+                    ...classicTdStyle, fontWeight: 700, textAlign: 'left', paddingLeft: 8, borderRight: 'none',
+                  };
+                  const summaryAmountStyle: React.CSSProperties = {
+                    ...classicTdStyle, ...numStyle, fontWeight: 700, textAlign: 'right', borderLeft: 'none',
+                  };
+                  // Shared by the split and combined tables. Original-currency sums
+                  // are gross subtotals; the engine's quotation-wide discount is applied once.
+                  const renderSellingSummary = () => <>
+                    {allCurrencyTotals.some((total) => total.currency !== 'USD') && (
+                      <tr>
+                        <td colSpan={3} style={summaryLabelStyle}>
+                          {label('Tạm tính theo nguyên tệ (trước chiết khấu)', 'ORIGINAL CURRENCY SUBTOTALS (BEFORE DISCOUNT)')}
+                        </td>
+                        <td colSpan={2} style={summaryAmountStyle}>
+                          {allCurrencyTotals.map((total) => `${total.currency} ${formatPdfAmount(total.total, total.currency)}`).join(' + ')}
+                        </td>
+                      </tr>
+                    )}
+                    <tr style={{ backgroundColor: '#f8fafc' }}>
+                      <td colSpan={3} style={summaryLabelStyle}>
+                        {label('Tạm tính trước chiết khấu (quy đổi USD)', 'SUBTOTAL BEFORE DISCOUNT (USD EQUIVALENT)')}
+                      </td>
+                      <td colSpan={2} style={summaryAmountStyle} data-pdf-subtotal-usd={classicSellingSummary.grossSellUsd.toFixed(2)}>
+                        USD {formatPdfAmount(classicSellingSummary.grossSellUsd, 'USD')}
+                      </td>
+                    </tr>
+                    {classicSellingSummary.discountUsd > 0 && (
+                      <tr>
+                        <td colSpan={3} style={summaryLabelStyle}>{label('Chiết khấu', 'DISCOUNT')}</td>
+                        <td colSpan={2} style={summaryAmountStyle} data-pdf-discount-usd={classicSellingSummary.discountUsd.toFixed(2)}>
+                          − USD {formatPdfAmount(classicSellingSummary.discountUsd, 'USD')}
+                        </td>
+                      </tr>
+                    )}
+                    <tr>
+                      <td colSpan={3} style={summaryLabelStyle}>TOTAL ALL IN (SUBJECT TO VAT)</td>
+                      <td colSpan={2} style={{ ...summaryAmountStyle, color: '#dc2626', fontSize: bodyPx + 1.2 }} data-pdf-net-total-usd={classicSellingSummary.netSellUsd.toFixed(2)}>
+                        USD {formatPdfAmount(classicSellingSummary.netSellUsd, 'USD')}
+                      </td>
+                    </tr>
+                  </>;
 
                   return (
                     <div
@@ -1312,7 +1371,11 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                               <th style={classicThStyle}>Origin</th>
                               <th style={classicThStyle}>Destination</th>
                               <th style={classicThStyle}>Cont type</th>
-                              <th style={classicThStyle}>Price (USD)</th>
+                              <th style={{ ...classicThStyle, whiteSpace: 'normal', width: 110 }}>
+                                {onlyFreightPrices
+                                  ? label('Cước trước chiết khấu (USD)', 'Freight before discount (USD)')
+                                  : onlyNetPrices ? label('Giá sau chiết khấu (USD)', 'Net total (USD)') : 'Price (USD)'}
+                              </th>
                               <th style={classicThStyle}>Line</th>
                               <th style={classicThStyle}>TT</th>
                               <th style={classicThStyle}>Valid</th>
@@ -1347,8 +1410,15 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                                       {row.contType}
                                     </td>
                                   )}
-                                  <td style={{ ...classicTdStyle, ...numStyle, textAlign: 'center', fontWeight: 700 }}>
+                                  <td style={{ ...classicTdStyle, ...numStyle, textAlign: 'center', fontWeight: 700 }} data-pdf-route-price-usd={row.priceUsd.toFixed(2)} data-pdf-route-price-kind={row.priceKind}>
                                     {row.priceDisplay}
+                                    {!onlyFreightPrices && !onlyNetPrices && (
+                                      <div style={{ fontSize: smallPx, fontWeight: 400, marginTop: 2 }}>
+                                        {row.priceKind === 'FREIGHT_BEFORE_DISCOUNT'
+                                          ? label('Cước trước chiết khấu', 'Freight before discount')
+                                          : label('Giá sau chiết khấu', 'Net total')}
+                                      </div>
+                                    )}
                                   </td>
                                   <td style={{ ...classicTdStyle, textAlign: 'center' }}>
                                     {row.opt.carrierName}
@@ -1434,7 +1504,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                                   colSpan={4}
                                   style={{ ...classicTdStyle, fontWeight: 700, textAlign: 'left', paddingLeft: 8 }}
                                 >
-                                  ESTIMATED TOTAL LOCAL CHARGES* (subjected to VAT)
+                                  ESTIMATED LOCAL CHARGES* (BEFORE DISCOUNT, SUBJECT TO VAT)
                                 </td>
                                 <td style={{ ...classicTdStyle, ...numStyle, textAlign: 'right', fontWeight: 700 }}>
                                   {localCurrencyTotals
@@ -1443,37 +1513,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                                 </td>
                               </tr>
 
-                              {/* TOTAL ALL IN row with red bold total (matches VNPromise official PDF) */}
-                              <tr>
-                                <td
-                                  colSpan={3}
-                                  style={{
-                                    ...classicTdStyle,
-                                    fontWeight: 700,
-                                    textAlign: 'left',
-                                    paddingLeft: 8,
-                                    borderRight: 'none',
-                                  }}
-                                >
-                                  TOTAL ALL IN (SUBJECT TO VAT)
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  style={{
-                                    ...classicTdStyle,
-                                    ...numStyle,
-                                    fontWeight: 700,
-                                    textAlign: 'right',
-                                    color: '#dc2626',
-                                    fontSize: bodyPx + 1.2,
-                                    borderLeft: 'none',
-                                  }}
-                                >
-                                  {allCurrencyTotals
-                                    .map((ct) => `${ct.currency} ${formatPdfAmount(ct.total, ct.currency)}`)
-                                    .join('  +  ')}
-                                </td>
-                              </tr>
+                              {renderSellingSummary()}
                             </tbody>
                           </table>
                         </div>
@@ -1512,30 +1552,7 @@ export const QuotePdfTemplateModal: React.FC<QuotePdfTemplateModalProps> = ({
                                   </tr>
                                 );
                               })}
-                              <tr>
-                                <td
-                                  colSpan={3}
-                                  style={{ ...classicTdStyle, fontWeight: 700, paddingLeft: 8, borderRight: 'none' }}
-                                >
-                                  TOTAL ALL IN (SUBJECT TO VAT)
-                                </td>
-                                <td
-                                  colSpan={2}
-                                  style={{
-                                    ...classicTdStyle,
-                                    ...numStyle,
-                                    fontWeight: 700,
-                                    textAlign: 'right',
-                                    color: '#dc2626',
-                                    fontSize: bodyPx + 1.2,
-                                    borderLeft: 'none',
-                                  }}
-                                >
-                                  {allCurrencyTotals
-                                    .map((ct) => `${ct.currency} ${formatPdfAmount(ct.total, ct.currency)}`)
-                                    .join('  +  ')}
-                                </td>
-                              </tr>
+                              {renderSellingSummary()}
                             </tbody>
                           </table>
                         </div>

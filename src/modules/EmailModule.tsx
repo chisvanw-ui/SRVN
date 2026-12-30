@@ -1,4 +1,6 @@
-import React, { useEffect, useMemo, useState } from 'react';
+import { authenticatedFetch, getStoredDeliveryAttempt, clearStoredDeliveryAttempt, isCompleteEmailDelivery, type EmailDeliveryReceipt } from '../lib/apiClient';
+import { auth } from '../lib/firebase';
+import React, { useEffect, useMemo, useRef, useState } from 'react';
 import {
   Archive,
   CheckCircle2,
@@ -37,7 +39,7 @@ import { GlassCard, PrimaryButton, SecondaryButton, SectionHeader } from '../com
 interface SmtpStatus {
   configured: boolean;
   fromAddress: string;
-  hostLabel: string;
+  hostLabel?: string;
 }
 
 const FOLDER_META: Array<{ id: EmailFolder | 'STARRED'; labelVi: string; labelEn: string; icon: React.ComponentType<{ className?: string }> }> = [
@@ -63,7 +65,6 @@ function buildQuoteEmailText(quote: Quotation, lang: 'vi' | 'en', senderName: st
   const totalFormatted = formatDisplayMoney(fin.netSellUsd, company.displayCurrency, company.usdToCurrency);
   const modeLabel = quote.mode === 'TRUCKING' || quote.mode === 'INLAND' ? 'Trucking kéo container' : quote.mode;
   const lineSummary = opt.lines
-    .slice(0, 8)
     .map((l) => `- ${l.code}: ${l.description} — ${l.unitSell.toLocaleString('en-US')} ${l.currency} x ${l.quantity}`)
     .join('\n');
 
@@ -137,6 +138,14 @@ export const EmailModule: React.FC = () => {
   const [composing, setComposing] = useState(false);
   const [editingDraftId, setEditingDraftId] = useState<string | undefined>(undefined);
   const [sending, setSending] = useState(false);
+  const sendingRef = useRef(false);
+  const mountedRef = useRef(false);
+  const actorIdentityRef = useRef(currentUser.id);
+  actorIdentityRef.current = currentUser.id;
+  useEffect(() => {
+    mountedRef.current = true;
+    return () => { mountedRef.current = false; };
+  }, []);
   const [smtpStatus, setSmtpStatus] = useState<SmtpStatus | null>(null);
   const [lastFallback, setLastFallback] = useState<{ to: string; cc: string; subject: string; body: string } | null>(null);
   const [personalPrefs, setPersonalPrefs] = useState<PersonalEmailPrefs>(() =>
@@ -184,7 +193,7 @@ export const EmailModule: React.FC = () => {
 
   useEffect(() => {
     let active = true;
-    fetch('/api/email/status')
+    authenticatedFetch('/api/email/status')
       .then((r) => (r.ok ? r.json() : null))
       .then((data) => {
         if (active && data) setSmtpStatus(data as SmtpStatus);
@@ -395,6 +404,7 @@ export const EmailModule: React.FC = () => {
 
   const handleSend = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (sendingRef.current) return;
     const toList = form.to.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
     const ccList = form.cc.split(/[,;\s]+/).map((s) => s.trim()).filter(Boolean);
     if (toList.length === 0 || !form.subject.trim() || !form.body.trim()) {
@@ -404,75 +414,76 @@ export const EmailModule: React.FC = () => {
       });
       return;
     }
-
+    const sessionUser = auth.currentUser;
+    const actorId = currentUser.id;
+    const isCurrentRequest = () => mountedRef.current && actorIdentityRef.current === actorId &&
+      sessionUser !== null && auth.currentUser === sessionUser && sessionUser.uid === actorId;
+    if (!isCurrentRequest()) return;
+    const payload = {
+      to: toList,
+      cc: ccList,
+      replyTo: currentUser.email,
+      subject: form.subject.trim(),
+      body: form.body.trim(),
+      confirmed: true,
+    };
+    const deliveryStorageKey = `sunrise_email_delivery:${actorId}`;
+    sendingRef.current = true;
     setSending(true);
     try {
-      const resp = await fetch('/api/email/send', {
+      const attempt = await getStoredDeliveryAttempt(deliveryStorageKey, payload);
+      if (!isCurrentRequest()) return;
+      const resp = await authenticatedFetch('/api/email/send', {
         method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          to: toList,
-          cc: ccList,
-          replyTo: personalPrefs.senderEmail || currentUser.email,
-          subject: form.subject.trim(),
-          body: form.body.trim(),
-        }),
+        headers: { 'Content-Type': 'application/json', 'Idempotency-Key': attempt.key },
+        body: JSON.stringify(payload),
       });
-      const result = (await resp.json()) as { ok: boolean; configured?: boolean; messageId?: string; error?: string };
-
-      if (result.ok) {
-        const sent = saveWorkspaceEmail({
-          id: editingDraftId,
-          folder: 'SENT',
-          subject: form.subject.trim(),
-          to: toList,
-          cc: ccList,
-          body: form.body.trim(),
-          isRead: true,
-          isStarred: false,
-          category: form.category,
-          linkedQuoteId: form.linkedQuoteId || undefined,
-          linkedCustomerId: form.linkedCustomerId || undefined,
-          deliveryMode: 'SMTP',
-          smtpMessageId: result.messageId,
-        });
-        setFolder('SENT');
-        setSelectedId(sent.id);
+      const result = (await resp.json()) as EmailDeliveryReceipt;
+      if (!isCurrentRequest()) return;
+      if (!resp.ok || !result.ok) {
+        throw new Error(result.error || (lang === 'vi' ? 'SMTP chưa xác nhận gửi email.' : 'SMTP has not confirmed this email.'));
+      }
+      const accepted = new Set((result.accepted || []).map((email) => email.toLowerCase()));
+      const complete = isCompleteEmailDelivery(result, [...toList, ...ccList]);
+      const existing = result.messageId ? emails.find((email) => email.smtpMessageId === result.messageId) : undefined;
+      const sent = existing || saveWorkspaceEmail({
+        id: editingDraftId || `smtp-${attempt.key}`,
+        folder: 'SENT',
+        subject: form.subject.trim(),
+        to: toList.filter((email) => accepted.has(email.toLowerCase())),
+        cc: ccList.filter((email) => accepted.has(email.toLowerCase())),
+        body: form.body.trim(),
+        isRead: true,
+        isStarred: false,
+        category: form.category,
+        linkedQuoteId: form.linkedQuoteId || undefined,
+        linkedCustomerId: form.linkedCustomerId || undefined,
+        deliveryMode: 'SMTP',
+        smtpMessageId: result.messageId,
+      });
+      setFolder('SENT');
+      setSelectedId(sent.id);
+      setLastFallback(null);
+      if (complete) {
         setComposing(false);
-        setLastFallback(null);
-        pushToast({ title: lang === 'vi' ? 'Đã gửi email thành công qua SMTP' : 'Email sent via SMTP', tone: 'success' });
+        clearStoredDeliveryAttempt(deliveryStorageKey, attempt);
+        pushToast({ title: lang === 'vi' ? 'Máy chủ SMTP đã nhận email' : 'SMTP server accepted the email', tone: 'success' });
       } else {
-        const fallbackSaved = saveWorkspaceEmail({
-          id: editingDraftId,
-          folder: 'SENT',
-          subject: form.subject.trim(),
-          to: toList,
-          cc: ccList,
-          body: form.body.trim(),
-          isRead: true,
-          isStarred: false,
-          category: form.category,
-          linkedQuoteId: form.linkedQuoteId || undefined,
-          linkedCustomerId: form.linkedCustomerId || undefined,
-          deliveryMode: 'MAILTO_FALLBACK',
-        });
-        setLastFallback({
-          to: toList.join(', '),
-          cc: ccList.join(', '),
-          subject: form.subject.trim(),
-          body: form.body.trim(),
-        });
-        setSelectedId(fallbackSaved.id);
+        // Keep both the form and key. Unchanged retries replay the partial receipt;
+        // changing recipients is an explicit new delivery operation.
+        setEditingDraftId(undefined);
+        const rejected = result.rejected || [];
         pushToast({
-          title:
-            lang === 'vi'
-              ? `Đã lưu vào lịch sử — mở ${PREFERRED_CLIENT_LABELS[personalPrefs.preferredClient]} để gửi ngay`
-              : `Saved to history — open ${PREFERRED_CLIENT_LABELS[personalPrefs.preferredClient]} to send`,
-          tone: 'info',
+          title: lang === 'vi'
+            ? `SMTP chưa chấp nhận đầy đủ người nhận${rejected.length ? `: ${rejected.join(', ')}` : ''}. Chỉ sửa người nhận để gửi mới tới các địa chỉ chưa nhận.`
+            : `SMTP did not accept every recipient${rejected.length ? `: ${rejected.join(', ')}` : ''}. Change recipients to send a new message only to those not accepted.`,
+          tone: 'warning',
         });
       }
-    } catch {
-      saveWorkspaceEmail({
+    } catch (error) {
+      // A late response must not insert another user's message into the current workspace.
+      if (!isCurrentRequest()) return;
+      const savedDraft = saveWorkspaceEmail({
         id: editingDraftId,
         folder: 'DRAFT',
         subject: form.subject.trim(),
@@ -486,21 +497,19 @@ export const EmailModule: React.FC = () => {
         linkedCustomerId: form.linkedCustomerId || undefined,
         deliveryMode: 'DRAFT',
       });
-      setLastFallback({
-        to: toList.join(', '),
-        cc: ccList.join(', '),
-        subject: form.subject.trim(),
-        body: form.body.trim(),
-      });
+      setEditingDraftId(savedDraft.id);
+      setSelectedId(savedDraft.id);
+      setFolder('DRAFT');
+      setLastFallback(null);
       pushToast({
-        title:
-          lang === 'vi'
-            ? `Đã lưu nháp — mở ${PREFERRED_CLIENT_LABELS[personalPrefs.preferredClient]} để gửi ngay`
-            : `Saved as draft — open ${PREFERRED_CLIENT_LABELS[personalPrefs.preferredClient]} to send`,
-        tone: 'info',
+        title: lang === 'vi'
+          ? `Đã giữ thư nháp. ${error instanceof Error ? error.message : 'Chưa xác nhận được việc gửi.'} Thử lại tại đây để kiểm tra cùng yêu cầu gửi.`
+          : `Draft preserved. ${error instanceof Error ? error.message : 'Delivery is unconfirmed.'} Retry here to check the same delivery request.`,
+        tone: 'warning',
       });
     } finally {
-      setSending(false);
+      sendingRef.current = false;
+      if (mountedRef.current) setSending(false);
     }
   };
 
@@ -526,7 +535,7 @@ export const EmailModule: React.FC = () => {
           <div className="flex flex-wrap items-center gap-2">
             <span className="text-xs text-slate-500 dark:text-slate-400">
               {smtpStatus?.configured
-                ? `SMTP sẵn sàng (${smtpStatus.hostLabel})`
+                ? (lang === 'vi' ? `SMTP sẵn sàng (${smtpStatus.fromAddress})` : `SMTP ready (${smtpStatus.fromAddress})`)
                 : lang === 'vi'
                 ? `Mặc định: ${PREFERRED_CLIENT_LABELS[personalPrefs.preferredClient]}`
                 : `Default: ${PREFERRED_CLIENT_LABELS[personalPrefs.preferredClient]}`}
