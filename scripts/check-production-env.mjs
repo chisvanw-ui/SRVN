@@ -2,6 +2,7 @@ import 'dotenv/config';
 import { lstatSync, readFileSync, realpathSync } from 'node:fs';
 import path from 'node:path';
 import { pathToFileURL } from 'node:url';
+import { readPrivateFileStorageConfig } from '../server/privateFileStorageConfig.mjs';
 
 function insideDirectory(root, candidate) {
   const relative = path.relative(root, candidate);
@@ -41,8 +42,20 @@ export function validateProductionEnvironment(env, firebaseConfig = {}, appDirec
   if (!databaseId) problems.push('Configure the Firestore database ID explicitly.');
   if (firebaseConfig.projectId && projectId !== firebaseConfig.projectId) problems.push('Backend Firebase project must match firebase-applet-config.json used by the frontend.');
   if (firebaseConfig.firestoreDatabaseId && databaseId !== firebaseConfig.firestoreDatabaseId) problems.push('Backend Firestore database must match firebase-applet-config.json used by the frontend.');
-  if (env.FIRESTORE_EMULATOR_HOST || env.FIREBASE_AUTH_EMULATOR_HOST) problems.push('Emulator endpoints must not be set in production.');
-  if (!validPrivateFilesDirectory(env.SRVN_FILES_DIR, appDirectory)) problems.push('SRVN_FILES_DIR must be an existing absolute private directory outside the application tree, with no symlink or junction ancestors.');
+  if (env.FIRESTORE_EMULATOR_HOST || env.FIREBASE_AUTH_EMULATOR_HOST || env.STORAGE_EMULATOR_HOST || env.FIREBASE_STORAGE_EMULATOR_HOST) problems.push('Emulator endpoints must not be set in production.');
+  try {
+    const storage = readPrivateFileStorageConfig(env);
+    if (storage.provider === 'disk') {
+      if (env.K_SERVICE || env.RENDER || env.DYNO) {
+        problems.push('Cloud production requires SRVN_FILES_PROVIDER=supabase with private cloud storage; a local disk cannot store private originals.');
+      } else if (!validPrivateFilesDirectory(storage.directory, appDirectory)) {
+        problems.push('SRVN_FILES_DIR must be an existing absolute private directory outside the application tree, with no symlink or junction ancestors.');
+      }
+    }
+  } catch {
+    // Report setting names only: provider errors must never echo a key or URL.
+    problems.push('Configure SRVN_FILES_PROVIDER and its required settings: SRVN_FILES_DIR for disk, or SUPABASE_URL, SUPABASE_SECRET_KEY and SRVN_FILES_BUCKET for supabase.');
+  }
   if (env.SMTP_HOST) {
     const port = Number(env.SMTP_PORT || 587);
     if (!Number.isInteger(port) || port < 1 || port > 65535) problems.push('SMTP_PORT must be a valid TCP port.');

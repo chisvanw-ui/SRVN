@@ -117,6 +117,10 @@ test('dirty input refuses execution, preserves source, and writes honest NOT_RUN
 test('runtime env and ignored .env are refused without exposing their values', async (t) => {
   const { repo } = await sourceFixture(t);
   await assert.rejects(assertNonProduction(repo, { SRVN_FILES_DIR: '/fixture/private' }), (error) => !error.message.includes('/fixture/private') && /Refusing/.test(error.message));
+  for (const key of ['SUPABASE_URL', 'SUPABASE_SECRET_KEY', 'SRVN_FILES_BUCKET', 'SRVN_FILES_PROVIDER', 'STORAGE_EMULATOR_HOST']) {
+    await assert.rejects(assertNonProduction(repo, { [key]: 'synthetic-cloud-setting' }),
+      (error) => !error.message.includes('synthetic-cloud-setting') && /Refusing/.test(error.message));
+  }
   await writeFile(path.join(repo, '.env'), 'SESSION_SECRET=fixture-value-only');
   await assert.rejects(assertNonProduction(repo, {}), /Refusing a working copy/);
 });

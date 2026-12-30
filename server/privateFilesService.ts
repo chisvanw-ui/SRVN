@@ -5,7 +5,8 @@ import type { ChatAttachment, DocumentCategory, DocumentRecord, DocumentVersion,
 import type { ApiIdentity } from './firebaseAuth.ts';
 import { getServerDb } from './firebaseAdmin.ts';
 import { ApiError } from './requestControl.ts';
-import { DiskFileStore, MAX_PRIVATE_FILE_BYTES, PRIVATE_FILE_ID, sha256 } from './privateFileStore.ts';
+import { MAX_PRIVATE_FILE_BYTES, PRIVATE_FILE_ID, sha256, type PrivateFileStore } from './privateFileStore.ts';
+import { createPrivateFileStore } from './privateFileStoreFactory.ts';
 
 type Json = Record<string, unknown>;
 type Access = DocumentRecord['accessLevel'];
@@ -180,6 +181,22 @@ class Context {
     return file;
   }
 
+  async documentFile(actor: ApiIdentity, documentId: string, version: number): Promise<PrivateFileRecord> {
+    const row = await this.document(actor, documentId);
+    const document = row.payload as unknown as DocumentRecord;
+    if (!Number.isSafeInteger(document.currentVersion) || document.currentVersion < version || !Array.isArray(document.versions)) {
+      fail(409, 'DOCUMENT_HISTORY_INVALID', 'Lịch sử chứng từ cần được kiểm tra trước khi tải tệp.');
+    }
+    const entries = document.versions.filter((item) => item.version === version);
+    if (entries.length > 1) fail(409, 'DOCUMENT_HISTORY_INVALID', 'Lịch sử chứng từ có phiên bản trùng nhau; cần đối soát trước khi tải tệp.');
+    const entry = entries[0];
+    if (!entry?.fileId) fail(404, 'ORIGINAL_UNAVAILABLE', 'Phiên bản cũ chưa có bản gốc. Cần tải lại tệp.');
+    const stored = (await this.file(entry.fileId))!;
+    if (stored.binding.kind !== 'document' || stored.binding.documentId !== documentId || stored.binding.version !== version
+      || stored.sizeBytes !== entry.sizeBytes || stored.checksumSha256 !== entry.checksumSha256) fail(403, 'FILE_FORBIDDEN', 'Phiên bản tệp không thuộc chứng từ này.');
+    return stored;
+  }
+
   async messageFile(actor: ApiIdentity, source: Source): Promise<PrivateFileRecord> {
     await this.thread(actor, source.threadId);
     const row = (await this.record('chat_message', source.messageId))!;
@@ -230,8 +247,8 @@ class Context {
 
 export class PrivateFilesService {
   private readonly database: () => Firestore;
-  private readonly store: DiskFileStore;
-  constructor(database: () => Firestore = getServerDb, store = new DiskFileStore()) { this.database = database; this.store = store; }
+  private readonly store: PrivateFileStore;
+  constructor(database: () => Firestore = getServerDb, store: PrivateFileStore = createPrivateFileStore()) { this.database = database; this.store = store; }
 
   private async transaction<T>(identity: ApiIdentity, run: (context: Context, actor: ApiIdentity) => Promise<T>): Promise<T> {
     const db = this.database();
@@ -343,9 +360,9 @@ export class PrivateFilesService {
   }
 
   private async upload(identity: ApiIdentity, upload: Upload, bytes: Buffer): Promise<ChatFileResult | DocumentFileResult> {
-    // Check access before disk writes, then recheck membership, scope and revision in
+    // Check access before byte storage, then recheck membership, scope and revision in
     // the final transaction. A crash between these steps leaves a private orphan,
-    // never a metadata receipt pointing at an unflushed file.
+    // never a metadata receipt pointing at a file that has not been durably stored.
     await this.transaction(identity, (context, actor) => this.apply(context, actor, upload, false));
     await this.store.put(upload.file, bytes);
     return this.transaction(identity, (context, actor) => this.apply(context, actor, upload, true));
@@ -366,7 +383,7 @@ export class PrivateFilesService {
     return this.upload(identity, this.prepare(identity, metadata, downloaded.bytes, 'document', source, downloaded.file.fileId), downloaded.bytes) as Promise<DocumentFileResult>;
   }
 
-  /** Explicit recovery of a legacy inline original. A successful disk flush and
+  /** Explicit recovery of a legacy inline original. Successful durable storage and
    * metadata transaction replace only that attachment; all other originals survive. */
   async importLegacyChat(identity: ApiIdentity, raw: unknown): Promise<ChatFileResult> {
     const source = sourceInput(object(raw));
@@ -416,24 +433,23 @@ export class PrivateFilesService {
   }
   async downloadChat(identity: ApiIdentity, rawSource: unknown): Promise<{ file: PrivateFileReceipt; bytes: Buffer }> {
     const source = sourceInput(object(rawSource));
-    const file = await this.transaction(identity, (context, actor) => context.messageFile(actor, source));
-    const bytes = await this.store.read(file);
-    return { file: receipt(file), bytes };
+    return this.download(identity, (context, actor) => context.messageFile(actor, source));
   }
   async downloadDocument(identity: ApiIdentity, rawId: unknown, rawVersion: unknown): Promise<{ file: PrivateFileReceipt; bytes: Buffer }> {
     const documentId = id(rawId);
     const version = typeof rawVersion === 'string' && /^[1-9][0-9]{0,5}$/.test(rawVersion) ? Number(rawVersion) : rawVersion;
     if (!Number.isSafeInteger(version) || Number(version) < 1) fail(400, 'INVALID_VERSION', 'Phiên bản không hợp lệ.');
-    const file = await this.transaction(identity, async (context, actor) => {
-      const row = await context.document(actor, documentId);
-      const document = row.payload as unknown as DocumentRecord;
-      const entry = document.versions?.find((item) => item.version === version);
-      if (!entry?.fileId) fail(404, 'ORIGINAL_UNAVAILABLE', 'Phiên bản cũ chưa có bản gốc. Cần tải lại tệp.');
-      const stored = (await context.file(entry.fileId))!;
-      if (stored.binding.kind !== 'document' || stored.binding.documentId !== documentId || stored.binding.version !== version
-        || stored.sizeBytes !== entry.sizeBytes || stored.checksumSha256 !== entry.checksumSha256) fail(403, 'FILE_FORBIDDEN', 'Phiên bản tệp không thuộc chứng từ này.');
-      return stored;
-    });
-    return { file: receipt(file), bytes: await this.store.read(file) };
+    return this.download(identity, (context, actor) => context.documentFile(actor, documentId, Number(version)));
+  }
+
+  private async download(identity: ApiIdentity, authorize: (context: Context, actor: ApiIdentity) => Promise<PrivateFileRecord>): Promise<{ file: PrivateFileReceipt; bytes: Buffer }> {
+    const file = await this.transaction(identity, authorize);
+    const bytes = await this.store.read(file);
+    // Cloud reads can outlive a membership or document/message change. Recheck the
+    // current binding before releasing bytes; a newly valid reference to another
+    // file must not authorize the bytes already read from the original reference.
+    const current = await this.transaction(identity, authorize);
+    if (digest(current) !== digest(file)) fail(409, 'SOURCE_CHANGED', 'Tệp hoặc tham chiếu đã thay đổi trong lúc tải. Vui lòng thử lại.');
+    return { file: receipt(current), bytes };
   }
 }

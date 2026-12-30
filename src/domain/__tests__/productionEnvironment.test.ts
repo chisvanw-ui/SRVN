@@ -7,6 +7,13 @@ import { assertProductionEnvironment, validateProductionEnvironment, validPrivat
 const config = { projectId: 'demo-srvn-config', firestoreDatabaseId: '(default)' };
 let temporary = '';
 const valid = { NODE_ENV: 'production', APP_URL: 'https://srvn.example.test', SESSION_SECRET: 'test-only-configuration-value-long-enough', SRVN_FILES_DIR: '' };
+const cloud = {
+  ...valid,
+  SRVN_FILES_PROVIDER: 'supabase',
+  SUPABASE_URL: 'https://abcdefghijklmnopqrst.supabase.co',
+  SUPABASE_SECRET_KEY: 'sb_secret_' + 'test_only_fixture_value_not_a_real_key',
+  SRVN_FILES_BUCKET: 'srvn-private-files',
+};
 beforeAll(() => {
   temporary = fs.mkdtempSync(path.join(fs.realpathSync(os.tmpdir()), 'srvn-production-env-'));
   valid.SRVN_FILES_DIR = path.join(temporary, 'private-files');
@@ -24,6 +31,47 @@ describe('production configuration preflight', () => {
     expect(errors).toHaveLength(5);
   });
   it('does not require production secrets for local development', () => expect(validateProductionEnvironment({ NODE_ENV: 'development' }, {})).toEqual([]));
+  it('accepts cloud storage without requiring a local originals directory', () => {
+    expect(validateProductionEnvironment(cloud, config)).toEqual([]);
+    expect(validateProductionEnvironment({ ...cloud, K_SERVICE: 'sunrise-business-os' }, config)).toEqual([]);
+  });
+  it.each(['K_SERVICE', 'RENDER', 'DYNO'])('rejects disk storage on the %s cloud runtime even with a valid local directory', (runtime) => {
+    const errors = validateProductionEnvironment({ ...valid, [runtime]: 'active' }, config);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/Cloud production requires SRVN_FILES_PROVIDER=supabase/);
+    expect(validateProductionEnvironment({ ...cloud, [runtime]: 'active' }, config)).toEqual([]);
+  });
+  it.each(['FIRESTORE_EMULATOR_HOST', 'FIREBASE_AUTH_EMULATOR_HOST', 'STORAGE_EMULATOR_HOST', 'FIREBASE_STORAGE_EMULATOR_HOST'])('rejects production emulator routing through %s with cloud storage', (setting) => {
+    const errors = validateProductionEnvironment({ ...cloud, [setting]: 'localhost:9199' }, config);
+    expect(errors).toHaveLength(1);
+    expect(errors[0]).toMatch(/Emulator endpoints/);
+  });
+  it('rejects missing or invalid cloud storage configuration without falling back to disk', () => {
+    const invalid = [
+      { SRVN_FILES_PROVIDER: 'unknown' },
+      { SUPABASE_URL: '' },
+      { SUPABASE_URL: 'http://abcdefghijklmnopqrst.supabase.co' },
+      { SUPABASE_URL: 'https://abcdefghijklmnopqrst.supabase.co/storage/v1' },
+      { SUPABASE_SECRET_KEY: '' },
+      { SUPABASE_SECRET_KEY: 'sb_publishable_' + 'test_only_value_not_a_real_key' },
+      { SRVN_FILES_BUCKET: '' },
+      { SRVN_FILES_BUCKET: '../private-files' },
+    ];
+    for (const override of invalid) {
+      const errors = validateProductionEnvironment({ ...cloud, SRVN_FILES_DIR: valid.SRVN_FILES_DIR, ...override }, config);
+      expect(errors).toHaveLength(1);
+      expect(errors[0]).toMatch(/Configure SRVN_FILES_PROVIDER/);
+    }
+  });
+  it('does not expose invalid storage credentials or URL credentials in startup errors', () => {
+    const secret = 'invalid-private-storage-secret';
+    const url = 'https://private-user:private-password@abcdefghijklmnopqrst.supabase.co';
+    let failure = '';
+    try { assertProductionEnvironment({ ...cloud, SUPABASE_SECRET_KEY: secret, SUPABASE_URL: url }, config); }
+    catch (error) { failure = String(error); }
+    expect(failure).toMatch(/Production configuration is incomplete/);
+    for (const value of [secret, url, 'private-password']) expect(failure).not.toContain(value);
+  });
   it('requires an explicit existing private originals directory in production', () => {
     for (const directory of ['', 'files', path.join(temporary, 'missing')]) {
       expect(validateProductionEnvironment({ ...valid, SRVN_FILES_DIR: directory }, config).join(' ')).toMatch(/SRVN_FILES_DIR/);

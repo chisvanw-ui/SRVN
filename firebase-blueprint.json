@@ -274,7 +274,7 @@
     },
     "PrivateFileMetadata": {
       "title": "PrivateFileMetadata",
-      "description": "Server-only metadata for bytes stored in the configured private durable file directory. Contains no file bytes, credentials, signed download URL or client-selectable path. The backend always reauthorizes the binding and current resource before download; possession of fileId grants no access.",
+      "description": "Server-only metadata for original bytes in one configured private durable store: hosted Supabase Storage or a legacy private disk directory. The server chooses the provider and object prefix; schema, storageKey=fileId and client access rules are unchanged. Contains no file bytes, credentials, signed download URL or client-selectable path. The backend reauthorizes the binding and current resource before and after reading bytes; possession of fileId grants no access.",
       "type": "object",
       "additionalProperties": false,
       "properties": {

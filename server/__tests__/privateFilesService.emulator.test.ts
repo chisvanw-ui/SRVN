@@ -6,7 +6,7 @@ import { Firestore } from 'firebase-admin/firestore';
 import { afterAll, beforeAll, beforeEach, describe, expect, it } from 'vitest';
 import type { ApiIdentity } from '../firebaseAuth.ts';
 import { PrivateFilesService } from '../privateFilesService.ts';
-import { DiskFileStore, sha256 } from '../privateFileStore.ts';
+import { DiskFileStore, sha256, type PrivateFileStore } from '../privateFileStore.ts';
 import { buildWorkspaceStoredRecord, workspaceDocId } from '../../src/domain/workspaceAccess.ts';
 import type { ChatAttachment, RoleId } from '../../src/domain/types.ts';
 
@@ -49,6 +49,37 @@ async function message(threadId: string, attachment: ChatAttachment, sender = 's
   const payload = { id: messageId, channel: threadId, senderId: sender, senderName: sender, text: '', attachments: [attachment] };
   await docRef('chat_message', messageId).set(buildWorkspaceStoredRecord('chat_message', messageId, JSON.stringify(payload), { uid: sender, name: sender, role: 'sales_executive', departmentId: 'sales' }));
   return { threadId, messageId, attachmentId: attachment.id };
+}
+
+/** Hold verified original bytes at the I/O boundary while real emulator records
+ * change. The caller must not receive a result authorized only before that wait. */
+async function duringRead<T>(run: (reader: PrivateFilesService) => Promise<T>, change: () => Promise<unknown>): Promise<PromiseSettledResult<T>> {
+  const disk = new DiskFileStore(files);
+  let signalStarted!: () => void;
+  let release!: () => void;
+  const started = new Promise<void>((resolve) => { signalStarted = resolve; });
+  const resumed = new Promise<void>((resolve) => { release = resolve; });
+  const delayed: PrivateFileStore = {
+    put: (identity, data) => disk.put(identity, data),
+    read: async (identity) => {
+      const original = await disk.read(identity);
+      signalStarted();
+      await resumed;
+      return original;
+    },
+  };
+  const completed: Promise<PromiseSettledResult<T>> = run(new PrivateFilesService(() => db, delayed)).then(
+    (value) => ({ status: 'fulfilled', value }),
+    (reason) => ({ status: 'rejected', reason }),
+  );
+  try {
+    await Promise.race([started, completed.then(() => { throw new Error('Download must reach the deferred byte read.'); })]);
+    await change();
+  } finally {
+    release();
+    await completed;
+  }
+  return completed;
 }
 
 describe.skipIf(!localEmulator)('Original files with Firestore transactions (loopback emulator only)', () => {
@@ -126,6 +157,39 @@ describe.skipIf(!localEmulator)('Original files with Firestore transactions (loo
     await expect(service.downloadDocument(actor('admin'), saved.document.id, 1)).rejects.toMatchObject({ code: 'ADMIN_UNVERIFIED' });
   });
 
+  it.each([
+    ['suspended membership', 'MEMBERSHIP_INACTIVE'],
+    ['changed department', 'DOCUMENT_FORBIDDEN'],
+    ['document tombstone', 'RECORD_NOT_READY'],
+    ['changed file binding', 'FILE_FORBIDDEN'],
+    ['invalid current version', 'DOCUMENT_HISTORY_INVALID'],
+    ['duplicate version reference', 'DOCUMENT_HISTORY_INVALID'],
+    ['changed file receipt', 'SOURCE_CHANGED'],
+  ] as const)('withholds document bytes after %s during storage I/O', async (change, code) => {
+    const saved = await service.uploadDocument(actor(), documentMeta('DEPARTMENT'), bytes);
+    const result = await duringRead((reader) => reader.downloadDocument(actor('sale_b'), saved.document.id, 1), async () => {
+      switch (change) {
+        case 'suspended membership': return db.doc('users/sale_b').update({ status: 'SUSPENDED' });
+        case 'changed department': return db.doc('users/sale_b').update({ departmentId: 'operations' });
+        case 'document tombstone': return docRef('document', saved.document.id).update({ deleted: true });
+        case 'changed file binding': return db.doc('private_files/' + saved.file.fileId).update({ 'binding.documentId': 'another-document' });
+        case 'invalid current version': return docRef('document', saved.document.id).update({ 'payload.currentVersion': 0 });
+        case 'duplicate version reference': return docRef('document', saved.document.id).update({ 'payload.versions': [saved.document.versions[0], saved.document.versions[0]] });
+        case 'changed file receipt': return db.doc('private_files/' + saved.file.fileId).update({ fileName: 'Changed-after-read.txt' });
+      }
+    });
+    expect(result).toMatchObject({ status: 'rejected', reason: { code } });
+  });
+
+  it('keeps an authorized historical version downloadable when a newer version is appended during storage I/O', async () => {
+    const saved = await service.uploadDocument(actor(), documentMeta(), bytes);
+    const result = await duringRead((reader) => reader.downloadDocument(actor('sale_b'), saved.document.id, 1), () => service.uploadDocument(actor(), {
+      operationId: randomUUID(), documentId: saved.document.id, expectedRevision: 1, fileName: 'new-version.txt', mimeType: 'text/plain',
+    }, Buffer.from('New document version')));
+    expect(result).toEqual({ status: 'fulfilled', value: { file: saved.file, bytes } });
+    expect((await docRef('document', saved.document.id).get()).get('payload.currentVersion')).toBe(2);
+  });
+
   it('enforces finance/confidential classification even if attachment metadata claims PUBLIC_TEAM', async () => {
     const finance = await service.uploadChat(actor('finance'), chatMeta('general', 'FINANCE_ONLY'), bytes);
     const source = await message('general', { ...finance.attachment, accessLevel: 'PUBLIC_TEAM' }, 'finance');
@@ -147,6 +211,39 @@ describe.skipIf(!localEmulator)('Original files with Firestore transactions (loo
     await expect(service.downloadChat(actor('sale_b'), forged)).rejects.toMatchObject({ code: 'FILE_FORBIDDEN' });
     await docRef('chat_message', source.messageId).update({ 'payload.deletedAt': new Date().toISOString() });
     await expect(service.downloadChat(actor('sale_b'), source)).rejects.toMatchObject({ code: 'FILE_FORBIDDEN' });
+  });
+
+  it.each([
+    ['thread membership removed', 'THREAD_FORBIDDEN'],
+    ['thread tombstone', 'RECORD_NOT_READY'],
+    ['message tombstone', 'RECORD_NOT_READY'],
+    ['message soft deletion', 'FILE_FORBIDDEN'],
+  ] as const)('withholds chat bytes after %s during storage I/O', async (change, code) => {
+    const threadId = 'dm:sale_a:sale_b'; await thread(threadId, ['sale_a', 'sale_b'], 'DM', 'PRIVATE');
+    const uploaded = await service.uploadChat(actor(), chatMeta(threadId), bytes);
+    const source = await message(threadId, uploaded.attachment);
+    const result = await duringRead((reader) => reader.downloadChat(actor('sale_b'), source), async () => {
+      switch (change) {
+        case 'thread membership removed': return docRef('chat_thread', threadId).update({ readerIds: ['sale_a', 'sale_c'], 'payload.participantIds': ['sale_a', 'sale_c'] });
+        case 'thread tombstone': return docRef('chat_thread', threadId).update({ deleted: true });
+        case 'message tombstone': return docRef('chat_message', source.messageId).update({ deleted: true });
+        case 'message soft deletion': return docRef('chat_message', source.messageId).update({ 'payload.deletedAt': new Date().toISOString() });
+      }
+    });
+    expect(result).toMatchObject({ status: 'rejected', reason: { code } });
+  });
+
+  it('does not return previously read bytes when the message changes to another valid file receipt', async () => {
+    const metadata = chatMeta();
+    const uploaded = await service.uploadChat(actor(), metadata, bytes);
+    const replacementBytes = Buffer.from('Replacement original');
+    const replacement = await service.uploadChat(actor(), { ...metadata, operationId: randomUUID() }, replacementBytes);
+    const source = await message('general', uploaded.attachment);
+    const result = await duringRead((reader) => reader.downloadChat(actor('sale_b'), source), () => docRef('chat_message', source.messageId).update({
+      'payload.attachments': [replacement.attachment],
+    }));
+    expect(result).toMatchObject({ status: 'rejected', reason: { code: 'SOURCE_CHANGED' } });
+    expect((await service.downloadChat(actor('sale_b'), source)).bytes).toEqual(replacementBytes);
   });
 
   it('copies a private chat file to the Vault only after explicit sharing confirmation', async () => {

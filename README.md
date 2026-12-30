@@ -2,7 +2,7 @@
 
 Nền tảng Logistics / Freight Forwarding cho Sunrise Việt Nam: CRM, Pricing, Báo giá, Shipment, Finance, BI, chat nội bộ, lịch tàu, tracking và trợ lý AI.
 
-**Candidate ngày 29/12/2026, dựa trên main `514678ccc0d6168ce115f73094d658e9d749a8fd`. Phiên bản package giữ nguyên `0.0.0`. Chưa triển khai production hoặc chuyển đổi dữ liệu thật.**
+**Hướng hiện hành ngày 30/12/2026: hoàn toàn online, không nối PC.** Candidate tiếp nối nhánh phát triển tại `df6ab69adb41668d930e4b13777f16492d4a8018`, giữ version `0.0.0`. Bản AI Studio tại `https://sunrise-business-os.ai.studio` đã được publish ngày 22/12 từ nhánh main cũ; candidate cloud mới chưa được phát hành hoặc chuyển dữ liệu thật. Xem [hướng dẫn cloud](docs/CLOUD_ONLY_DEPLOYMENT.md).
 
 ## Bắt đầu phát triển
 
@@ -38,7 +38,8 @@ npm run test:production
 - [Mời thành viên và quản lý team](docs/TEAM_ONBOARDING.md).
 - [API, Firebase Admin, AI và email](docs/BACKEND_READINESS.md).
 - [Firestore v2 và trình tự chuyển đổi](docs/FIRESTORE_V2_ROLLOUT.md).
-- [Chuẩn bị Cloud Run / VPS / custom domain / PWA](docs/PRODUCTION_PREPARATION.md).
+- [Chạy online với AI Studio, Firebase hiện tại và kho tệp private](docs/CLOUD_ONLY_DEPLOYMENT.md).
+- [Các bước kiểm tra trước production](docs/PRODUCTION_PREPARATION.md).
 
 **Không triển khai riêng rules v2 lên dữ liệu legacy.** Workspace chỉ đồng bộ sau khi chuyển đổi được kiểm tra và readiness marker được thiết lập theo runbook. Công cụ migration trong repository chỉ lập kế hoạch offline; không ghi lên Firebase thật.
 

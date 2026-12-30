@@ -11,6 +11,13 @@ export const sha256 = (bytes: Buffer | string): string => createHash('sha256').u
 
 export interface FileBytesIdentity { fileId: string; sizeBytes: number; checksumSha256: string; }
 
+/** Bytes are acknowledged only after the store has verified the full original.
+ * A stable fileId is create-only; later document versions receive a new fileId. */
+export interface PrivateFileStore {
+  put(identity: FileBytesIdentity, bytes: Buffer): Promise<void>;
+  read(identity: FileBytesIdentity): Promise<Buffer>;
+}
+
 function unavailable(): ApiError {
   return new ApiError(503, 'FILE_STORAGE_UNAVAILABLE', 'Kho tệp gốc chưa sẵn sàng. Vui lòng liên hệ quản trị viên.');
 }
@@ -21,7 +28,7 @@ function inside(parent: string, child: string): boolean {
 
 /** The configured directory is provisioned by the installer, never under a release/web root.
  * Object names contain no caller-provided filename. Existing objects are immutable. */
-export class DiskFileStore {
+export class DiskFileStore implements PrivateFileStore {
   private readonly directory: string;
   private readonly appDirectory: string;
   private readonly reserveBytes: number;

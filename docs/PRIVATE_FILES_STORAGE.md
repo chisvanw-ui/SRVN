@@ -1,6 +1,6 @@
-# Lưu bản gốc chat và chứng từ — candidate 29/12/2026
+# Lưu bản gốc chat và chứng từ — cloud candidate 30/12/2026
 
-Tiếp nối remote `b91834d44ed40c31ffc99193dfea47f313deaf77`, repository `chisvanw-ui/SRVN`, giữ version `0.0.0` và Firebase hiện tại. Đây là source triển khai trên PC Windows chạy liên tục. Chưa cài lên PC, chạy migration production, thay DNS hoặc bật tunnel.
+Tiếp nối remote `df6ab69adb41668d930e4b13777f16492d4a8018`, repository `chisvanw-ui/SRVN`, giữ version `0.0.0` và Firebase hiện tại. Người dùng chọn chạy hoàn toàn online, không nối PC. Candidate thêm kho Supabase riêng tư; chưa tạo bucket, chuyển tệp thật hoặc phát hành candidate lên AI Studio. Xem [hướng triển khai cloud](CLOUD_ONLY_DEPLOYMENT.md).
 
 ## Hành vi đã triển khai
 
@@ -13,7 +13,17 @@ Tiếp nối remote `b91834d44ed40c31ffc99193dfea47f313deaf77`, repository `chis
 
 ## Nơi lưu và quyền
 
-`SRVN_FILES_DIR` là đường dẫn tuyệt đối đã tồn tại ngoài source, release, public và dist. PC dùng `C:\ProgramData\SunriseBusinessOS\files`; bộ cài xác nhận NTFS và cấp LOCAL SERVICE Modify riêng thư mục này. Runtime config, ADC và tunnel token vẫn ở vùng riêng chỉ đọc đối với dịch vụ.
+### Cloud hiện hành
+
+`SRVN_FILES_PROVIDER=supabase` dùng `SUPABASE_URL`, `SUPABASE_SECRET_KEY` và `SRVN_FILES_BUCKET` trong môi trường server. Không yêu cầu `SRVN_FILES_DIR`. URL phải là origin HTTPS chuẩn của hosted project; secret key mới `sb_secret_...` chỉ gửi ở header `apikey`, không đưa vào trình duyệt, bearer JWT hoặc URL. Không tự đổi sang disk khi cloud lỗi.
+
+Adapter xác minh bucket có `public:false` trước mỗi thao tác. Object dùng key cố định `private-files/v1/fil_<64 hex>.blob`, `POST` với `x-upsert:false`; không có đường overwrite/delete. Upload thành công hoặc báo trùng đều phải đọc lại bytes và đối chiếu kích thước/SHA-256 trước ACK. Nếu mất ACK, giữ nguyên operationId để retry; một object khác nội dung không được ghi đè. Đây là bất biến do ứng dụng thực thi, không phải WORM: quản trị viên nhà cung cấp vẫn có thể sửa/xóa dữ liệu.
+
+Mỗi thao tác kho có deadline 25 giây cho toàn bộ kiểm tra bucket, HTTP upload/download và đối chiếu. `AbortController` hủy request thật; không dùng Promise.race để bỏ lại I/O đang chiếm slot. Response metadata bị chặn ở 16 KiB; original bị chặn ở kích thước receipt, tối đa 10 MiB. Không chấp nhận redirect hoặc response nén; không lấy checksum metadata thay cho hash bytes. Hạn mức Supabase Free, pause và backup riêng cho bytes được ghi trong hướng dẫn cloud. Lưu bản mới dùng fileId mới như hợp đồng hiện hành.
+
+### Disk giữ tương thích cho bản cũ
+
+Chỉ `SRVN_FILES_PROVIDER=disk` mới yêu cầu `SRVN_FILES_DIR` là đường dẫn tuyệt đối đã tồn tại ngoài source, release, public và dist. PC cũ dùng `C:\ProgramData\SunriseBusinessOS\files`; mã cài Windows được giữ để tương thích, không phải hướng triển khai hiện hành. Production phát hiện Cloud Run/Render/Heroku sẽ từ chối dùng disk.
 
 Mỗi object có tên `fil_<64 hex>.blob`. Tên do người dùng nhập không bao giờ được dùng làm đường dẫn trên ổ đĩa. Backend từ chối symlink/junction, kiểm tra dung lượng trống dự phòng 1 GiB, ghi tệp tạm và fsync, công bố object hoàn chỉnh bằng hard link không ghi đè rồi kiểm tra hash. Mọi lần `put()` thành công, kể cả retry thấy object đã tồn tại, đều phải tự hoàn tất flush file đích; không dựa vào writer khác đang chạy. Triển khai này fsync cả thư mục trên POSIX; trên Windows chỉ fsync tệp. Cần nghiệm thu NTFS, reboot và khôi phục trên PC thật; kiểm thử Linux không chứng minh khả năng chống mất điện của phần cứng.
 
@@ -26,7 +36,7 @@ Firestore chỉ lưu metadata mới:
 | `workspace_records` / `chat_message` | Receipt của attachment; tối đa 4 tệp mới, không có bytes/base64 mới. |
 | `audit_logs` | Upload, phiên bản, khôi phục bản cũ hoặc sao chép Vault; ghi cùng transaction với metadata. |
 
-Mọi endpoint kiểm tra Firebase ID token, ACTIVE membership và Admin marker khi áp dụng. Transaction tải lên kiểm tra lại hồ sơ/quyền và readiness marker sau khi ghi bytes. Tải xuống dùng document/version hoặc thread/message/attachment thật, không dùng fileId như bằng chứng quyền. DM chỉ hai người tham gia, kể cả Admin cũng không được tải tệp nếu ngoài cuộc trò chuyện. Phòng ban, finance và confidential giữ scope hiện có. Chặn tệp bị tombstone, message đã xóa và tham chiếu không thuộc nguồn.
+Mọi endpoint kiểm tra Firebase ID token, ACTIVE membership và Admin marker khi áp dụng. Transaction tải lên kiểm tra lại hồ sơ/quyền và readiness marker sau khi ghi bytes. Tải xuống dùng document/version hoặc thread/message/attachment thật, không dùng fileId như bằng chứng quyền; sau đọc bytes, transaction kiểm lại quyền và binding trước khi trả kết quả. DM chỉ hai người tham gia, kể cả Admin cũng không được tải tệp nếu ngoài cuộc trò chuyện. Phòng ban, finance và confidential giữ scope hiện có. Chặn tệp bị tombstone, message đã xóa và tham chiếu không thuộc nguồn.
 
 ## API
 
@@ -49,7 +59,7 @@ Loại hỗ trợ: PDF, PNG, JPEG, WebP, XLS/XLSX, DOC/DOCX, TXT/CSV, gồm Unic
 
 Không thể tái tạo bản gốc từ tên file, kích thước, preview hoặc checksum giả. Những bản chỉ còn metadata phải được tải lại từ nguồn còn tồn tại, thành phiên bản mới; lịch sử metadata cũ được giữ nguyên.
 
-Với chat còn exact base64 trên Firestore, thao tác khôi phục có chủ đích sẽ kiểm tra quyền, validate bytes và lưu vào ổ đĩa, sau đó transaction ghi receipt + audit và thay đúng attachment. Chỉ xóa trường inline cũ sau commit thành công. Nếu disk/transaction lỗi, bản gốc inline giữ nguyên; mã attachment trùng/không rõ ràng bị từ chối để bảo toàn cả hai bản. Các attachment khác trong cùng message không bị xóa. Generic client sync bị chặn khi còn legacy bytes; receipt giả không cho phép xóa bản cũ.
+Với chat còn exact base64 trên Firestore, thao tác khôi phục có chủ đích sẽ kiểm tra quyền, validate bytes và lưu vào kho đã cấu hình, sau đó transaction ghi receipt + audit và thay đúng attachment. Chỉ xóa trường inline cũ sau commit thành công. Nếu storage/transaction lỗi, bản gốc inline giữ nguyên; mã attachment trùng/không rõ ràng bị từ chối để bảo toàn cả hai bản. Các attachment khác trong cùng message không bị xóa. Generic client sync bị chặn khi còn legacy bytes; receipt giả không cho phép xóa bản cũ.
 
 Cache trình duyệt cũ có bytes được bảo toàn tại key cũ, không tự ghi đè/xóa; business state và cache mới không chứa bytes. Bản xuất JSON workspace chỉ chứa dữ liệu/metadata, **không chứa kho originals hoặc bytes tại key cache cũ**. Trước khi xóa cache hoặc thay thiết bị, quản trị viên cần sao lưu riêng cache cũ trên đúng thiết bị và đối soát các tệp chỉ tồn tại cục bộ; chưa có công cụ import tự động cho cache chỉ tồn tại cục bộ. Chưa chạy import hoặc xóa cache trên bất kỳ thiết bị người dùng nào.
 
@@ -57,19 +67,21 @@ Cache trình duyệt cũ có bytes được bảo toàn tại key cũ, không t�
 
 1. Inventory/export dữ liệu thật và cache cũ; xác minh marker workspace v2, quyền Firebase Admin, backup metadata và originals. Không bật marker bằng dữ liệu giả.
 2. Dừng mọi writer trong cửa sổ bảo trì, gồm client truy cập Firestore trực tiếp. Áp code, rules, blueprint và client tương thích cùng đợt; client cũ tạo chứng từ trực tiếp sẽ bị rules mới từ chối.
-3. Tạo kho NTFS riêng, chạy Prepare/Register theo [hướng dẫn PC](PC_SELF_HOST.md). Production bắt buộc thư mục tồn tại; schema cài đặt Windows chuyển sang 2 theo quy trình nâng cấp offline, giữ secrets và originals.
-4. Chạy lint/unit/rules emulator/build/browser/runtime; trên PC kiểm tra upload → tải lại → reboot → tải lại exact checksum, DM/department/finance, hết chỗ và khôi phục backup. Kiểm tra Firebase/SMTP/AI thật theo hồ sơ phát hành.
-5. Chỉ mở tunnel khi CI đúng commit và các điều kiện vận hành còn thiếu đã được xác nhận. Chủ dự án đã cho phép phát hành; hiện thiếu kết nối và bằng chứng thực thi, không phải cần phê duyệt lại mục tiêu.
+3. Chuẩn bị bucket riêng tư và secrets theo [hướng dẫn cloud](CLOUD_ONLY_DEPLOYMENT.md). Nếu có originals trên disk cũ, copy đúng key/fileId, kích thước và SHA-256 trước khi đổi provider; kiểm tra toàn bộ receipt. Đổi biến môi trường không tự chuyển dữ liệu.
+4. Chạy lint/unit/rules emulator/build/browser/runtime; trên cloud kiểm tra upload → tải lại → restart/redeploy → tải lại exact checksum, DM/department/finance, quota và khôi phục backup. Kiểm tra Firebase/SMTP/AI thật theo hồ sơ phát hành.
+5. Publish đúng source candidate sau khi các gate và điều kiện vận hành đạt. Bản AI Studio đang online nối nhánh main cũ; không bấm Republish rồi coi như đã phát hành nhánh phát triển.
 
 ## Backup và khôi phục
 
-Phải backup Firestore metadata và toàn bộ `files` tại cùng mốc đã ngừng ghi. Chỉ sao chép ZIP ứng dụng không phải backup chứng từ; chỉ export Firestore cũng không đủ. Tắt tunnel không tự ngừng các client Firestore đang mở, vì vậy cần kế hoạch ngừng toàn bộ writers và đợi request đang xử lý kết thúc trước snapshot.
+Phải backup Firestore metadata và toàn bộ original objects tại cùng mốc đã ngừng ghi. Chỉ sao chép ZIP ứng dụng không phải backup chứng từ; chỉ export Firestore hoặc backup database Supabase cũng không chứa object bytes. Ngừng Express không tự ngừng các client Firestore đang mở, vì vậy cần kế hoạch ngừng toàn bộ writers và đợi request đang xử lý kết thúc trước snapshot. Backup/restore cloud thực tế chưa được nghiệm thu.
 
 Khôi phục vào thư mục/instance cô lập, giữ fileId và đường dẫn kho, rồi kiểm tra bytes, số lượng/hash, bindings và quyền trước khi chuyển người dùng. Giữ bản backup trước nâng cấp. Không tự dọn `.blob` hoặc `.part` theo tuổi: tệp không có metadata có thể là orphan sau crash/transaction thất bại; quản trị viên phải đối soát với ledger/backup trước khi quyết định xóa. API hiện không cung cấp purge originals.
 
 ## Bằng chứng kiểm thử
 
 `privateFileStore.test.ts`: restart byte equality, concurrent writes, hash/corruption, missing bytes, path/symlink/free-space/filename/type/size.
+
+`supabasePrivateFileStore.test.ts`: REST qua HTTP loopback thật với credentials giả dành cho test; concurrent create-only, retry sau mất ACK, nội dung khác cùng key, bucket public, response quá lớn/sai hash/truncated/nén, redirect, metadata hỏng, lỗi provider không lộ secret và hủy TCP khi treo trước headers/giữa body/upload. Đây là kiểm chứng transport/adapter, chưa phải nghiệm thu Supabase hosted thật.
 
 `privateFilesService.emulator.test.ts`: giao dịch thật trên project demo loopback, retry/lost ACK, parallel versions, quyền hiện hành, DM, finance/department, giả tham chiếu, explicit Vault sharing, khôi phục legacy, trùng ID và lỗi disk/membership giữa các bước.
 

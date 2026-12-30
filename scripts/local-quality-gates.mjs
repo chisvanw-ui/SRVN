@@ -89,7 +89,7 @@ async function sourceIdentity(root) {
 }
 
 export async function assertNonProduction(root, env) {
-  const forbidden = /^(SRVN_FILES_DIR|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT|GCLOUD_PROJECT|FIREBASE_.*|FIRESTORE_.*|GEMINI_API_KEY|SESSION_SECRET|SMTP_.*|APP_URL|TUNNEL_TOKEN|CLOUDFLARE_.*|ENABLE_QA_LOGIN|QA_DEMO_PASSWORD)$/i;
+  const forbidden = /^(SRVN_FILES_(?:DIR|PROVIDER|BUCKET)|SUPABASE_.*|STORAGE_EMULATOR_HOST|GOOGLE_APPLICATION_CREDENTIALS|GOOGLE_CLOUD_PROJECT|GCLOUD_PROJECT|FIREBASE_.*|FIRESTORE_.*|GEMINI_API_KEY|SESSION_SECRET|SMTP_.*|APP_URL|TUNNEL_TOKEN|CLOUDFLARE_.*|ENABLE_QA_LOGIN|QA_DEMO_PASSWORD)$/i;
   if (env.NODE_ENV === 'production' || Object.entries(env).some(([key, value]) => value && forbidden.test(key))) {
     throw new Error('Refusing a production/provider-configured environment. Use a separate Linux development environment without application credentials.');
   }

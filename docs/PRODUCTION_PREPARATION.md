@@ -1,13 +1,16 @@
 # Chuẩn bị triển khai Sunrise Business OS
 
-**Hướng phát hành hiện tại: PC Windows 10/11 chạy liên tục + named Cloudflare Tunnel + Firebase hiện tại.** Chủ dự án đã có tên miền `sunrisevnlog.com`; hostname đề xuất là `https://os.sunrisevnlog.com`. Xem [PC_SELF_HOST.md](PC_SELF_HOST.md) và [PC_HOST_VERIFICATION.md](PC_HOST_VERIFICATION.md). Project `named-howl-6km2h`, database `ai-studio-sunrisebusinesso-5a9401b5-4acd-4f3d-8f92-be132c253b1f`; phiên bản giữ nguyên `0.0.0`. Chủ dự án đã yêu cầu phát hành online. **Chưa triển khai Production, chưa chạy migration thật:** chưa có kết nối PC hoặc credential/provider thật, chưa xác minh inventory/backup/IAM. CI phải đạt trên commit phát hành; kết quả local không thay thế gate đó. Không merge hoặc áp dụng rules mới độc lập với kế hoạch chuyển đổi dữ liệu. Phần Cloud Run dưới đây giữ làm phương án thay thế; lựa chọn trước đó gặp Console HTTP 403 và không còn là hướng hosting chính.
+**Hướng phát hành hiện tại, cập nhật 30/12/2026: chỉ online, lưu trữ đám mây, không dùng PC làm máy chủ.** Ưu tiên ứng dụng AI Studio hiện hữu tại [sunrise-business-os.ai.studio](https://sunrise-business-os.ai.studio), giữ Firebase project `named-howl-6km2h`, database `ai-studio-sunrisebusinesso-5a9401b5-4acd-4f3d-8f92-be132c253b1f`; bổ sung bucket Supabase private cho bản gốc chứng từ/đính kèm. Xem [CLOUD_ONLY_DEPLOYMENT.md](CLOUD_ONLY_DEPLOYMENT.md). Phiên bản giữ nguyên `0.0.0`.
+
+**Candidate mới chưa được triển khai, chưa chạy migration thật.** AI Studio hiển thị bản đã publish ngày 22/12/2026 và đang đồng bộ GitHub `main`; bản đó chưa phải nhánh candidate đang phát triển. Không publish lại nguồn cũ để báo hoàn tất. Chưa cấu hình/xác minh bucket, secrets, inventory/backup và quyền runtime thật trong đợt chuyển cloud này. CI phải đạt trên commit phát hành; kết quả local không thay thế gate đó. Không merge hoặc áp dụng rules mới độc lập với kế hoạch chuyển đổi dữ liệu. Tài liệu PC/Tunnel được giữ làm lịch sử, không còn là bước cần người dùng thực hiện. Tên miền `sunrisevnlog.com` chưa được đổi DNS hay gắn vào ứng dụng trong đợt này.
 
 ## 1. Các thành phần đã chuẩn bị
 
 - Dockerfile nhiều stage, Node.js 24, chạy bằng user `node`, build frontend và giữ plugin copy-unbundled-src-assets/PWA.
 - package-lock.json cho `npm ci`; cấu hình TypeScript, unit tests, kiểm tra rules, Firestore Emulator và HTTP smoke trong CI.
-- `.env.example` có cấu hình Firebase Admin ADC, named database, Gemini, SMTP, QA và session secret.
+- `.env.example` có cấu hình Firebase Admin ADC, named database, Gemini, SMTP, QA, session secret và lựa chọn kho bản gốc `disk`/`supabase`.
 - `npm run check:production` kiểm tra cấu trúc môi trường khi NODE_ENV=production; `npm start` và chạy trực tiếp `node server.ts` đều chặn khởi động khi cấu hình không hợp lệ. Project/database thực dùng ở backend phải khớp public config của frontend.
+- Preflight chỉ yêu cầu thư mục `SRVN_FILES_DIR` khi provider là `disk`. Trên runtime nhận diện qua `K_SERVICE`, `RENDER` hoặc `DYNO`, production từ chối disk; provider Supabase phải có URL dự án, server secret và tên bucket hợp lệ. Kiểm tra cấu trúc không chứng minh bucket private, dung lượng còn trống hoặc quyền truy cập provider thật.
 - `npm run check:production:data` mặc định chỉ hiện hướng dẫn; thêm `-- --live` mới kiểm tra mẫu dữ liệu thật theo chế độ chỉ đọc, bằng ADC đã cấp cho runtime.
 - `firebase.release.json` và `firebase.maintenance.json` chỉ rõ named database hiện hữu, tránh áp dụng nhầm vào `(default)`. Chưa chạy deploy từ các cấu hình này.
 - Firestore schema v2, indexes, rules bảo trì và công cụ **offline** lập kế hoạch chuyển đổi, theo [FIRESTORE_V2_ROLLOUT.md](FIRESTORE_V2_ROLLOUT.md).
@@ -20,21 +23,23 @@ npm run lint
 npm test
 npm run lint:rules
 npm run test:rules
+npx playwright install --with-deps chromium
+npm run test:browser
+npm run test:store-browser
+npm run test:private-files-browser
+npm run test:private-files-store-browser
 python3 scripts/package-handoff.py
 npm run build
 npm run test:production
 npm run test:runtime
+docker build --tag sunrise-os:ci .
 ```
+
+Đây là 15 shell gates hiện hữu trong `.github/workflows/quality.yml`; không bỏ gate vì đổi hosting hoặc GitHub Actions hết quota. Repo chưa có pipeline Cloud Build đã được kiểm chứng; `Publish`/Docker build thành công không thay thế toàn bộ các bước này.
 
 Firebase CLI trong lockfile yêu cầu Java 25. Emulator chỉ dùng project `demo-*` và localhost; không thay project ID bằng project thật khi chạy test. `npm test` thông thường bỏ qua các test cần Emulator; phải chạy riêng `npm run test:rules`.
 
-Browser regression chạy trên fixture cô lập, chặn request ra ngoài máy kiểm tra:
-
-```bash
-npx playwright install chromium
-npm run test:browser
-npm run test:store-browser
-```
+Browser regression chạy trên fixture cô lập, chặn request ra ngoài máy kiểm tra.
 
 Script tự mở Vite trên loopback trong cùng process và đóng khi hoàn tất; không cần server hay terminal riêng. Có thể đặt SRVN_CHROMIUM_PATH trỏ tới bản Chromium đã cài. `test-results/` chỉ chứa dữ liệu kiểm thử và không được commit hoặc đưa vào image/ZIP. Fixture PDF kiểm tra báo giá dài, đính kèm vào email, bỏ attachment cũ và tên file dài trên mobile. Fixture mời thành viên kiểm tra 15 người, lỗi một phần/retry, clipboard, VI/EN và đổi tài khoản. Fixture vận hành kiểm tra popup lưu, xung đột, phiên và mobile. `test:store-browser` dùng React StrictMode và OsProvider thật với dữ liệu QA cô lập để kiểm tra thanh toán, tạo hóa đơn và cập nhật vận hành đồng thời; không đăng nhập Firebase hoặc ghi dữ liệu production.
 
@@ -51,6 +56,8 @@ APP_URL là origin HTTPS công khai, không có path/query. Đăng ký domain đ
 Nếu Cloud Run nằm ở project khác với Firebase, đặt `FIREBASE_PROJECT_ID` bằng project trong `firebase-applet-config.json`; không để `GOOGLE_CLOUD_PROJECT` của host ngầm chuyển backend sang database khác. Khi đổi đích Firebase có chủ đích, cập nhật public config, hai file deploy JSON, biến môi trường và build frontend cùng một lần.
 
 GEMINI_API_KEY chỉ ở server. Model mặc định giữ theo dự án; phải xác minh tài khoản thực có quyền sử dụng các model đã chọn. SMTP dùng sender công ty; reply-to là email đã xác minh của người gửi. Không cấu hình khóa, mật khẩu hoặc service-account JSON trong Git, Docker image hay biến VITE_*.
+
+Với kho cloud, đặt `SRVN_FILES_PROVIDER=supabase`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY` và `SRVN_FILES_BUCKET` qua giao diện cấu hình/secrets của host. Bucket phải private. Không dùng publishable/anon key, không đưa secret vào chat hoặc frontend; mọi đọc/ghi tệp tiếp tục đi qua Express và phân quyền Firebase. Không đặt `FIRESTORE_EMULATOR_HOST`, `FIREBASE_AUTH_EMULATOR_HOST`, `STORAGE_EMULATOR_HOST` hoặc `FIREBASE_STORAGE_EMULATOR_HOST` ở production. Xem giới hạn Free và bước kiểm tra kho thật trong [hướng dẫn cloud](CLOUD_ONLY_DEPLOYMENT.md).
 
 ### Probe chỉ đọc trước rollout
 
@@ -74,9 +81,11 @@ npx firebase deploy --project named-howl-6km2h --config firebase.release.json --
 
 Cấu hình maintenance chỉ trỏ tới deny rules hiện hữu, dùng trong cửa sổ bảo trì đã được lên kế hoạch. Firebase CLI cho phép tách rules/indexes theo từng named database; xem [cấu hình nhiều database](https://firebase.google.com/docs/cli#configuration_for_multiple_cloud_firestore_databases).
 
-## 4. Cloud Run
+## 4. AI Studio và Cloud Run
 
-**Điều kiện mới của kho bản gốc:** candidate hiện tại dùng `SRVN_FILES_DIR` trên ổ lưu bền vững, ngoài cây ứng dụng. Production sẽ từ chối khởi động nếu thiếu thư mục này. PC Windows/NTFS là hướng đã chuẩn bị. Không triển khai candidate lên filesystem tạm của container rồi coi đó là kho chứng từ bền vững; phương án cloud cần thiết kế và kiểm tra persistent storage riêng trước khi chuyển lưu lượng. Xem [PRIVATE_FILES_STORAGE.md](PRIVATE_FILES_STORAGE.md).
+AI Studio hiện hữu là điểm phát hành ưu tiên; phải đồng bộ đúng commit candidate đã qua kiểm tra trước khi publish. Cloud Run do chủ dự án quản lý trực tiếp là phương án thay thế khi có quyền và điều kiện dịch vụ phù hợp. Console HTTP 403 từng ghi nhận chưa được coi là đã giải quyết; không tự bật billing hay tạo project/service account để vượt giới hạn tài khoản.
+
+**Kho bản gốc trên cloud:** cấu hình provider `supabase` với bucket private đã xác minh. Không đặt `SRVN_FILES_DIR=/tmp/...` hoặc thư mục trong container để vượt preflight. Các bản cài disk cũ vẫn cần ổ bền vững ngoài cây ứng dụng; dữ liệu từ disk không tự xuất hiện trong bucket khi đổi provider. Phải đối soát và chuyển bản gốc có kiểm tra size/checksum trước khi đổi một hệ thống đã có tệp thật. Xem [PRIVATE_FILES_STORAGE.md](PRIVATE_FILES_STORAGE.md) và [CLOUD_ONLY_DEPLOYMENT.md](CLOUD_ONLY_DEPLOYMENT.md).
 
 Build image từ commit đã được duyệt, ghi lại image digest và commit SHA. Container nhận PORT từ Cloud Run và lắng nghe 0.0.0.0. Dùng `/api/health` làm kiểm tra HTTP; endpoint này không chứng minh ADC, Firestore, SMTP hoặc Gemini đã hoạt động.
 
@@ -84,7 +93,7 @@ Gắn service account, secret bindings và APP_URL trước khi chuyển lưu l�
 
 Với service hiện hữu, đưa revision mới lên trước mà chưa nhận lưu lượng chính, kiểm tra qua revision tag rồi chuyển lưu lượng sau khi dữ liệu/schema đã tương thích. Ghi rõ revision trước để rollback; không chuyển lại image cũ nếu image đó không đọc được schema hiện tại. [Hướng dẫn rollout và rollback Cloud Run](https://docs.cloud.google.com/run/docs/rollouts-rollbacks-traffic-migration).
 
-Chat cloud dùng Firestore. SSE Connect lưu RAM là nhánh tương thích và không phù hợp cho chat cần bền vững giữa restart hoặc nhiều instance. Cache AI và rate limit theo instance; đánh giá concurrency/max instances bằng dữ liệu thử và ngân sách API thực trước pilot. Ledger SMTP dùng Firestore để điều phối nhiều instance.
+Chat cloud dùng Firestore: `OsContext` không mở SSE Connect khi `cloudAuthActive=true`. SSE Connect lưu RAM là nhánh tương thích và không phù hợp cho chat cần bền vững giữa restart hoặc nhiều instance. Cache AI và rate limit theo instance; đánh giá concurrency/max instances bằng dữ liệu thử và ngân sách API thực trước pilot. Ledger SMTP dùng Firestore để điều phối nhiều instance.
 
 ## 5. VPS và custom domain
 
@@ -129,6 +138,10 @@ Bộ lọc đóng gói đã được kiểm tra bằng fixture tạm. Trước m
 
 ## Tài liệu chính thức
 
+- [AI Studio: xuất bản ứng dụng và giới hạn tài khoản đủ điều kiện](https://developers.googleblog.com/publish-more-apps-google-ai-studio/)
+- [Google Cloud Starter Tier](https://docs.cloud.google.com/docs/starter-tier)
+- [Supabase Pricing](https://supabase.com/pricing)
+- [Supabase Free project pausing](https://supabase.com/docs/guides/platform/free-project-pausing)
 - [Cloud Run container contract](https://docs.cloud.google.com/run/docs/container-contract)
 - [Firebase Admin setup / ADC](https://firebase.google.com/docs/admin/setup)
 - [Verify Firebase ID tokens](https://firebase.google.com/docs/auth/admin/verify-id-tokens)
